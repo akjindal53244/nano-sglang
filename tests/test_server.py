@@ -205,11 +205,12 @@ def test_a_client_that_leaves_aborts_its_request(monkeypatch):
     frontend.receive()  # A token that was already on its way is dropped.
 
 
-def test_a_client_that_leaves_before_its_whole_reply_aborts_it_too(monkeypatch):
-    """A whole reply checks for a disconnect itself: Starlette cancels only streamed ones."""
-    frontend = make_frontend(monkeypatch, (5,))  # One token arrives; the request is still running.
+@pytest.mark.parametrize("script", [[], [(5,)]], ids=["before-first-token", "during-decode"])
+def test_a_client_that_leaves_before_its_whole_reply_aborts_it_too(monkeypatch, script):
+    """The server aborts a whole reply on disconnect, even before the first token."""
+    frontend = make_frontend(monkeypatch, *script)
     leaving = chat(create_app(frontend), connected=False, prompt="hi")
-    asyncio.run(asyncio.wait_for(leaving, timeout=5))  # Unaborted, it would wait forever.
+    asyncio.run(asyncio.wait_for(leaving, timeout=1))  # Unaborted, it would wait forever.
     assert frontend.pending == {} and frontend.requests.sent[-1] == (0, None, None)
 
 

@@ -45,9 +45,11 @@ class FakeScheduler:
     """The frontend's request queue and reply pipe. Every request gets the same script."""
 
     def __init__(self, *script):
+        """script: for each output of a request, its (token_id, finish_reason, error) fields."""
         self.script, self.sent, self.inbox = script, [], []
 
     def put(self, message):
+        """Record a message. A new request is answered at once: its whole script, in one step."""
         self.sent.append(message)
         uid, input_ids, _ = message
         if input_ids is not None:
@@ -55,10 +57,12 @@ class FakeScheduler:
             self.frontend.receive()  # The event loop calls this when the pipe is readable.
 
     def recv(self):
+        """The oldest step's outputs, as the pipe would deliver them."""
         return self.inbox.pop(0)
 
 
 def make_frontend(monkeypatch, *script, tokenizer=None):
+    """A Frontend wired to a FakeScheduler that answers every request with ``script``."""
     monkeypatch.setattr("nanosgl.server.load_tokenizer", lambda path: tokenizer or fake_tokenizer())
     scheduler = FakeScheduler(*script)
     scheduler.frontend = Frontend(Config("model"), scheduler, scheduler, workers=[])
@@ -71,6 +75,7 @@ async def chat(app, connected=True, **body):
     sent = []
 
     async def receive():
+        """ASGI receive: the request body once, then a disconnect or an endless wait."""
         if request:
             return request.pop()
         if not connected:
@@ -78,6 +83,7 @@ async def chat(app, connected=True, **body):
         await asyncio.Event().wait()  # The client stays connected.
 
     async def send(message):
+        """ASGI send: collect the response messages."""
         sent.append(message)
 
     scope = {
@@ -93,10 +99,12 @@ async def chat(app, connected=True, **body):
 
 
 def post(app, **body):
+    """Run one chat request to completion. Return (status, response body)."""
     return asyncio.run(chat(app, **body))
 
 
 def test_text_deltas_add_up_to_the_text_when_tokens_split_characters():
+    """Deltas add up to the exact text, and none shows half a character as U+FFFD."""
     text = "naïve café ✓ 你好"
     tokens = list(text.encode())  # One token per byte: most of these characters span several.
     decoder = IncrementalDecoder(
@@ -108,7 +116,7 @@ def test_text_deltas_add_up_to_the_text_when_tokens_split_characters():
 
 
 def test_final_token_flushes_text_held_for_an_incomplete_character():
-    # A length limit can end the stream inside a multi-byte character.
+    """A length limit can end the stream inside a character: the last delta still carries it."""
     texts = {(): "", (1,): "ab", (1, 2): "ab cd�"}
     decoder = IncrementalDecoder(SimpleNamespace(decode=lambda ids: texts[tuple(ids)]))
     assert decoder.decode(Output(0, 1)) == "ab"
@@ -117,10 +125,12 @@ def test_final_token_flushes_text_held_for_an_incomplete_character():
 
 @pytest.mark.parametrize("reason,expected", [("stop", ""), ("length", "<99>")])
 def test_only_a_stopping_eos_is_left_out_of_the_text(reason, expected):
+    """An EOS that stops the request adds no text. The same token at the length limit does."""
     assert IncrementalDecoder(fake_tokenizer()).decode(Output(0, EOS, reason)) == expected
 
 
 def test_chat_template_token_ids_are_not_tokenized_twice():
+    """A chat goes through its template only: encoding the result again could duplicate BOS."""
     tokenizer = Mock()
     tokenizer.apply_chat_template.return_value = [1, 2, 3]
     assert tokenize(tokenizer, CHAT) == [1, 2, 3]
@@ -131,6 +141,7 @@ def test_chat_template_token_ids_are_not_tokenized_twice():
 
 
 def test_legacy_chat_template_loads_from_a_local_snapshot(monkeypatch, tmp_path):
+    """A tokenizer without a template takes it from chat_template.json in the folder, offline."""
     load = Mock(return_value=SimpleNamespace(chat_template=None))
     monkeypatch.setattr("nanosgl.utils.AutoTokenizer.from_pretrained", load)
     monkeypatch.setattr("nanosgl.utils.hf_hub_download", Mock(side_effect=AssertionError))
@@ -154,15 +165,18 @@ def test_legacy_chat_template_loads_from_a_local_snapshot(monkeypatch, tmp_path)
     ],
 )
 def test_api_rejects_settings_it_cannot_honor(settings):
+    """A setting the engine cannot run is a validation error, never a silently ignored field."""
     with pytest.raises(ValueError):
         ChatCompletionRequest(**{"model": "test", "prompt": "hello", **settings})
 
 
 def test_a_request_streams_until_its_finish_reason_then_releases_its_state(monkeypatch):
+    """generate yields (delta, finish reason) up to the last token, then forgets the request."""
     frontend = make_frontend(monkeypatch, (5,), (6, "length"))
     params = SamplingParams(max_tokens=2)
 
     async def check():
+        """Collect the whole stream on an event loop."""
         deltas = [delta async for delta in frontend.generate(7, [1, 2], params)]
         assert deltas == [("<5>", None), ("<6>", "length")]
 
@@ -172,9 +186,11 @@ def test_a_request_streams_until_its_finish_reason_then_releases_its_state(monke
 
 
 def test_a_client_that_leaves_aborts_its_request(monkeypatch):
+    """Cancelling a stream mid-reply sends the abort, and a late token finds nobody waiting."""
     frontend = make_frontend(monkeypatch, (5,))  # One token arrives; the request is still running.
 
     async def check():
+        """Read one delta, then cancel the wait for the next, as a disconnect does."""
         stream = frontend.generate(7, [1, 2], SamplingParams())
         assert await anext(stream) == ("<5>", None)
         waiting = asyncio.ensure_future(anext(stream))
@@ -190,6 +206,7 @@ def test_a_client_that_leaves_aborts_its_request(monkeypatch):
 
 
 def test_a_client_that_leaves_before_its_whole_reply_aborts_it_too(monkeypatch):
+    """A whole reply checks for a disconnect itself: Starlette cancels only streamed ones."""
     frontend = make_frontend(monkeypatch, (5,))  # One token arrives; the request is still running.
     leaving = chat(create_app(frontend), connected=False, prompt="hi")
     asyncio.run(asyncio.wait_for(leaving, timeout=5))  # Unaborted, it would wait forever.
@@ -197,6 +214,7 @@ def test_a_client_that_leaves_before_its_whole_reply_aborts_it_too(monkeypatch):
 
 
 def test_chat_completion_returns_the_whole_reply(monkeypatch):
+    """A whole reply joins the text, reports the finish reason, and submits the template's IDs."""
     frontend = make_frontend(monkeypatch, (5,), (6,), (EOS, "stop"))
     status, body = post(create_app(frontend), messages=CHAT, max_tokens=8, temperature=0)
     assert status == 200
@@ -207,6 +225,7 @@ def test_chat_completion_returns_the_whole_reply(monkeypatch):
 
 
 def test_streaming_sends_one_event_per_token_and_then_done(monkeypatch):
+    """A stream is one SSE chunk per token, the role in the first only, and then [DONE]."""
     frontend = make_frontend(monkeypatch, (5,), (6, "length"))
     status, body = post(create_app(frontend), prompt="hi", stream=True)
     *events, done, _ = body.decode().split("\n\n")
@@ -218,6 +237,7 @@ def test_streaming_sends_one_event_per_token_and_then_done(monkeypatch):
 
 
 def test_a_request_that_cannot_be_tokenized_fails_alone(monkeypatch):
+    """A wrong model is 404 and a template error 400: neither reaches the scheduler or stops it."""
     tokenizer = fake_tokenizer(apply_chat_template=Mock(side_effect=ValueError("invalid roles")))
     frontend = make_frontend(monkeypatch, (5, "length"), tokenizer=tokenizer)
     app = create_app(frontend)
@@ -229,8 +249,11 @@ def test_a_request_that_cannot_be_tokenized_fails_alone(monkeypatch):
 
 
 def test_a_burst_of_streams_reaches_the_scheduler_one_request_at_a_time(monkeypatch):
-    # Tokenizing blocks the event loop. Back to back, a burst would reach the scheduler
-    # only after its last prompt was tokenized, and no running stream would get a token.
+    """Tokenize and submit alternate, request by request.
+
+    Tokenizing blocks the event loop. Back to back, a burst would reach the scheduler
+    only after its last prompt was tokenized, and no running stream would get a token.
+    """
     events = []
     tokenizer = fake_tokenizer(encode=lambda text: events.append("tokenize") or [7])
     frontend = make_frontend(monkeypatch, (5, "length"), tokenizer=tokenizer)
@@ -239,6 +262,7 @@ def test_a_burst_of_streams_reaches_the_scheduler_one_request_at_a_time(monkeypa
     app = create_app(frontend)
 
     async def burst():
+        """Three streamed requests at once."""
         return await asyncio.gather(*(chat(app, prompt="hi", stream=True) for _ in range(3)))
 
     assert [status for status, _ in asyncio.run(burst())] == [200, 200, 200]
@@ -247,6 +271,7 @@ def test_a_burst_of_streams_reaches_the_scheduler_one_request_at_a_time(monkeypa
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_a_prompt_the_scheduler_rejects_is_the_clients_error(monkeypatch, stream):
+    """A scheduler's error reaches the client: status 400, or an error event inside a stream."""
     frontend = make_frontend(monkeypatch, (None, None, "over the context limit"))
     status, body = post(create_app(frontend), prompt="hi", stream=stream)
     # A stream has already sent its status line when the scheduler replies.
@@ -256,7 +281,7 @@ def test_a_prompt_the_scheduler_rejects_is_the_clients_error(monkeypatch, stream
 
 
 def test_a_dead_scheduler_stops_the_server(monkeypatch):
-    # Its clients would otherwise wait forever for tokens.
+    """One dead scheduler stops the server: its clients would otherwise wait forever for tokens."""
     monkeypatch.setattr("nanosgl.server.os._exit", Mock(side_effect=SystemExit))
     frontend = make_frontend(monkeypatch)
     frontend.workers = [Mock(is_alive=lambda: True), Mock(is_alive=lambda: False)]
@@ -266,6 +291,7 @@ def test_a_dead_scheduler_stops_the_server(monkeypatch):
 
 
 def test_a_running_server_reads_the_pipe_and_watches_its_schedulers(monkeypatch):
+    """The app's lifespan hands pipe outputs to their requests and starts the worker watch."""
     frontend = make_frontend(monkeypatch)
     frontend.replies, scheduler_end = multiprocessing.Pipe(duplex=False)
     frontend.workers, leave = [Mock(is_alive=lambda: False)], Mock()
@@ -273,6 +299,7 @@ def test_a_running_server_reads_the_pipe_and_watches_its_schedulers(monkeypatch)
     app = create_app(frontend)
 
     async def serve():
+        """Enter the lifespan as uvicorn does, and wait for one output to come through the pipe."""
         async with app.router.lifespan_context(app):  # What uvicorn runs at startup.
             frontend.pending[3] = arrived = asyncio.Queue()
             scheduler_end.send([Output(3, 5)])
@@ -283,8 +310,11 @@ def test_a_running_server_reads_the_pipe_and_watches_its_schedulers(monkeypatch)
 
 
 def test_an_idle_scheduler_wakes_every_second(monkeypatch):
-    # Other ranks wait in a Gloo broadcast. If rank 0 slept until a request came,
-    # that broadcast would time out and an idle multi-GPU server would die.
+    """An idle rank 0 waits one second at most for a request; a busy one does not wait.
+
+    Other ranks wait in a Gloo broadcast. If rank 0 slept until a request came,
+    that broadcast would time out and an idle multi-GPU server would die.
+    """
     requests = Mock()
     requests.get.side_effect = requests.get_nowait.side_effect = queue.Empty
     monkeypatch.setattr(torch.distributed, "broadcast", Mock())
@@ -295,6 +325,7 @@ def test_an_idle_scheduler_wakes_every_second(monkeypatch):
 
 
 def test_every_rank_receives_the_same_requests(monkeypatch):
+    """Rank 0 broadcasts what it read from the queue; a rank without a queue returns the same."""
     requests = [(0, [1, 2], SamplingParams()), (1, None, None)]
     inbox, wire = queue.Queue(), {}
     for request in requests:
@@ -320,27 +351,38 @@ def test_every_rank_receives_the_same_requests(monkeypatch):
 
 
 def test_scheduler_process_turns_messages_into_submits_aborts_and_outputs(monkeypatch):
+    """run_scheduler turns queue messages into submit, abort and shutdown, and sends outputs.
+
+    It also ignores stop signals, survives a closed pipe, and exits once its parent is gone.
+    """
     calls = []
 
     class FakeScheduler:
+        """A scheduler that records its calls, and has the stop message queued at its last step."""
+
         idle = False
         engine = SimpleNamespace(cpu_group=None)
 
         def __init__(self, config):
+            """Two scripted steps: one output, then none."""
             self.steps = [[Output(0, 5)], []]
 
         def submit(self, *request):
+            """Record a submitted request."""
             calls.append(("submit", *request))
 
         def abort(self, uid):
+            """Record an abort."""
             calls.append(("abort", uid))
 
         def step(self):
+            """Return the next scripted outputs. On the last step, queue the stop message."""
             if len(self.steps) == 1:
                 requests.put(None)  # The frontend stops the schedulers when it exits.
             return self.steps.pop(0)
 
         def shutdown(self):
+            """Record the shutdown."""
             calls.append(("shutdown",))
 
     frontend = Mock()  # The scheduler's parent process.
@@ -368,11 +410,13 @@ def test_scheduler_process_turns_messages_into_submits_aborts_and_outputs(monkey
 
 
 def test_shell_keeps_the_conversation_and_forgets_a_turn_that_failed(monkeypatch, capsys):
+    """Each turn sends the whole history. A failed turn is dropped from it; /reset clears it."""
     typed = iter(["hi", "a very long message", "next", "/reset", "again", "/exit"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(typed))
     chats = []
 
     def apply_chat_template(chat, **kwargs):
+        """Record the contents of each chat that is tokenized."""
         chats.append([message["content"] for message in chat])
         return [1]
 
@@ -397,7 +441,10 @@ def test_shell_keeps_the_conversation_and_forgets_a_turn_that_failed(monkeypatch
 
 
 def test_waiting_for_a_reply_ends_when_a_scheduler_has_died(monkeypatch):
-    # With TP or PP, rank 0 can wait forever for a rank that is gone, and never reply.
+    """next_reply raises EOFError once a worker is dead, in the shell too, and reads nothing.
+
+    With TP or PP, rank 0 can wait forever for a rank that is gone, and never reply.
+    """
     silent = Mock(poll=Mock(side_effect=[False, False, AssertionError("It kept waiting")]))
     workers = [Mock(is_alive=lambda: True), Mock(is_alive=lambda: False)]
     with pytest.raises(EOFError):
@@ -411,16 +458,21 @@ def test_waiting_for_a_reply_ends_when_a_scheduler_has_died(monkeypatch):
 
 @pytest.mark.parametrize("when", ["loading", "serving", "leaving"])
 def test_a_stop_signal_interrupts_the_server_once(monkeypatch, when):
-    # The first signal arrives while the model loads, while uvicorn serves, or when the
-    # server leaves already. `uv run` forwards a second copy, which must change nothing.
+    """The first Ctrl-C or SIGTERM starts the one cleanup. A second copy changes nothing.
+
+    The first signal arrives while the model loads, while uvicorn serves, or when the
+    server leaves already. `uv run` forwards a second copy.
+    """
     events, handlers = [], {}
 
-    def signalled(first=False):  # Ctrl-C and SIGTERM, as the operating system delivers them.
+    def signalled(first=False):
+        """Deliver Ctrl-C and SIGTERM to the installed handlers, as the operating system does."""
         for signum in (signal.SIGINT, signal.SIGTERM):
             handlers[signum](signum, None)
         assert not first, "The first signal must interrupt"
 
-    def poll(timeout):  # next_reply waits for "ready", and notices a dead scheduler.
+    def poll(timeout):
+        """The pipe's poll, where next_reply waits for "ready" and notices a dead scheduler."""
         events.append("poll")
         return when != "loading" or signalled(first=True)
 
@@ -446,6 +498,7 @@ def test_a_stop_signal_interrupts_the_server_once(monkeypatch, when):
 
 
 def test_shell_mode_runs_a_single_request_row():
+    """--shell means one request row and at most the size-1 graph. No flag: the engine picks."""
     config = parse_args(["--model", "model", "--shell"])
     assert config.max_running_req == 1 and config.cuda_graph_bs == [1]
     assert parse_args(["--model", "model", "--cuda-graph-max-bs", "0"]).cuda_graph_bs == []

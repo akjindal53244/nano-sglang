@@ -134,6 +134,7 @@ COLUMNS = [
 
 
 def long_text() -> str:
+    """220 numbered facts, then a question whose answer is near the start."""
     # Low RoPE frequencies need long-range evidence; short prompts hide base errors.
     facts = " ".join(f"Item {i} has code {i * 7919 % 10007}." for i in range(220))
     return f"{facts} Question: what code does item 5 have? Answer: Item 5 has code"
@@ -146,6 +147,7 @@ def prompt_texts(tokenizer) -> list[str | list[dict]]:
 
 
 def tokenize(tokenizer, prompt) -> list[int]:
+    """Token IDs of a raw string, or of a chat rendered through the tokenizer's template."""
     if isinstance(prompt, str):
         return tokenizer.encode(prompt)
     # Transformers 5 returns a dictionary unless told otherwise.
@@ -155,6 +157,10 @@ def tokenize(tokenizer, prompt) -> list[int]:
 
 
 def dump_hf(model_path, dtype) -> dict:
+    """Record a reference report with Transformers, as for the tiny random checkpoints.
+
+    Every step recomputes the whole sequence, so no KV cache is involved.
+    """
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -188,6 +194,7 @@ def dump_hf(model_path, dtype) -> dict:
 
 
 def dump_sglang(model_path, dtype) -> dict:
+    """Record a reference report with SGLang: one scored request per prompt, then a free run."""
     import sglang
 
     engine = sglang.Engine(
@@ -236,6 +243,12 @@ def dump_sglang(model_path, dtype) -> dict:
 
 
 def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
+    """Record nano-sglang's report on the reference's prompt IDs and forced tokens.
+
+    Three taps are placed on the engine and removed afterwards: forward_batch notes the
+    current batch, a hook scores the prompt positions, and sample scores the logits
+    and returns the forced token. ``fault`` plants a known bug.
+    """
     import nanosgl.engine as engine
     import torch
     from nanosgl.core import SamplingParams
@@ -260,6 +273,7 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
     original_forward, original_sample = engine.Engine.forward_batch, engine.sample
 
     def forward_batch(self, batch, args):
+        """Note the batch that is about to run, and plant the RoPE fault if asked."""
         nonlocal current
         current = batch  # Also runs for decode graphs, outside the captured forward.
         if fault == "decode-rope-shift" and not batch.is_prefill:
@@ -267,11 +281,13 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
         return original_forward(self, batch, args)
 
     def keep(logprobs, targets):  # logprobs: [N, V]. targets: [N] token IDs.
+        """Record each target's score, and each row's top five."""
         scores.extend(logprobs.gather(1, targets[:, None])[:, 0].tolist())
         values, tokens = logprobs.topk(TOP_K)
         tops.extend(zip(tokens.tolist(), values.tolist()))
 
     def score_prefill(_module, inputs, hidden):
+        """Forward hook: score the prompt tokens that a prefill chunk's hidden states predict."""
         batch = inputs[0]
         if forced is None or hidden is None or not batch.is_prefill:
             return
@@ -285,6 +301,7 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
             keep(model.lm_head(hidden[:count]).float().log_softmax(-1), targets)
 
     def sample(logits, args):  # logits: [1, V] while scoring, which sends one request.
+        """While scoring, record the logits' scores and return the forced token, not a sample."""
         if forced is None or current.reqs[0].is_prefill_chunk:
             return original_sample(logits, args)  # The scheduler discards a chunk's token.
         token = forced[len(scores) - (len(prompt) - 1)]  # Prompt scores come first.
@@ -334,6 +351,7 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
 
 
 def _nanosgl_rank(rank, size, kind, results, model_path, dtype, reference, settings):
+    """One rank's process of a TP or PP run. Only the sampling rank sends its report."""
     from nanosgl.distributed import DistributedInfo
 
     info = {f"{kind}_info": DistributedInfo(rank, size)}
@@ -343,6 +361,10 @@ def _nanosgl_rank(rank, size, kind, results, model_path, dtype, reference, setti
 
 
 def dump_nanosgl_ranks(model_path, dtype, reference, kind, size, **settings) -> dict:
+    """Run dump_nanosgl as ``size`` TP or PP rank processes; return the last rank's report.
+
+    A rank that fails, or 15 minutes without a report, raises. No worker is left running.
+    """
     import multiprocessing as mp
 
     context = mp.get_context("spawn")
@@ -393,6 +415,7 @@ def dump_nanosgl_ranks(model_path, dtype, reference, kind, size, **settings) -> 
 
 
 def validate_report(report: dict) -> None:
+    """Raise ValueError unless the report is complete, well formed, and consistent with itself."""
     if not isinstance(report, dict) or report.get("format_version") != FORMAT_VERSION:
         raise ValueError("Unsupported report format: record it again with this tool")
     if report.get("dtype") not in ("bfloat16", "float16") or not report.get("model"):
@@ -475,6 +498,7 @@ def kl_lower_bound(theirs: dict[int, float], ours: dict[int, float]) -> float:
     """
 
     def part(p: float, q: float) -> float:  # One outcome's share of a KL. 0 log 0 = 0.
+        """p * log(p / q), with q kept above zero."""
         return p * math.log(p / max(q, 1e-300)) if p > 0 else 0.0
 
     p, q = ({token: math.exp(value) for token, value in row.items()} for row in (theirs, ours))
@@ -566,6 +590,7 @@ def cells(m: dict) -> list[str]:
 
 
 def compare(paths: list[str], limits: str = "dense") -> int:
+    """Print a verdict for each candidate against the first report. Return 1 if any fails."""
     if len(paths) < 2:
         raise ValueError("Provide a reference report and at least one candidate")
     reference = json.loads(Path(paths[0]).read_text())
@@ -632,6 +657,7 @@ def tables() -> tuple[str, str, bool]:
 
 
 def write_tables() -> int:
+    """Rewrite the block between the parity markers of both READMEs. Return 0 if all is well."""
     summary, details, ok = tables()
     for path, body in ((ROOT / "README.md", summary), (REPORTS / "README.md", details)):
         head, start, rest = path.read_text().partition("<!-- parity:start -->\n")
@@ -680,6 +706,7 @@ def run(names: list[str]) -> int:
 
 
 def dump(args) -> None:
+    """Record one report file: pin the checkpoint, run the chosen engine, validate, and write."""
     import torch
     from huggingface_hub import snapshot_download
 
@@ -751,6 +778,7 @@ def dump(args) -> None:
 
 
 def main() -> int:
+    """Parse the command line and run one command. The return value is the exit status."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )

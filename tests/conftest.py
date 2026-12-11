@@ -1,3 +1,5 @@
+"""Fixtures that every test uses."""
+
 import pytest
 import torch
 

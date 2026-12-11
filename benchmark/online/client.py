@@ -21,6 +21,8 @@ logger = init_logger(__name__)
 
 @dataclass(frozen=True)
 class BenchmarkTrace:
+    """One request to replay: its send time in seconds, its prompt, and its output budget."""
+
     timestamp: float
     message: str
     output_length: int
@@ -29,6 +31,8 @@ class BenchmarkTrace:
 
 @dataclass(frozen=True)
 class RequestTiming:
+    """perf_counter times of one request. first_text is None if no text arrived."""
+
     started: float
     first_text: float | None
     finished: float
@@ -36,8 +40,11 @@ class RequestTiming:
 
 
 def generate_prompt(tokenizer, n: int) -> str:
-    # Decoding random IDs and re-encoding can change token boundaries. Adjust
-    # the IDs until the *text* round-trips to the requested synthetic length.
+    """Random text that tokenizes to exactly n tokens.
+
+    Decoding random IDs and re-encoding can change token boundaries. Adjust
+    the IDs until the *text* round-trips to the requested synthetic length.
+    """
     ids = [random.randint(0, tokenizer.vocab_size // 2) for _ in range(n)]
     for _ in range(64):
         prompt = tokenizer.decode(ids)
@@ -51,6 +58,7 @@ def generate_prompt(tokenizer, n: int) -> str:
 
 
 async def benchmark_one(client, prompt: str, output_length: int, model: str) -> RequestTiming:
+    """Stream one chat completion, greedy and past any EOS, and return its timing."""
     # Start BEFORE awaiting HTTP headers, which may already include prefill.
     started, first_text = time.perf_counter(), None
     response = await client.chat.completions.create(
@@ -68,12 +76,14 @@ async def benchmark_one(client, prompt: str, output_length: int, model: str) -> 
 
 
 async def benchmark_trace(client, traces: list[BenchmarkTrace], model: str, *, pbar=True):
+    """Send each trace at its timestamp, counted from the earliest. Return timings in order."""
     if not traces:
         return []
     start, first = time.perf_counter(), min(trace.timestamp for trace in traces)
     with tqdm(total=len(traces), desc="Requests", disable=not pbar) as progress:
 
         async def run(trace):
+            """Sleep until the trace's send time, then time its request."""
             await asyncio.sleep(max(0, start + trace.timestamp - first - time.perf_counter()))
             result = await benchmark_one(client, trace.message, trace.output_length, model)
             progress.update()
@@ -83,6 +93,7 @@ async def benchmark_trace(client, traces: list[BenchmarkTrace], model: str, *, p
 
 
 async def benchmark_one_batch(client, prompts, output_lengths, model, *, pbar=True):
+    """Send all prompts at once. output_lengths is one budget for all, or one per prompt."""
     if isinstance(output_lengths, int):
         output_lengths = [output_lengths] * len(prompts)
     traces = [
@@ -93,11 +104,13 @@ async def benchmark_one_batch(client, prompts, output_lengths, model, *, pbar=Tr
 
 
 def process_benchmark_results(results: list[RequestTiming]):
+    """Log latency percentiles and throughput; return the timings as dicts."""
     if not results:
         return []
     elapsed = max(result.finished for result in results) - min(result.started for result in results)
 
     def statistics(label, values):
+        """Log the mean, p50, p90 and p99 of a list of milliseconds."""
         if not values:
             return
         values = sorted(values)
@@ -128,6 +141,10 @@ def process_benchmark_results(results: list[RequestTiming]):
 
 
 def read_qwen_trace(file_path, tokenizer, n=None, shared_prefix=False):
+    """Read the first n trace records as synthetic prompts of the recorded lengths.
+
+    With shared_prefix, every prompt is a prefix of one long synthetic text.
+    """
     with open(file_path) as file:
         records = [json.loads(line) for line in islice(file, n)]
     if not records:
@@ -154,6 +171,7 @@ def read_qwen_trace(file_path, tokenizer, n=None, shared_prefix=False):
 
 
 def scale_traces(traces, scale):
+    """Multiply arrival times by scale, counted from the first request: below 1 is faster."""
     first = min(trace.timestamp for trace in traces)
     return sorted(
         [
@@ -170,6 +188,7 @@ def scale_traces(traces, scale):
 
 
 async def get_model_name(client) -> str:
+    """The id of the first model the server lists."""
     async for model in client.models.list():
         return model.id
     raise ValueError("No models available")

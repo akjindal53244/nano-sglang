@@ -14,6 +14,7 @@ URL = "https://huggingface.co/datasets/allenai/WildChat-4.8M/resolve/main/data/"
 
 
 def prompt_ids(tokenizer):
+    """Yield chat-template token IDs for usable first user turns, downloading the shard once."""
     path = Path(__file__).parent / SHARD
     if not path.exists():
         print(f"Downloading {URL}")
@@ -34,12 +35,14 @@ def prompt_ids(tokenizer):
 
 
 def length_statistics(label, lengths):
+    """Print the minimum, p50/p90/p99, and maximum of a list of token counts."""
     lengths = sorted(lengths)
     percentiles = [lengths[min(int(len(lengths) * p), len(lengths) - 1)] for p in (0.5, 0.9, 0.99)]
     print(f"{label}: min={lengths[0]}, p50/p90/p99={percentiles}, max={lengths[-1]}")
 
 
 def main():
+    """Generate for 256 WildChat prompts; print length statistics and output tokens per second."""
     from itertools import islice
 
     num_requests, max_output_tokens = 256, 4096

@@ -1,3 +1,5 @@
+"""Replay arrival times and lengths from a Qwen usage trace against a server on port 1919."""
+
 from __future__ import annotations
 
 import asyncio
@@ -22,6 +24,7 @@ URL = "https://media.githubusercontent.com/media/alibaba-edu/qwen-bailian-usaget
 
 
 def download_qwen_trace(url: str) -> str:
+    """The path of the trace file next to this script, downloaded on first use."""
     dir = Path(os.path.dirname(__file__))
     # download the file if not exists
     file_path = dir / "qwen_traceA_blksz_16.jsonl"
@@ -35,6 +38,7 @@ def download_qwen_trace(url: str) -> str:
 
 
 async def main():
+    """Replay the first 1000 trace requests at several time scales, fastest arrivals first."""
     random.seed(42)  # reproducibility
     PORT = 1919
     N = 1000

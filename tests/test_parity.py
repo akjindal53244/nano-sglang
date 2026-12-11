@@ -34,6 +34,7 @@ def set_scores(report, scores):
 
 @pytest.fixture
 def reference():
+    """A valid one-prompt reference: two prompt tokens, three forced ones, every score -1.0."""
     report = {
         "format_version": parity.FORMAT_VERSION,
         "engine": "sglang",
@@ -54,6 +55,7 @@ def reference():
 
 
 def compare(tmp_path, reference, *candidates):
+    """Write the reports to files and run the compare command on them. 0 means all passed."""
     paths = [tmp_path / f"{i}.json" for i in range(len(candidates) + 1)]
     for path, report in zip(paths, (reference, *candidates)):
         path.write_text(json.dumps(report))
@@ -61,6 +63,7 @@ def compare(tmp_path, reference, *candidates):
 
 
 def test_identical_reports_pass_with_zero_everywhere(tmp_path, reference):
+    """A report compared with itself passes, and every error metric is exactly zero."""
     measured = parity.metrics(copy.deepcopy(reference), reference)
     assert compare(tmp_path, reference, copy.deepcopy(reference)) == 0
     assert [measured[key] for key in ("median", "max", "decode_max", "top5_max", "kl_max")] == [
@@ -71,6 +74,7 @@ def test_identical_reports_pass_with_zero_everywhere(tmp_path, reference):
 
 
 def test_median_keeps_positions_where_only_one_engine_is_certain(tmp_path, reference):
+    """The median counts a position that only one engine is sure of: a confidence gap fails."""
     # Below every maximum limit. With max(a, b) the filter drops all four positions
     # and the median is vacuously zero.
     candidate = copy.deepcopy(reference)
@@ -82,6 +86,7 @@ def test_median_keeps_positions_where_only_one_engine_is_certain(tmp_path, refer
 
 
 def test_decode_error_too_small_for_the_prefill_limit_still_fails(tmp_path, reference):
+    """A decode error under the overall limit still fails: decode has a tighter limit of its own."""
     # Measured: a decode RoPE position off by one moved Qwen3-0.6B by only 0.287.
     candidate = copy.deepcopy(reference)
     set_scores(candidate, [-1.0, -1.0, -1.0, -1.25])
@@ -90,6 +95,7 @@ def test_decode_error_too_small_for_the_prefill_limit_still_fails(tmp_path, refe
 
 
 def test_decode_limit_skips_the_first_continuation_token(reference):
+    """The first forced token is a prefill result, so its error is not held to the decode limit."""
     # forced[0] is scored by the last prefill position, under the prefill limit.
     candidate = copy.deepcopy(reference)
     set_scores(candidate, [-1.0, -1.25, -1.0, -1.0])
@@ -101,6 +107,7 @@ def test_decode_limit_skips_the_first_continuation_token(reference):
 @pytest.mark.parametrize("bad_side", ["reference", "candidate"])
 @pytest.mark.parametrize("key", ["logprobs", "top_logprobs"])
 def test_nonfinite_scores_fail_on_either_side(tmp_path, reference, bad_value, bad_side, key):
+    """NaN or infinity in either report fails. Compared as numbers, NaN is under every limit."""
     candidate = copy.deepcopy(reference)
     rows = (reference if bad_side == "reference" else candidate)[key][0]
     if key == "logprobs":
@@ -111,6 +118,7 @@ def test_nonfinite_scores_fail_on_either_side(tmp_path, reference, bad_value, ba
 
 
 def test_greedy_divergence_alone_does_not_fail_identical_scores(tmp_path, reference):
+    """Greedy output is reported, not gated: equal scores pass even if the greedy tokens differ."""
     candidate = copy.deepcopy(reference)
     candidate["greedy"] = [[9, 9, 9]]
     assert compare(tmp_path, reference, candidate) == 0
@@ -118,6 +126,7 @@ def test_greedy_divergence_alone_does_not_fail_identical_scores(tmp_path, refere
 
 
 def test_maximum_error_includes_mutually_certain_positions(reference):
+    """The maximum covers every position, also those the median leaves out as certain."""
     candidate = copy.deepcopy(reference)
     set_scores(reference, [-0.001] * 4)
     set_scores(candidate, [-0.001, -0.001, -0.001, -0.02])
@@ -126,6 +135,7 @@ def test_maximum_error_includes_mutually_certain_positions(reference):
 
 
 def test_the_median_covers_uncertain_positions_and_the_means_are_means(reference):
+    """The median is over the uncertain positions only; the top-5 and KL means average all rows."""
     candidate = copy.deepcopy(reference)
     set_scores(reference, [-0.001, -0.001, -0.001, -1.0])
     set_scores(candidate, [-0.001, -0.001, -0.001, -1.1])
@@ -137,6 +147,7 @@ def test_the_median_covers_uncertain_positions_and_the_means_are_means(reference
 
 
 def test_cells_follow_the_column_order():
+    """Each formatted cell lands under its own column heading."""
     measured = {
         "prompts": 7,
         "prompt_id_mismatches": 1,
@@ -165,11 +176,13 @@ def test_cells_follow_the_column_order():
 
 
 def test_identical_all_certain_scores_have_a_defined_median(tmp_path, reference):
+    """With no uncertain position at all, the median is zero and the comparison passes."""
     set_scores(reference, [0.0] * 4)
     assert compare(tmp_path, reference, copy.deepcopy(reference)) == 0
 
 
 def test_a_flip_between_nearly_tied_tokens_passes_but_a_real_disagreement_fails(reference):
+    """A changed top token passes when the two were nearly tied, and fails when they were not."""
     reference["top_logprobs"][0][0] = [-1.0, -1.02, -3.0, -4.0, -5.0]  # 2 leads 6 by 0.02.
     near_tie = copy.deepcopy(reference)
     near_tie["top_ids"][0][0] = [6, 2, 7, 8, 9]  # Here 6 leads the forced token 2 by 0.01.
@@ -186,6 +199,7 @@ def test_a_flip_between_nearly_tied_tokens_passes_but_a_real_disagreement_fails(
 
 
 def test_a_flip_among_exactly_tied_tokens_is_no_disagreement(reference):
+    """Which of several tied tokens is listed is chance: such a flip stays within the limit."""
     # Measured on Llama-3.2-1B: five digits tie at -2.277, so which five are listed is chance.
     reference["logprobs"][0][0] = -3.0  # The forced token 2 is not among them.
     reference["top_ids"][0][0] = [10, 11, 12, 13, 14]
@@ -208,6 +222,7 @@ def one_position(report, probabilities, forced):
 
 
 def test_kl_sees_a_sharper_distribution_and_never_exceeds_the_exact_value(reference):
+    """The KL bound detects a lower temperature, and stays at or below the exact KL."""
     # One position over a vocabulary of eight tokens; the engines keep their own top five.
     p = [0.4, 0.3, 0.1, 0.08, 0.06, 0.03, 0.02, 0.01]
     q = [x**1.5 for x in p]
@@ -244,6 +259,7 @@ def test_kl_sees_a_sharper_distribution_and_never_exceeds_the_exact_value(refere
     ],
 )
 def test_kl_sees_chance_on_tokens_that_only_one_engine_lists(reference, p, q, forced):
+    """Chance moved onto tokens that only one engine lists fails the KL limits, and only those."""
     # The forced token scores the same and no top token flips: only the KL can fail these.
     # One bucket for every token that the rows do not share would measure 0.03 at most.
     exact = sum(a * math.log(a / b) for a, b in zip(p, q))
@@ -254,6 +270,7 @@ def test_kl_sees_chance_on_tokens_that_only_one_engine_lists(reference, p, q, fo
 
 
 def test_kl_allows_for_the_five_decimals_that_reports_keep():
+    """Rounding to five decimals must not turn a tiny probability into an impossible one."""
     # Ours leaves 5e-7 outside its top five. Rounded as in a report, its five add up to
     # more than one, as if the token that the reference gives 1% were impossible for us.
     p = [0.4, 0.25, 0.2, 0.1, 0.04, 0.01]
@@ -265,6 +282,7 @@ def test_kl_allows_for_the_five_decimals_that_reports_keep():
 
 
 def test_kl_caps_a_token_by_the_fifth_probability_of_the_engine_that_does_not_list_it():
+    """A token that one engine does not list is capped by that engine's own fifth probability."""
     # The reference lists five of its six equal tokens, and ours lists the other five.
     # With the two engines' fifths exchanged, the result would be 0.059: above the exact KL.
     p, q = [1 / 6] * 6, [1 / 7] * 5 + [2 / 7]
@@ -274,6 +292,7 @@ def test_kl_caps_a_token_by_the_fifth_probability_of_the_engine_that_does_not_li
 
 
 def test_kl_limits_see_probability_that_moved_between_other_tokens(reference):
+    """Probability that moved between tokens other than the forced one fails the KL limits alone."""
     # The forced token scores the same and stays on top: only the KL can fail this.
     candidate = copy.deepcopy(reference)
     reference["top_logprobs"][0][0] = [-1.0, -1.2, -20.0, -21.0, -22.0]
@@ -282,6 +301,7 @@ def test_kl_limits_see_probability_that_moved_between_other_tokens(reference):
 
 
 def test_reports_that_share_no_top_token_show_no_top5_difference(reference):
+    """With no shared top-5 token, the difference is reported as inf, never as a perfect 0."""
     candidate = copy.deepcopy(reference)  # The forced tokens score -1.0, below all five.
     candidate["top_ids"] = [[[10, 11, 12, 13, 14]] * 4]
     candidate["top_logprobs"] = [[[-0.5, -0.6, -0.7, -0.8, -0.9]] * 4]
@@ -290,6 +310,7 @@ def test_reports_that_share_no_top_token_show_no_top5_difference(reference):
 
 
 def test_top5_difference_skips_tokens_far_below_the_top_one(reference):
+    """Tokens under 1% of the top token's chance are left out of the top-5 difference."""
     # Measured on the 30B MoE: beside a token at probability 1, the others sat at -18
     # in one engine and -24 in the other. Nobody samples them, and the KL ignores them.
     candidate = copy.deepcopy(reference)
@@ -300,6 +321,7 @@ def test_top5_difference_skips_tokens_far_below_the_top_one(reference):
 
 
 def test_a_wrong_stop_or_a_wrong_prompt_id_fails(reference):
+    """An early stop and a different tokenization each fail, under their own metric."""
     early = copy.deepcopy(reference)
     early["finish"] = [["stop", 1]]  # Stopped one token before the reference did.
     assert parity.verdict(early, reference, "dense")[1] == ["stop_mismatches"]
@@ -329,6 +351,7 @@ def test_a_wrong_stop_or_a_wrong_prompt_id_fails(reference):
     ],
 )
 def test_incomparable_or_incomplete_reports_fail(tmp_path, reference, key, value):
+    """A candidate that scored something else, or that lacks rows, fails without being compared."""
     candidate = copy.deepcopy(reference)
     candidate[key] = value
     assert compare(tmp_path, reference, candidate) == 1
@@ -339,6 +362,7 @@ def test_incomparable_or_incomplete_reports_fail(tmp_path, reference, key, value
     ["positive", "unsorted", "fractional ID", "four tokens", "twin", "paused", "half a token"],
 )
 def test_each_malformed_row_is_rejected_by_its_own_check(reference, damage):
+    """Every kind of malformed score, top-5 row, or finish entry is rejected by validation."""
     if damage in ("paused", "half a token"):  # Only "stop" or "length", and a whole count.
         reference["finish"] = [["paused", 2]] if damage == "paused" else [["stop", 2.5]]
     elif damage == "positive":
@@ -357,6 +381,7 @@ def test_each_malformed_row_is_rejected_by_its_own_check(reference, damage):
 
 
 def test_a_forced_token_outside_the_top_five_must_score_below_all_of_them(reference):
+    """A forced token missing from the top five must score below all five of them."""
     reference["top_ids"][0][0] = [6, 7, 8, 9, 10]  # The forced token 2 is not listed.
     reference["top_logprobs"][0][0] = [-0.1, -0.2, -0.3, -0.4, -0.5]
     parity.validate_report(reference)  # Its score, -1.0, is below the fifth entry.
@@ -368,6 +393,7 @@ def test_a_forced_token_outside_the_top_five_must_score_below_all_of_them(refere
 def test_one_failing_candidate_fails_the_comparison_and_the_command(
     monkeypatch, tmp_path, reference, capsys
 ):
+    """One failing candidate fails the comparison, and with it the command's exit status."""
     broken = copy.deepcopy(reference)
     set_scores(broken, [-1.0, -1.0, -1.0, -9.0])
     assert compare(tmp_path, reference, broken, copy.deepcopy(reference)) == 1
@@ -381,6 +407,7 @@ def test_one_failing_candidate_fails_the_comparison_and_the_command(
 
 
 def test_an_unreadable_candidate_fails_without_hiding_the_next_one(tmp_path, reference, capsys):
+    """A malformed or missing candidate fails, and the candidates after it are still checked."""
     assert compare(tmp_path, reference, [1, 2], copy.deepcopy(reference)) == 1
     paths = [str(tmp_path / name) for name in ("0.json", "missing.json", "2.json")]
     assert parity.compare(paths) == 1
@@ -391,15 +418,18 @@ def test_an_unreadable_candidate_fails_without_hiding_the_next_one(tmp_path, ref
 def test_dump_pins_and_records_the_downloaded_snapshot_revision(
     monkeypatch, tmp_path, reference, downloaded
 ):
+    """dump downloads the reference's revision, records it, and refuses any other snapshot."""
     reference_path, output = tmp_path / "reference.json", tmp_path / "output.json"
     reference_path.write_text(json.dumps(reference))
     calls = []
 
     def snapshot(model, **kwargs):
+        """Stand in for the Hub download: note the requested revision, return a snapshot path."""
         calls.append((model, kwargs["revision"]))
         return f"/cache/snapshots/{downloaded}"
 
     def scored(model_path, dtype, given, **settings):
+        """Stand in for the engine run: check its arguments, return the reference's own rows."""
         assert (model_path, dtype, settings) == (
             f"/cache/snapshots/{downloaded}",
             "bfloat16",
@@ -436,6 +466,7 @@ def test_dump_pins_and_records_the_downloaded_snapshot_revision(
 def test_a_local_checkpoint_records_no_revision_and_cannot_stand_in_for_a_pinned_one(
     monkeypatch, tmp_path, reference
 ):
+    """A local folder records no revision, so it cannot be scored against a pinned reference."""
     keys = ("tokenized", "greedy", "logprobs", "top_ids", "top_logprobs", "natural", "finish")
     measured = {key: reference[key] for key in keys}
     monkeypatch.setattr(parity, "dump_hf", lambda model_path, dtype: copy.deepcopy(measured))
@@ -456,6 +487,7 @@ def test_a_local_checkpoint_records_no_revision_and_cannot_stand_in_for_a_pinned
 def test_dump_passes_the_rank_count_the_fault_and_the_reference_dtype_on(
     monkeypatch, tmp_path, reference
 ):
+    """dump forwards the parallel size and the fault, and takes the dtype from the reference."""
     # A local directory: nothing is downloaded.
     reference.update(model=str(tmp_path), model_commit=None, dtype="float16")
     path, output = tmp_path / "reference.json", tmp_path / "output.json"
@@ -463,6 +495,7 @@ def test_dump_passes_the_rank_count_the_fault_and_the_reference_dtype_on(
     seen = []
 
     def ranks(model_path, dtype, given, kind, size, **settings):
+        """Stand in for the multi-rank run: note its arguments, return the reference's own rows."""
         seen.append((model_path, dtype, kind, size, settings))
         measured = ("tokenized", "greedy", "logprobs", "top_ids", "top_logprobs", "finish")
         return {key: copy.deepcopy(given[key]) for key in measured}
@@ -488,6 +521,7 @@ def test_dump_passes_the_rank_count_the_fault_and_the_reference_dtype_on(
 
 
 def test_dump_refuses_arguments_that_would_record_a_false_report(tmp_path, reference):
+    """dump rejects argument combinations that would mislabel what a report measured."""
     path = tmp_path / "reference.json"
     path.write_text(json.dumps(reference))
     for engine, given in (("nanosgl", None), ("sglang", str(path)), ("hf", str(path))):
@@ -510,6 +544,7 @@ def test_dump_refuses_arguments_that_would_record_a_false_report(tmp_path, refer
 
 
 def test_worker_exit_does_not_hide_a_just_flushed_queue_result(monkeypatch):
+    """A report that arrives just after the last worker exits is still returned."""
     import multiprocessing as mp
     import queue
 
@@ -528,20 +563,26 @@ def test_worker_exit_does_not_hide_a_just_flushed_queue_result(monkeypatch):
 
 
 def test_sglang_adapter_reads_prefill_and_decode_scores_from_one_request(monkeypatch):
+    """The SGLang adapter joins one request's prefill and decode scores into a report."""
     prompt = [1, 2, 3]
     tokenizer = SimpleNamespace(chat_template=None, encode=lambda text: prompt)
     requests = []
 
     def scored(token, logprob):
+        """An SGLang log-probability entry: (logprob, token ID, text)."""
         return (logprob, token, None)
 
     class Engine:
+        """A fake sglang.Engine that returns canned scores and notes each request."""
+
         tokenizer_manager = SimpleNamespace(tokenizer=tokenizer)
 
         def __init__(self, **kwargs):
+            """Check that the dtype is passed on."""
             assert kwargs["dtype"] == "float16"
 
         def generate(self, *, input_ids, sampling_params, **kwargs):
+            """A scored 32-token request, or the free run when no score options are given."""
             requests.append((input_ids, sampling_params, kwargs))
             if not kwargs:  # The free run: one token, then a stop token.
                 reason = {"type": "stop", "matched": 7}
@@ -557,6 +598,7 @@ def test_sglang_adapter_reads_prefill_and_decode_scores_from_one_request(monkeyp
             return {"output_ids": new, "meta_info": meta}
 
         def shutdown(self):
+            """Note that the adapter shut the engine down."""
             requests.append("shutdown")
 
     monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace(Engine=Engine))
@@ -574,9 +616,11 @@ def test_sglang_adapter_reads_prefill_and_decode_scores_from_one_request(monkeyp
 
 
 def test_chat_prompts_are_added_only_with_a_template_and_as_plain_id_lists():
+    """Chat prompts exist only with a chat template, and are tokenized to a plain list of IDs."""
     calls = []
 
     def apply_chat_template(messages, **kwargs):
+        """Note the call and return two token IDs."""
         calls.append((messages, kwargs))
         return [7, 8]
 
@@ -611,6 +655,7 @@ def repository(monkeypatch, tmp_path, reference):
 def test_tables_show_each_report_and_demand_that_faults_are_caught(
     monkeypatch, repository, reference
 ):
+    """Tables list every registered report; all is well only if runs pass and faults fail."""
     broken = copy.deepcopy(reference)
     set_scores(broken, [-1.0, -1.0, -1.0, -9.0])
     fault = repository / "broken-decode-rope-shift.json"
@@ -663,9 +708,11 @@ def test_tables_show_each_report_and_demand_that_faults_are_caught(
 def test_run_reuses_a_committed_reference_and_records_every_configuration(
     monkeypatch, repository, reference
 ):
+    """run records every configuration, and the reference too when SGLang is installed."""
     commands = []
 
     def record(command, **kwargs):
+        """Stand in for subprocess.run: note the command and write a report where --out says."""
         assert kwargs["check"] is True  # A failed dump must stop the run.
         commands.append([str(part) for part in command])
         out = Path(commands[-1][commands[-1].index("--out") + 1])
@@ -708,9 +755,11 @@ def test_run_reuses_a_committed_reference_and_records_every_configuration(
 def test_run_makes_a_tiny_checkpoint_and_records_its_transformers_reference(
     monkeypatch, repository
 ):
+    """For a missing local checkpoint, run creates it and records a Transformers reference."""
     commands = []
 
     def record(command, **kwargs):
+        """Stand in for subprocess.run: note the command."""
         assert kwargs["check"] is True
         commands.append([str(part) for part in command])
 
@@ -738,6 +787,7 @@ def test_run_makes_a_tiny_checkpoint_and_records_its_transformers_reference(
 
 
 def test_committed_reports_pass_and_the_published_tables_show_them():
+    """The repository's own reports pass, and its published tables are exactly what they yield."""
     summary, details, ok = parity.tables()
     assert ok, details  # Every healthy run passes; every deliberate fault is caught.
     for path, body in (

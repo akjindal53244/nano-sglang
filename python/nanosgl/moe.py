@@ -30,6 +30,7 @@ class Experts(nn.Module):
     """Every expert's weights, stacked. Like the dense feed-forward, TP shards the features."""
 
     def __init__(self, num_experts: int, hidden_size: int, intermediate_size: int):
+        """Allocate the two stacked weights, and give both the same loader."""
         super().__init__()
         self.local_size = div_even(intermediate_size, get_tp_info().size)
         # gate_up: [E, 2 * local, H], packed [gate, up]. down: [E, H, local].
@@ -49,6 +50,7 @@ class MoEFeedForward(nn.Module):
     """A linear router scores the experts; each token uses its top k. Every rank routes alike."""
 
     def __init__(self, config: ModelConfig):
+        """Build the router, which TP does not shard, and the stacked experts."""
         super().__init__()
         self.top_k, self.renormalize = config.num_experts_per_tok, config.norm_topk_prob
         self.gate = nn.Linear(config.hidden_size, config.num_experts, bias=False)
@@ -56,6 +58,7 @@ class MoEFeedForward(nn.Module):
 
     @torch.cuda.nvtx.range("MLP")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """[T, H] -> [T, H], overwriting x. Ranks compute feature shards; the sum is the output."""
         output = fused_moe(
             x,
             self.experts.gate_up_proj,
@@ -136,7 +139,7 @@ def fused_moe(
     )
 
     def grouped_matmul(A, B, C, mul_routed_weight: bool, routes_per_row: int) -> None:
-        # C[route] = A[route's row] @ B[route's expert].T, for each route in sorted_token_ids.
+        """C[route] = A[route's row] @ B[route's expert].T, for each route in sorted_token_ids."""
         grid = (
             triton.cdiv(len(sorted_token_ids), tiles["BLOCK_SIZE_M"])
             * triton.cdiv(B.shape[1], tiles["BLOCK_SIZE_N"]),

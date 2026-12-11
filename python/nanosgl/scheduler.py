@@ -19,7 +19,15 @@ from nanosgl.utils import align_ceil, load_eos_token_ids
 
 
 class Scheduler:
+    """One rank's engine, request queues, and KV admission.
+
+    A request waits in ``pending``, decodes in ``running``, and leaves through
+    _free_request. With overlap, ``in_flight`` is the batch whose tokens have not
+    reached the CPU yet.
+    """
+
     def __init__(self, config: Config):
+        """Build the engine, then the bookkeeping around it: rows, KV allocator, and queues."""
         self.engine = Engine(config)
         self.config = config = self.engine.config  # Resolved backend and allocation page size.
         self.device = self.engine.device
@@ -44,6 +52,7 @@ class Scheduler:
 
     @property
     def idle(self) -> bool:
+        """Whether nothing is queued, running, or still to report."""
         # A final GPU-to-CPU copy can still be pending after decode becomes empty.
         waiting = self.pending or self.running or self.in_flight
         return not (waiting or self.rejected or self.aborted)
@@ -70,6 +79,7 @@ class Scheduler:
         self.aborted.append(uid)
 
     def _abort(self, uid: int) -> None:
+        """Release a request's row and KV, wherever it is. A finished or unknown uid is ignored."""
         for index, pending in enumerate(self.pending):
             if pending.uid == uid:
                 self.pending.pop(index)
@@ -114,12 +124,18 @@ class Scheduler:
             return outputs
 
     def _future_kv_tokens(self, cached_len: int, target_len: int) -> int:
+        """KV tokens that a request still needs to grow from cached_len to target_len."""
         # Reserve whole pages, not just token counts. The last sampled token
         # needs no KV: it is never fed through the model again.
         page_size = self.config.page_size
         return align_ceil(target_len, page_size) - align_ceil(cached_len, page_size)
 
     def _prefill_batch(self) -> Batch | None:
+        """Form the next prefill batch from the front of the queue, or return None.
+
+        Prompts are taken in order until the token budget is spent or one cannot be
+        admitted. The budget may cut a prompt: the rest follows as a later chunk.
+        """
         budget = self.config.max_extend_tokens
         reserved = sum(
             self._future_kv_tokens(r.cached_len, r.max_total_len - 1) for r in self.running
@@ -184,6 +200,7 @@ class Scheduler:
         batch.emits = [not r.is_prefill_chunk for r in batch.reqs]
 
     def _run_batch(self, batch: Batch) -> ForwardOutput:
+        """Submit the forward, and stage its samples as the next decode's inputs."""
         rows = batch.rows
         if batch.is_decode:  # The previous samples may not have reached the CPU yet.
             batch.input_ids = self.next_tokens[rows]
@@ -224,6 +241,7 @@ class Scheduler:
         return outputs
 
     def _free_request(self, request: Request) -> None:
+        """Retire a request: free its row, cache its whole-page prefix, and free the other KV."""
         request.is_finished = True
         if request in self.running:
             self.running.remove(request)
@@ -231,5 +249,6 @@ class Scheduler:
         self.cache_manager.cache_req(request, finished=True)
 
     def shutdown(self) -> None:
+        """Wait for queued GPU work, then release the engine's graphs and process group."""
         torch.cuda.synchronize(self.device)
         self.engine.shutdown()

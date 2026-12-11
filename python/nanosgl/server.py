@@ -62,12 +62,14 @@ class IncrementalDecoder:
     """
 
     def __init__(self, tokenizer):
+        """Start with no tokens and nothing delivered."""
         self.tokenizer = tokenizer
         self.token_ids: list[int] = []
         self.read_offset = 0  # Tokens whose text has been delivered.
         self.context_start = 0  # Start of the overlap used to decode the next token.
 
     def decode(self, output: Output) -> str:
+        """Add one output's token. Return the text that is now complete, which may be empty."""
         if output.finish_reason != "stop":  # A stopping EOS is not output text.
             self.token_ids.append(output.token_id)
         window = self.token_ids[self.context_start :]
@@ -85,6 +87,7 @@ class Frontend:
     """Start requests on the queue, and hand each output from the pipe to its client."""
 
     def __init__(self, config: Config, requests, replies, workers: list):
+        """Keep the queue to the schedulers and the pipe from them, and load the tokenizer."""
         self.config, self.requests, self.replies, self.workers = config, requests, replies, workers
         self.tokenizer = load_tokenizer(config.model_path)
         self.pending: dict[int, asyncio.Queue[Output]] = {}  # uid -> its client's outputs
@@ -141,11 +144,18 @@ class Frontend:
 
 
 class ChatMessage(BaseModel):
+    """One turn of a chat, as the OpenAI API spells it."""
+
     role: Literal["system", "user", "assistant"]
     content: str
 
 
 class ChatCompletionRequest(BaseModel):
+    """The body of POST /v1/chat/completions: the OpenAI fields this engine implements.
+
+    An unknown field is an error, so an unsupported option is never silently ignored.
+    """
+
     model_config = ConfigDict(extra="forbid")
     model: str
     messages: list[ChatMessage] | None = None
@@ -165,6 +175,7 @@ class ChatCompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_input(self):
+        """Exactly one of messages and prompt must be given."""
         if bool(self.messages) == bool(self.prompt):
             raise ValueError("Provide either messages or a nonempty prompt")
         return self
@@ -174,6 +185,7 @@ async def _sse(stream, uid: int, model: str):
     """Format (text delta, finish reason) pairs as server-sent chat-completion chunks."""
 
     def event(data: dict) -> bytes:
+        """One server-sent event with a JSON payload."""
         return f"data: {json.dumps(data)}\n\n".encode()
 
     first = True
@@ -197,8 +209,11 @@ async def _sse(stream, uid: int, model: str):
 
 
 def create_app(frontend: Frontend) -> FastAPI:
+    """The HTTP application: GET /v1/models and POST /v1/chat/completions."""
+
     @asynccontextmanager
     async def lifespan(_app):
+        """While serving: read scheduler outputs on the event loop, and watch the workers."""
         loop = asyncio.get_running_loop()
         loop.add_reader(frontend.replies.fileno(), frontend.receive)
         watcher = asyncio.create_task(frontend.watch_workers())
@@ -211,11 +226,13 @@ def create_app(frontend: Frontend) -> FastAPI:
 
     @app.get("/v1/models")
     async def models():
+        """List the one model this server hosts."""
         card = {"id": model, "object": "model", "created": int(time.time()), "owned_by": "nanosgl"}
         return {"object": "list", "data": [card]}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: ChatCompletionRequest, http: Request):
+        """Generate a reply to a chat or to a raw prompt, streamed or whole."""
         if request.model != model:
             raise HTTPException(404, "This server hosts " + model)
         prompt = (
@@ -370,6 +387,11 @@ def run_scheduler(config: Config, requests, replies) -> None:
 
 
 def launch_server() -> None:
+    """The frontend process: start a scheduler per rank, serve, then stop them cleanly.
+
+    Serving is HTTP, or the terminal chat with --shell. Ctrl-C and SIGTERM end in
+    the same cleanup.
+    """
     config = parse_args(sys.argv[1:])
     context = mp.get_context("spawn")  # A forked child cannot use CUDA.
     requests = context.Queue()
@@ -390,6 +412,7 @@ def launch_server() -> None:
     ready = stopping = False
 
     def stop(signum, frame):
+        """Raise KeyboardInterrupt for the first stop signal, and ignore every later one."""
         # Ctrl-C or SIGTERM, once. A launcher that forwards the signal, as `uv run` does,
         # delivers one stop twice: the second would kill a scheduler during its cleanup.
         nonlocal stopping

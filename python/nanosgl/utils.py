@@ -29,6 +29,7 @@ def compute_capability() -> tuple[int, int]:
 
 
 def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
+    """The checkpoint's tokenizer, with its chat template found and its decode() left exact."""
     # Llama 3 tokenizers ask decode() to delete spaces before punctuation. Text would
     # then differ from its tokens, and text streamed in pieces would lose letters.
     tokenizer = AutoTokenizer.from_pretrained(model_path, clean_up_tokenization_spaces=False)
@@ -62,6 +63,7 @@ def load_eos_token_ids(model_path: str, hf_config: PretrainedConfig) -> set[int]
 
 
 def download_hf_weight(model_path: str) -> str:
+    """A local folder with the checkpoint's safetensors files, downloaded if it is a Hub name."""
     if os.path.isdir(model_path):
         return model_path
     # Mistral repos add consolidated.safetensors: the same weights, other names.
@@ -114,6 +116,7 @@ def init_logger(name: str):
         return logger
 
     def rank_filter(record):
+        """Tag each record with its rank. Below WARNING, only rank 0 logs."""
         from nanosgl.distributed import get_world_info
 
         world = get_world_info()
@@ -132,4 +135,5 @@ def init_logger(name: str):
 
 
 def format_memory(size: int) -> str:
+    """A byte count as text, e.g. "1.50 GiB"."""
     return f"{size / (1024**3):.2f} GiB"

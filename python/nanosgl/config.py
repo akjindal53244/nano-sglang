@@ -43,6 +43,7 @@ class ModelConfig:
 
     @classmethod
     def from_hf(cls, config: PretrainedConfig) -> ModelConfig:
+        """Read the decoder's shape, and reject a model this engine cannot compute."""
         architectures = getattr(config, "architectures", None) or ["LlamaForCausalLM"]
         if getattr(config, "text_config", None) is not None:
             config = config.text_config  # A multimodal checkpoint: serve its text decoder.
@@ -79,6 +80,11 @@ class ModelConfig:
 
 @dataclass(frozen=True)
 class Config:
+    """One run's settings: the checkpoint, parallelism, GPU execution, and serving.
+
+    Frozen. The engine resolves hardware defaults into a copy: see resolve_engine_config.
+    """
+
     model_path: str
     dtype: torch.dtype = torch.bfloat16
     tp_info: DistributedInfo = field(default_factory=lambda: DistributedInfo(0, 1))
@@ -103,6 +109,7 @@ class Config:
     shell: bool = False
 
     def __post_init__(self):
+        """Reject values that no engine can run with."""
         for name in ("page_size", "max_running_req", "max_extend_tokens"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive")
@@ -127,20 +134,24 @@ class Config:
 
     @cached_property
     def hf_config(self) -> PretrainedConfig:
+        """The checkpoint's Transformers config, read once from disk or the Hub."""
         return AutoConfig.from_pretrained(self.model_path)
 
     @cached_property
     def model_config(self) -> ModelConfig:
+        """The decoder's shape, derived once from hf_config."""
         return ModelConfig.from_hf(self.hf_config)
 
     @property
     def max_seq_len(self) -> int:
+        """Longest prompt plus output, in tokens: the model's limit, or a smaller override."""
         # RoPE is indexed by position with no GPU bounds check: stay inside its table.
         limit = self.model_config.max_position
         return min(self.max_seq_len_override or limit, limit)
 
     @property
     def distributed_addr(self) -> str:
+        """Where the ranks of a TP or PP job meet: the port after the server's."""
         return f"tcp://127.0.0.1:{self.server_port + 1}"
 
 
@@ -150,6 +161,7 @@ def cuda_graph_sizes(max_bs: int) -> list[int]:
 
 
 def parse_args(args: list[str]) -> Config:
+    """Build a Config from command-line arguments, given without the program name."""
     from nanosgl.attention import validate_attn_backend
 
     parser = argparse.ArgumentParser(description="Nano-SGLang inference", allow_abbrev=False)

@@ -14,13 +14,17 @@ import torch.distributed as dist
 
 @dataclass(frozen=True)
 class DistributedInfo:
+    """One process's place in a parallel group: rank ``rank`` of ``size``."""
+
     rank: int
     size: int
 
     def __post_init__(self):
+        """Check that the rank exists in a group of this size."""
         assert 0 <= self.rank < self.size
 
     def is_primary(self) -> bool:
+        """Whether this is rank 0: it logs the routine messages and talks to the frontend."""
         return self.rank == 0
 
 
@@ -29,11 +33,13 @@ _WORLD_INFO: DistributedInfo | None = None  # Every rank in the job, TP or PP.
 
 
 def set_parallel_info(tp: DistributedInfo, world: DistributedInfo) -> None:
+    """Record this process's ranks for the collectives and the logger. An Engine does it first."""
     global _TP_INFO, _WORLD_INFO
     _TP_INFO, _WORLD_INFO = tp, world
 
 
 def get_tp_info() -> DistributedInfo:
+    """This process's tensor-parallel rank, which sizes every sharded layer. An Engine sets it."""
     if _TP_INFO is None:
         raise RuntimeError("TP info has not been set")
     return _TP_INFO
@@ -70,5 +76,6 @@ def stage_layers(num_layers: int, pp: DistributedInfo) -> range:
 
 
 def destroy_distributed() -> None:
+    """Forget the ranks, so that a later engine in this process starts clean."""
     global _TP_INFO, _WORLD_INFO
     _TP_INFO = _WORLD_INFO = None

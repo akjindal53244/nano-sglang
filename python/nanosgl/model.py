@@ -81,6 +81,7 @@ def rope_frequencies(config: ModelConfig) -> tuple[torch.Tensor, float]:
             old_context = scaling.get("original_max_position_embeddings") or config.max_position
 
             def mscale(multiplier: float = 1.0) -> float:
+                """YaRN's amplitude for a scaling factor: 1 + 0.1 * multiplier * ln(factor)."""
                 return 1.0 if factor <= 1 else 1.0 + 0.1 * multiplier * math.log(factor)
 
             amplitude = scaling.get("attention_factor")
@@ -88,7 +89,8 @@ def rope_frequencies(config: ModelConfig) -> tuple[torch.Tensor, float]:
                 m, m_all = scaling.get("mscale"), scaling.get("mscale_all_dim")
                 amplitude = mscale(m) / mscale(m_all) if m and m_all else mscale()
 
-            def correction_dim(rotations: float) -> float:  # Dimension turning this many times.
+            def correction_dim(rotations: float) -> float:
+                """The dimension whose wave turns this many times over the original context."""
                 return (
                     dim * math.log(old_context / (rotations * 2 * math.pi)) / (2 * math.log(base))
                 )
@@ -111,6 +113,7 @@ class RotaryEmbedding:
     """Rotate Q and K in place by position, using one FP32 cos/sin table per model."""
 
     def __init__(self, config: ModelConfig):
+        """Precompute the cosine and sine of every (position, frequency) pair."""
         assert config.head_dim in (64, 128, 256, 512), "FlashInfer RoPE head sizes"
         self.head_dim = config.head_dim
         inv_freq, amplitude = rope_frequencies(config)
@@ -123,9 +126,9 @@ class RotaryEmbedding:
     def forward(
         self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rotate query and key [T, heads * head_dim] in place by positions [T]; return both."""
         from flashinfer import apply_rope_with_cos_sin_cache_inplace
 
-        # positions: [T]. query/key: [T, heads * head_dim], rotated in place.
         apply_rope_with_cos_sin_cache_inplace(
             positions=positions,
             query=query,
@@ -137,17 +140,22 @@ class RotaryEmbedding:
 
 
 class RMSNorm(nn.Module):
+    """weight * x / sqrt(mean(x^2) + eps), over the last dimension."""
+
     def __init__(self, size: int, eps: float):
+        """One learned scale per feature, filled from the checkpoint."""
         super().__init__()
         self.weight = nn.Parameter(torch.empty(size))
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Return a normalized copy of x."""
         from flashinfer import rmsnorm
 
         return rmsnorm(x, self.weight, self.eps)
 
     def forward_inplace(self, x: torch.Tensor) -> None:
+        """Normalize x where it lies. x may be a view, such as the Q part of fused QKV."""
         from flashinfer import rmsnorm
 
         rmsnorm(x, self.weight, self.eps, out=x)
@@ -161,6 +169,7 @@ class ResidualRMSNorm(RMSNorm):
     """
 
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+        """x [T, H]: a branch output. residual: the running sum, or None before the first layer."""
         from flashinfer import fused_add_rmsnorm
 
         if residual is None:
@@ -186,6 +195,7 @@ def copy_into(dest: torch.Tensor, value: torch.Tensor, start: int = 0, dim: int 
 
 
 def load_whole(param: nn.Parameter, value: torch.Tensor, shard=None) -> int:
+    """The default loader: the checkpoint tensor is the whole parameter."""
     return copy_into(param.data, value)
 
 
@@ -196,6 +206,7 @@ def load_column_shard(param: nn.Parameter, value: torch.Tensor, shard: int, loca
 
 
 def load_row_shard(param: nn.Parameter, value: torch.Tensor, shard=None) -> int:
+    """o_proj and down_proj: each rank keeps its slice of the input columns."""
     tp = get_tp_info()
     return copy_into(param.data, value.chunk(tp.size, dim=1)[tp.rank], dim=1)
 
@@ -209,6 +220,7 @@ def vocab_range(vocab_size: int) -> tuple[int, int, int]:
 
 
 def load_vocab_shard(param: nn.Parameter, value: torch.Tensor, shard, vocab_size: int) -> int:
+    """Embedding and LM head: each rank keeps its range of vocabulary rows, padded with zeros."""
     assert len(value) == vocab_size, f"checkpoint vocabulary {len(value)} != config {vocab_size}"
     _, start, end = vocab_range(vocab_size)
     param.data[end - start :].zero_()  # Padding rows: zero embeddings, trimmed logits.
@@ -219,11 +231,12 @@ class RowParallelLinear(nn.Linear):
     """Each rank multiplies its input shard; the partial outputs are summed."""
 
     def __init__(self, input_size: int, output_size: int):
+        """A bias-free projection whose weight keeps 1/TP of the input columns."""
         super().__init__(div_even(input_size, get_tp_info().size), output_size, bias=False)
         self.weight.weight_loader = load_row_shard
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # [T, input_size / TP] -> [T, output_size], summed across ranks.
+        """[T, input_size / TP] -> [T, output_size], summed across ranks."""
         return all_reduce(F.linear(x, self.weight))
 
 
@@ -231,6 +244,7 @@ class VocabParallelEmbedding(nn.Embedding):
     """Ranks own disjoint vocabulary rows; each zeros the IDs it does not own."""
 
     def __init__(self, vocab_size: int, hidden_size: int):
+        """Allocate this rank's ceil(vocab / TP) rows; rows past the vocabulary are padding."""
         local_size, self.start, self.end = vocab_range(vocab_size)
         super().__init__(local_size, hidden_size)
         self.weight.weight_loader = partial(load_vocab_shard, vocab_size=vocab_size)
@@ -238,7 +252,7 @@ class VocabParallelEmbedding(nn.Embedding):
 
     @torch.cuda.nvtx.range("Embedding")  # A named span in GPU profilers such as Nsight.
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        # [T] -> [T, H]. Exactly one rank owns each ID, so the sum recovers its row.
+        """[T] -> [T, H]. Exactly one rank owns each ID, so the sum recovers its row."""
         if self.tp_size == 1:
             return F.embedding(input_ids, self.weight)
         owned = (input_ids >= self.start) & (input_ids < self.end)
@@ -250,6 +264,7 @@ class ParallelLMHead(nn.Linear):
     """Project to a vocabulary shard, then restore batch-major vocabulary order."""
 
     def __init__(self, vocab_size: int, hidden_size: int):
+        """A bias-free projection onto this rank's vocabulary rows."""
         self.tp_size = get_tp_info().size
         self.vocab_size = vocab_size
         super().__init__(hidden_size, vocab_range(vocab_size)[0], bias=False)
@@ -257,6 +272,7 @@ class ParallelLMHead(nn.Linear):
 
     @torch.cuda.nvtx.range("LMHead")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Hidden states [N, H] -> logits [N, vocab], gathered from every rank."""
         logits = F.linear(x, self.weight)  # [token, H] -> [token, local_vocab]
         if self.tp_size == 1:
             return logits
@@ -275,6 +291,7 @@ class GatedFeedForward(nn.Module):
     """SwiGLU: down(silu(gate(x)) * up(x))."""
 
     def __init__(self, config: ModelConfig):
+        """Pack gate and up into one projection: a single matmul feeds the fused activation."""
         super().__init__()
         local_size = div_even(config.intermediate_size, get_tp_info().size)
         # Packed [local gate, local up]: the loader shards each before placing it.
@@ -284,11 +301,18 @@ class GatedFeedForward(nn.Module):
 
     @torch.cuda.nvtx.range("MLP")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """[T, H] -> [T, H]."""
         return self.down_proj(silu_and_mul(self.gate_up_proj(x)))
 
 
 class RotaryAttention(nn.Module):
+    """Self-attention with rotary positions, over one fused QKV projection.
+
+    The backend does the attention itself, and writes the new K and V to the cache.
+    """
+
     def __init__(self, config: ModelConfig, layer_id: int, attention_bias: bool, qk_norm: bool):
+        """Size the fused projection for this rank's heads, and attach its checkpoint loader."""
         super().__init__()
         tp_size = get_tp_info().size
         self.num_q_heads = div_even(config.num_qo_heads, tp_size)
@@ -321,6 +345,7 @@ class RotaryAttention(nn.Module):
     def forward(
         self, x: torch.Tensor, batch: Batch, backend: AttentionBackend, rope: RotaryEmbedding
     ) -> torch.Tensor:
+        """x [T, H] -> [T, H]: project, rotate Q and K, then attend over each request's prefix."""
         q_size, kv_size = self.num_q_heads * self.head_dim, self.num_kv_heads * self.head_dim
         # [T, H] -> [T, Q + K + V] -> strided views of [T, Q], [T, K], [T, V].
         # K and V may be smaller than Q: that is grouped-query attention. Q/K norm is per head.
@@ -336,6 +361,8 @@ class RotaryAttention(nn.Module):
 
 
 class DecoderLayer(nn.Module):
+    """A pre-norm block: x + attention(norm(x)), then x + feed_forward(norm(x))."""
+
     def __init__(
         self,
         config: ModelConfig,
@@ -345,6 +372,7 @@ class DecoderLayer(nn.Module):
         qk_norm: bool = False,
         use_moe: bool = False,
     ):
+        """Build attention, a dense or a routed feed-forward, and the two fused norms."""
         super().__init__()
         self.self_attn = RotaryAttention(config, layer_id, attention_bias, qk_norm)
         if use_moe:  # Routed experts replace the feed-forward; moe.py is a side trip.
@@ -358,6 +386,7 @@ class DecoderLayer(nn.Module):
         self.layer_id = layer_id
 
     def forward(self, x, residual, batch, backend, rope):
+        """Return (feed-forward output, residual): the next norm adds them, in one kernel."""
         with torch.cuda.nvtx.range(f"Layer_{self.layer_id}"):
             # The residual travels separately so addition + the next RMSNorm
             # share one kernel. ResidualRMSNorm documents the in-place updates.
@@ -368,7 +397,14 @@ class DecoderLayer(nn.Module):
 
 
 class DecoderModel(nn.Module):
+    """The part of the decoder stack that one pipeline stage holds.
+
+    The first stage embeds the tokens and the last applies the final norm. Between
+    stages, hidden states travel over NCCL. A single stage holds everything.
+    """
+
     def __init__(self, config: ModelConfig, pp: DistributedInfo, **options):
+        """Build only what this stage owns. ``options`` are DecoderLayer's family switches."""
         super().__init__()
         self.pp = pp
         first, last = pp.rank == 0, pp.rank == pp.size - 1
@@ -383,6 +419,7 @@ class DecoderModel(nn.Module):
         self.norm = ResidualRMSNorm(config.hidden_size, config.rms_norm_eps) if last else None
 
     def forward(self, batch: Batch, backend: AttentionBackend, rope: RotaryEmbedding):
+        """Final hidden states [T, H] on the last stage; None after sending them onward."""
         rank, last = self.pp.rank, self.pp.size - 1
         if rank == 0:
             x, residual = self.embed_tokens(batch.input_ids), None
@@ -403,7 +440,10 @@ class DecoderModel(nn.Module):
 
 
 class DecoderForCausalLM(nn.Module):
+    """The decoder and its vocabulary head: a batch in, next-token logits out."""
+
     def __init__(self, config: ModelConfig, *, pp: DistributedInfo, **options):
+        """Build the stage's decoder, the head on the last stage, and the shared RoPE table."""
         super().__init__()
         self.model = DecoderModel(config, pp, **options)
         is_last = pp.rank == pp.size - 1
@@ -415,6 +455,7 @@ class DecoderForCausalLM(nn.Module):
         self.rope = RotaryEmbedding(config)
 
     def forward(self, batch: Batch, backend: AttentionBackend) -> torch.Tensor | None:
+        """Logits [requests, vocab] for the next token; None on all but the last pipeline stage."""
         x = self.model(batch, backend, self.rope)
         if x is None:  # A later pipeline stage produces the logits.
             return None
@@ -440,6 +481,7 @@ _ARCHITECTURES = {
 def create_model(
     model_config: ModelConfig, pp_info: DistributedInfo = DistributedInfo(0, 1)
 ) -> DecoderForCausalLM:
+    """An unloaded decoder for the checkpoint's architecture: eval mode, no gradients."""
     architecture = model_config.architecture
     if architecture not in _ARCHITECTURES:
         raise ValueError(f"Unsupported model architecture: {architecture}")

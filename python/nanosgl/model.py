@@ -184,13 +184,20 @@ class ResidualRMSNorm(RMSNorm):
 # ---------------------------------------------------------------------------
 
 
-def copy_into(dest: torch.Tensor, value: torch.Tensor, start: int = 0, dim: int = 0) -> int:
-    """Copy value into dest[start : start + len] along dim; return elements written."""
-    dest = dest.narrow(dim, start, value.shape[dim])
-    assert dest.shape == value.shape, (
-        f"checkpoint shape {tuple(value.shape)} != {tuple(dest.shape)}"
-    )
-    dest.copy_(value)
+def copy_into(
+    dest: torch.Tensor,
+    value: torch.Tensor,
+    tp: DistributedInfo = DistributedInfo(0, 1),
+    dim: int = 0,
+) -> int:
+    """Validate the checkpoint shape, copy this rank's slice, and return the element count."""
+    # The layer sets the slice boundaries. Using the checkpoint's size could let one
+    # projection overwrite part of the next, even when their total size is correct.
+    expected = list(dest.shape)
+    expected[dim] *= tp.size
+    if value.shape != tuple(expected):
+        raise ValueError(f"checkpoint shape {tuple(value.shape)} != {tuple(expected)}")
+    dest.copy_(value.narrow(dim, tp.rank * dest.size(dim), dest.size(dim)))
     return dest.numel()
 
 
@@ -201,30 +208,33 @@ def load_whole(param: nn.Parameter, value: torch.Tensor, shard=None) -> int:
 
 def load_column_shard(param: nn.Parameter, value: torch.Tensor, shard: int, local_size: int) -> int:
     """gate_up: each rank keeps rows tp.rank of gate and of up, packed [gate, up]."""
-    tp = get_tp_info()
-    return copy_into(param.data, value.chunk(tp.size)[tp.rank], start=shard * local_size)
+    if shard not in (0, 1):
+        raise ValueError("Expected separate gate_proj and up_proj tensors")
+    dest = param.data.narrow(0, shard * local_size, local_size)
+    return copy_into(dest, value, get_tp_info())
 
 
 def load_row_shard(param: nn.Parameter, value: torch.Tensor, shard=None) -> int:
     """o_proj and down_proj: each rank keeps its slice of the input columns."""
-    tp = get_tp_info()
-    return copy_into(param.data, value.chunk(tp.size, dim=1)[tp.rank], dim=1)
+    return copy_into(param.data, value, get_tp_info(), dim=1)
 
 
 def vocab_range(vocab_size: int) -> tuple[int, int, int]:
-    """(local rows, first owned ID, end of owned IDs). The last shard may be padded."""
+    """Return (rows per rank, first owned ID, exclusive end). A rank may own no IDs."""
     tp = get_tp_info()
     local_size = div_ceil(vocab_size, tp.size)
-    start = local_size * tp.rank
+    start = min(local_size * tp.rank, vocab_size)  # A shard can be entirely padding.
     return local_size, start, min(start + local_size, vocab_size)
 
 
 def load_vocab_shard(param: nn.Parameter, value: torch.Tensor, shard, vocab_size: int) -> int:
     """Embedding and LM head: each rank keeps its range of vocabulary rows, padded with zeros."""
-    assert len(value) == vocab_size, f"checkpoint vocabulary {len(value)} != config {vocab_size}"
+    if len(value) != vocab_size:
+        raise ValueError(f"checkpoint vocabulary {len(value)} != config {vocab_size}")
     _, start, end = vocab_range(vocab_size)
     param.data[end - start :].zero_()  # Padding rows: zero embeddings, trimmed logits.
-    return copy_into(param.data, value[start:end]) + param.data[end - start :].numel()
+    copy_into(param.data[: end - start], value[start:end])
+    return param.numel()
 
 
 class RowParallelLinear(nn.Linear):
@@ -331,15 +341,16 @@ class RotaryAttention(nn.Module):
     def _load_qkv(self, param: nn.Parameter, value: torch.Tensor, shard: str) -> int:
         """Place this rank's heads of q_proj, k_proj, or v_proj in the packed [Q | K | V]."""
         tp = get_tp_info()
+        q_size, kv_size = self.num_q_heads * self.head_dim, self.num_kv_heads * self.head_dim
         if shard == "q":
-            return copy_into(param.data, value.chunk(tp.size)[tp.rank])
+            return copy_into(param.data[:q_size], value, tp)
+        if shard not in ("k", "v"):
+            raise ValueError("Expected separate q_proj, k_proj, and v_proj tensors")
         if self.total_kv_heads < tp.size:  # Adjacent ranks replicate one KV head.
             head = tp.rank * self.total_kv_heads // tp.size
-            value = value[head * self.head_dim : (head + 1) * self.head_dim]
-        else:
-            value = value.chunk(tp.size)[tp.rank]
-        q_size, kv_size = self.num_q_heads * self.head_dim, self.num_kv_heads * self.head_dim
-        return copy_into(param.data, value, start=q_size + (kv_size if shard == "v" else 0))
+            tp = DistributedInfo(head, self.total_kv_heads)
+        start = q_size + (kv_size if shard == "v" else 0)
+        return copy_into(param.data.narrow(0, start, kv_size), value, tp)
 
     @torch.cuda.nvtx.range("Attention")
     def forward(
@@ -568,7 +579,10 @@ def load_weights(model: nn.Module, model_path: str, config: ModelConfig, pp: Dis
                     raise ValueError(f"Checkpoint tensor {name} is loaded twice")
                 seen.add((target, shard))
                 loader = getattr(params[target], "weight_loader", load_whole)
-                written[target] += loader(params[target], f.get_tensor(name), shard)
+                try:
+                    written[target] += loader(params[target], f.get_tensor(name), shard)
+                except ValueError as error:
+                    raise ValueError(f"{name}: {error}") from error
     missing = [name for name, param in params.items() if written[name] != param.numel()]
     if missing:
         raise ValueError(f"Checkpoint did not fill {len(missing)} parameters, e.g. {missing[:3]}")

@@ -195,8 +195,13 @@ def test_uneven_vocabulary_shards_are_padded_with_zero_rows(tp):
     assert torch.equal(torch.cat(shards)[:5], weights)
     assert torch.equal(shards[-1][-1], torch.zeros(2))
     # With a row missing, this rank would load its neighbour's rows and report no error.
-    with pytest.raises(AssertionError, match="vocabulary 5 != config 6"):
+    with pytest.raises(ValueError, match="vocabulary 5 != config 6"):
         load_vocab_shard(param, weights, None, vocab_size=6)
+    # Four shards of two rows cover five tokens. The last shard is entirely padding.
+    tp(3, 4)
+    param = torch.nn.Parameter(torch.ones(2, 2))
+    assert load_vocab_shard(param, weights, None, vocab_size=5) == param.numel()
+    assert torch.count_nonzero(param) == 0
 
 
 def test_packed_loaders_place_each_rank_shard(tp):
@@ -220,6 +225,22 @@ def test_packed_loaders_place_each_rank_shard(tp):
     weight.weight_loader(weight, gate, 0)
     weight.weight_loader(weight, up, 1)
     assert torch.equal(weight.data, torch.cat([gate[2:], up[2:]]))
+
+
+def test_loader_checks_the_full_shape_before_splitting_or_replicating(tp):
+    """A valid local slice can hide a missing or extra row in the full tensor."""
+    tp(0, 2)
+    attention = RotaryAttention(tiny_config(), 0, attention_bias=True, qk_norm=False)
+    bias = attention.qkv_proj.bias
+    # Rank 0 would get the expected two rows in both cases, hiding the wrong total.
+    with pytest.raises(ValueError, match="checkpoint shape"):
+        bias.weight_loader(bias, torch.zeros(3), "q")  # Missing one of four rows.
+    with pytest.raises(ValueError, match="checkpoint shape"):
+        bias.weight_loader(bias, torch.zeros(3), "k")  # Extra row after a replicated KV head.
+    experts = Experts(num_experts=2, hidden_size=4, intermediate_size=8)
+    gate_up = experts.gate_up_proj
+    with pytest.raises(ValueError, match="checkpoint shape"):
+        gate_up.weight_loader(gate_up, torch.zeros(7, 4), (1, 0))
 
 
 @torch.no_grad()
@@ -324,6 +345,24 @@ def llama_checkpoint(tie):
     if not tie:
         tensors["lm_head.weight"] = torch.randn(8, 4)
     return tensors
+
+
+@pytest.mark.parametrize("first,second", [("mlp.gate", "mlp.up"), ("self_attn.q", "self_attn.k")])
+def test_packed_projections_must_each_fill_their_own_rows(tp, monkeypatch, tmp_path, first, second):
+    """Reject mismatched projection sizes even when their combined size is correct."""
+    from safetensors.torch import save_file
+
+    monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config: None)
+    tensors = llama_checkpoint(tie=False)
+    # An extra row in one projection and a missing row in the next preserve the total
+    # element count, but one row is written twice and another never gets a weight.
+    for projection, change in [(first, 1), (second, -1)]:
+        key = f"model.layers.0.{projection}_proj.weight"
+        tensors[key] = torch.zeros(len(tensors[key]) + change, 4)
+    save_file(tensors, tmp_path / "model.safetensors")
+    config = tiny_config()
+    with pytest.raises(ValueError, match=r"model.layers.0.*_proj.weight.*checkpoint shape"):
+        load_weights(create_model(config), str(tmp_path), config, DistributedInfo(0, 1))
 
 
 @pytest.mark.parametrize("tie", [True, False])

@@ -18,6 +18,7 @@ from nanosgl.engine import (
     sample,
 )
 from nanosgl.kvcache import KVCacheManager
+from nanosgl.scheduler import Scheduler
 
 
 def config_with_context(context: int, **settings) -> Config:
@@ -43,15 +44,51 @@ def config_with_context(context: int, **settings) -> Config:
 def test_attention_backend_and_page_size_follow_the_gpu(
     monkeypatch, capability, requested, page_size, expected
 ):
-    """auto picks TRT-LLM on SM10x and FlashInfer elsewhere; TRT-LLM forces a page size it has.
+    """On one GPU, auto picks TRT-LLM on SM10x and FlashInfer elsewhere.
 
-    The caller's Config stays as it was.
+    TRT-LLM needs a supported page size. The caller's Config stays as it was.
     """
-    monkeypatch.setattr("nanosgl.engine.compute_capability", lambda: capability)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     config = Config("unused", attention_backend=requested, page_size=page_size)
     resolved = resolve_engine_config(config)
     assert (resolved.attention_backend, resolved.page_size) == expected
     assert (config.attention_backend, config.page_size) == (requested, page_size)
+
+
+def test_auto_attention_uses_one_page_size_supported_by_all_active_gpus(monkeypatch):
+    """All ranks select a common backend, and unused GPUs do not affect the choice."""
+    # Both ranks start with GPU 0 current. Only GPU 0 supports TRT-LLM prefill.
+    capabilities = [(10, 0), (12, 0)]
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(capabilities))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=0: capabilities[device])
+    for rank in range(2):
+        config = Config("unused", tp_info=DistributedInfo(rank, 2))
+        resolved = resolve_engine_config(config)
+        assert (resolved.attention_backend, resolved.page_size) == ("fi", 1)
+    # An unused GPU must not change the choice for one rank.
+    assert resolve_engine_config(Config("unused")).attention_backend == "trtllm"
+
+
+def test_overlap_waits_for_initial_page_table_and_free_list(monkeypatch):
+    """The scheduler waits for the engine stream after the last startup allocation."""
+    config = Config("unused", max_running_req=1)
+    object.__setattr__(config, "hf_config", None)
+    engine = SimpleNamespace(
+        config=config,
+        device=torch.device("cpu"),
+        stream=object(),
+        num_pages=4,
+        page_table=torch.zeros(2, 4, dtype=torch.int32),
+    )
+    stream = Mock()
+    monkeypatch.setattr("nanosgl.scheduler.Engine", lambda config: engine)
+    monkeypatch.setattr("nanosgl.scheduler.load_eos_token_ids", lambda *args: set())
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device: stream)
+    monkeypatch.setattr("nanosgl.scheduler.KVCacheManager", stream.allocate_cache)
+    Scheduler(config)
+    assert [call[0] for call in stream.mock_calls] == ["allocate_cache", "wait_stream"]
+    stream.wait_stream.assert_called_once_with(engine.stream)
 
 
 @pytest.mark.parametrize(
@@ -161,7 +198,9 @@ SAMPLERS = [
 ]
 
 
-@pytest.mark.parametrize("top_k,top_p,sampler", zip([-1, 5, -1, 5], [1.0, 1.0, 0.5, 0.5], SAMPLERS))
+@pytest.mark.parametrize(
+    "top_k,top_p,sampler", list(zip([-1, 5, -1, 5], [1.0, 1.0, 0.5, 0.5], SAMPLERS))
+)
 def test_each_filter_reaches_its_sampler_with_tempered_probabilities(
     monkeypatch, top_k, top_p, sampler
 ):

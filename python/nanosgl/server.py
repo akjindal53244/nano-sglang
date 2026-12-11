@@ -208,6 +208,40 @@ async def _sse(stream, uid: int, model: str):
     yield b"data: [DONE]\n\n"
 
 
+async def _whole_reply(stream, http: Request) -> tuple[str, str | None]:
+    """Collect a nonstreaming reply until it finishes or the client disconnects.
+
+    Starlette watches disconnects for streaming responses. Watch here too, even
+    while a request waits in the queue or processes a long prompt.
+    """
+
+    async def collect():
+        """Join the text deltas and keep the last token's finish reason."""
+        text, reason = [], None
+        async for delta, reason in stream:
+            text.append(delta)
+        return "".join(text), reason
+
+    async def disconnected():
+        """Wait for the ASGI disconnect event independently of token delivery."""
+        while (await http.receive())["type"] != "http.disconnect":
+            pass
+
+    reply = asyncio.create_task(collect())
+    left = asyncio.create_task(disconnected())
+    try:
+        await asyncio.wait((reply, left), return_when=asyncio.FIRST_COMPLETED)
+        if reply.done():
+            return reply.result()
+        left.result()  # Propagate any receive error.
+        return "", None  # The client is gone.
+    finally:
+        # Cancelling collect while it waits for a token runs generate's abort.
+        reply.cancel()
+        left.cancel()
+        await asyncio.gather(reply, left, return_exceptions=True)
+
+
 def create_app(frontend: Frontend) -> FastAPI:
     """The HTTP application: GET /v1/models and POST /v1/chat/completions."""
 
@@ -253,13 +287,8 @@ def create_app(frontend: Frontend) -> FastAPI:
         stream = frontend.generate(uid, input_ids, params)
         if request.stream:
             return StreamingResponse(_sse(stream, uid, model), media_type="text/event-stream")
-        text, reason = [], None
         try:
-            async for delta, reason in stream:
-                text.append(delta)
-                if await http.is_disconnected():  # Starlette cancels only a streamed reply.
-                    await stream.aclose()  # Its finally block aborts the request.
-                    break
+            text, reason = await _whole_reply(stream, http)
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
         return {
@@ -270,7 +299,7 @@ def create_app(frontend: Frontend) -> FastAPI:
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": "".join(text)},
+                    "message": {"role": "assistant", "content": text},
                     "finish_reason": reason,
                 }
             ],

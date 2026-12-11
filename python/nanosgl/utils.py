@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import logging
 import os
@@ -17,15 +16,6 @@ from transformers import (
     PretrainedConfig,
     PreTrainedTokenizerBase,
 )
-
-
-@functools.cache
-def compute_capability() -> tuple[int, int]:
-    """GPU architecture, e.g. (12, 0) for RTX PRO 6000; (0, 0) without a GPU.
-
-    Comparing numbers does not guarantee that a kernel supports a GPU.
-    """
-    return torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
 
 
 def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:

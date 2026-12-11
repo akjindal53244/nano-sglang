@@ -1,0 +1,433 @@
+"""Serve the engine: an OpenAI-style HTTP API, or a chat in the terminal.
+
+Two kinds of process, joined by a queue and a pipe:
+
+    client <-> frontend (tokenize, detokenize) <-> scheduler, rank 0 <-> other ranks
+
+The frontend is this process. It turns chat messages into token IDs, and sampled
+tokens back into text. Each GPU rank runs one Scheduler in its own process. Python
+runs one thread at a time, so text work in the scheduler's process would slow its loop.
+
+Down the queue go (uid, input_ids, sampling_params) to start a request,
+(uid, None, None) to abort it, and None to stop the schedulers. Up the pipe come
+lists of core.Output, one list per step. The queue is what keeps the two from
+waiting on each other: its put returns at once, so the frontend goes on reading
+outputs while a busy scheduler has yet to read its requests.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import json
+import logging
+import multiprocessing as mp
+import os
+import queue
+import signal
+import sys
+import time
+from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
+from typing import Literal
+
+import torch
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from nanosgl.config import Config, parse_args
+from nanosgl.core import Output, SamplingParams
+from nanosgl.distributed import DistributedInfo
+from nanosgl.utils import init_logger, load_tokenizer
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+logger = init_logger(__name__)
+
+
+def tokenize(tokenizer, prompt: str | list[dict[str, str]]) -> list[int]:
+    """A string is a raw prompt; a list of messages goes through the chat template."""
+    if isinstance(prompt, str):
+        return tokenizer.encode(prompt)
+    # Chat templates already insert special tokens. Tokenizing the rendered
+    # string again with add_special_tokens=True can duplicate BOS tokens.
+    return list(tokenizer.apply_chat_template(prompt, tokenize=True, add_generation_prompt=True))
+
+
+class IncrementalDecoder:
+    """Turn one request's token stream into text deltas.
+
+    Decoding tokens one at a time is wrong: a token can hold part of a UTF-8
+    character, and leading spaces depend on the previous token. So decode a small
+    overlapping window twice and emit only the text the new token added.
+    """
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.token_ids: list[int] = []
+        self.read_offset = 0  # Tokens whose text has been delivered.
+        self.context_start = 0  # Start of the overlap used to decode the next token.
+
+    def decode(self, output: Output) -> str:
+        if output.finish_reason != "stop":  # A stopping EOS is not output text.
+            self.token_ids.append(output.token_id)
+        window = self.token_ids[self.context_start :]
+        delivered = self.token_ids[self.context_start : self.read_offset]
+        new_text = self.tokenizer.decode(window)[len(self.tokenizer.decode(delivered)) :]
+        # U+FFFD means the last token ended inside a character, so wait for the
+        # next token. A final token has no successor: flush what we have.
+        if new_text and (output.finish_reason or not new_text.endswith("�")):
+            self.context_start, self.read_offset = self.read_offset, len(self.token_ids)
+            return new_text
+        return ""
+
+
+class Frontend:
+    """Start requests on the queue, and hand each output from the pipe to its client."""
+
+    def __init__(self, config: Config, requests, replies, workers: list):
+        self.config, self.requests, self.replies, self.workers = config, requests, replies, workers
+        self.tokenizer = load_tokenizer(config.model_path)
+        self.pending: dict[int, asyncio.Queue[Output]] = {}  # uid -> its client's outputs
+        self.uids = itertools.count()
+        self.tokenizing = asyncio.Lock()
+
+    async def tokenize(self, prompt: str | list[dict[str, str]]) -> list[int]:
+        """Tokenize one prompt per turn of the event loop.
+
+        Tokenizing a long prompt takes milliseconds, and the loop runs nothing else
+        meanwhile. A burst tokenized back to back would hold up every running stream,
+        and its own requests would reach the scheduler only after the last one.
+        """
+        async with self.tokenizing:
+            await asyncio.sleep(0)  # The loop now runs what became ready meanwhile.
+            return tokenize(self.tokenizer, prompt)
+
+    def receive(self) -> None:
+        """Called by the event loop whenever the scheduler has sent a step's outputs."""
+        try:
+            outputs = self.replies.recv()
+        except EOFError:  # The scheduler died; watch_workers stops the server.
+            asyncio.get_running_loop().remove_reader(self.replies.fileno())
+            return
+        for output in outputs:
+            if output.uid in self.pending:  # Otherwise its client has left.
+                self.pending[output.uid].put_nowait(output)
+
+    async def generate(self, uid: int, input_ids: list[int], params: SamplingParams):
+        """Yield (text delta, finish reason) until the request ends. Abort it if the caller leaves."""
+        self.pending[uid] = outputs = asyncio.Queue()
+        self.requests.put((uid, input_ids, params))
+        decoder, ended = IncrementalDecoder(self.tokenizer), False
+        try:
+            while not ended:
+                output = await outputs.get()
+                ended = bool(output.error or output.finish_reason)
+                if output.error:
+                    raise ValueError(output.error)
+                yield decoder.decode(output), output.finish_reason
+        finally:
+            del self.pending[uid]
+            if not ended:  # The client left first: a disconnect cancels this generator.
+                self.requests.put((uid, None, None))
+
+    async def watch_workers(self) -> None:
+        """A dead scheduler never replies. Exit, so that no client waits for it."""
+        while all(worker.is_alive() for worker in self.workers):
+            await asyncio.sleep(1)
+        logger.error("A scheduler process exited; stopping the server")
+        for worker in self.workers:
+            worker.kill()  # A scheduler ignores SIGTERM.
+        os._exit(1)
+
+
+class ChatMessage(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str
+
+
+class ChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: str
+    messages: list[ChatMessage] | None = None
+    prompt: str | None = Field(default=None, min_length=1)  # Raw-prompt extension.
+    # KV for the whole budget is reserved at admission, so keep the default finite.
+    max_tokens: int = Field(default=SamplingParams.max_tokens, gt=0)
+    temperature: float = Field(default=1.0, ge=0)
+    top_k: int = Field(default=-1, ge=-1)
+    top_p: float = Field(default=1.0, gt=0, le=1)
+    ignore_eos: bool = False
+    stream: bool = False
+    # Accept neutral SDK defaults; reject settings we cannot implement faithfully.
+    n: Literal[1] = 1
+    stop: Literal[None] = None
+    presence_penalty: Literal[0.0] = 0.0
+    frequency_penalty: Literal[0.0] = 0.0
+
+    @model_validator(mode="after")
+    def require_input(self):
+        if bool(self.messages) == bool(self.prompt):
+            raise ValueError("Provide either messages or a nonempty prompt")
+        return self
+
+
+async def _sse(stream, uid: int, model: str):
+    """Format (text delta, finish reason) pairs as server-sent chat-completion chunks."""
+
+    def event(data: dict) -> bytes:
+        return f"data: {json.dumps(data)}\n\n".encode()
+
+    first = True
+    try:
+        async for text, reason in stream:
+            delta = {"content": text}
+            if first:
+                delta["role"], first = "assistant", False
+            yield event(
+                {
+                    "id": f"chatcmpl-{uid}",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": model,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+                }
+            )
+    except ValueError as error:
+        yield event({"error": {"message": str(error), "type": "invalid_request_error"}})
+    yield b"data: [DONE]\n\n"
+
+
+def create_app(frontend: Frontend) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_app):
+        loop = asyncio.get_running_loop()
+        loop.add_reader(frontend.replies.fileno(), frontend.receive)
+        watcher = asyncio.create_task(frontend.watch_workers())
+        yield
+        watcher.cancel()
+        loop.remove_reader(frontend.replies.fileno())
+
+    app = FastAPI(title="Nano-SGLang", lifespan=lifespan)
+    model = frontend.config.model_path
+
+    @app.get("/v1/models")
+    async def models():
+        card = {"id": model, "object": "model", "created": int(time.time()), "owned_by": "nanosgl"}
+        return {"object": "list", "data": [card]}
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(request: ChatCompletionRequest, http: Request):
+        if request.model != model:
+            raise HTTPException(404, "This server hosts " + model)
+        prompt = (
+            [msg.model_dump() for msg in request.messages] if request.messages else request.prompt
+        )
+        try:
+            input_ids = await frontend.tokenize(prompt)
+        except Exception as error:  # A chat its template rejects fails only this request.
+            raise HTTPException(400, f"Could not tokenize input: {error}") from error
+        params = SamplingParams(
+            request.temperature,
+            request.top_k,
+            request.top_p,
+            request.ignore_eos,
+            request.max_tokens,
+        )
+        uid = next(frontend.uids)
+        stream = frontend.generate(uid, input_ids, params)
+        if request.stream:
+            return StreamingResponse(_sse(stream, uid, model), media_type="text/event-stream")
+        text, reason = [], None
+        try:
+            async for delta, reason in stream:
+                text.append(delta)
+                if await http.is_disconnected():  # Starlette cancels only a streamed reply.
+                    await stream.aclose()  # Its finally block aborts the request.
+                    break
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        return {
+            "id": f"chatcmpl-{uid}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "".join(text)},
+                    "finish_reason": reason,
+                }
+            ],
+        }
+
+    return app
+
+
+def next_reply(replies, workers: list):
+    """The scheduler's next message. A dead scheduler never sends one, so stop waiting."""
+    while not replies.poll(1):
+        if not all(worker.is_alive() for worker in workers):
+            raise EOFError
+    return replies.recv()
+
+
+def shell(config: Config, requests, replies, workers: list) -> None:
+    """One conversation in the terminal. /reset clears it; /exit or Ctrl-D leaves."""
+    import readline  # noqa: F401  Line editing and history for input().
+
+    tokenizer = load_tokenizer(config.model_path)
+    # The temperature that Qwen3 and Llama 3.2 suggest; one conversation can afford long replies.
+    params = SamplingParams(temperature=0.6, max_tokens=2048)
+    history = []
+    for uid in itertools.count():
+        try:
+            text = input("$ ").strip()
+        except EOFError:
+            return
+        if text == "/exit":
+            return
+        if text == "/reset":
+            history.clear()
+            continue
+        if not text:
+            continue
+        history.append({"role": "user", "content": text})
+        requests.put((uid, tokenize(tokenizer, history), params))
+        decoder, reply, output = IncrementalDecoder(tokenizer), "", None
+        while output is None or not (output.finish_reason or output.error):
+            (output,) = next_reply(replies, workers)  # One request: one output a step.
+            if not output.error:
+                delta = decoder.decode(output)
+                reply += delta
+                print(delta, end="", flush=True)
+        if output.error:  # For example, the conversation outgrew the context.
+            print(f"Error: {output.error}")
+            history.pop()
+        else:
+            print()
+            history.append({"role": "assistant", "content": reply})
+
+
+def _receive(requests, group, idle: bool) -> list[tuple | None]:
+    """The messages that arrived since the last step: the same list on every rank."""
+    messages = []
+    if requests is not None:  # Rank 0 reads the queue.
+        with suppress(queue.Empty):
+            if idle:
+                # Sleep until work arrives, but for a second at most. The other ranks
+                # wait in the broadcast below, which fails after a timeout, and the
+                # caller checks that the frontend is still there.
+                messages.append(requests.get(timeout=1))
+            while True:  # Until queue.Empty.
+                messages.append(requests.get_nowait())
+    if group is not None:
+        # Keep all TP or PP ranks in lockstep. An empty step broadcasts only a count.
+        count = torch.tensor(len(messages))
+        torch.distributed.broadcast(count, src=0, group=group)
+        if int(count):
+            packet = [messages]
+            torch.distributed.broadcast_object_list(packet, src=0, group=group)
+            messages = packet[0]
+    return messages
+
+
+@torch.inference_mode()
+def run_scheduler(config: Config, requests, replies) -> None:
+    """One GPU rank's whole life: build the engine, then step it until the frontend says stop.
+
+    Only rank 0 has the queue and the pipe. It relays each message to the other ranks.
+    """
+    from nanosgl.scheduler import Scheduler
+
+    # A terminal's Ctrl-C, `kill %1`, `timeout`, and systemd signal every process of the
+    # server. The frontend handles the signal, and stops us with a message.
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, signal.SIG_IGN)
+    scheduler = Scheduler(config)
+    group = scheduler.engine.cpu_group
+    if group is not None:
+        group.barrier().wait()
+    if replies is not None:
+        replies.send("ready")
+    if config.shell:
+        logging.disable(logging.INFO)
+    # A frontend that was killed sends no stop message. Its schedulers would keep the GPU.
+    while mp.parent_process().is_alive():
+        if scheduler.idle:
+            scheduler.cache_manager.check_integrity()
+        for message in _receive(requests, group, scheduler.idle):
+            if message is None:  # Every rank reads this at the same step, and stops.
+                scheduler.shutdown()
+                return
+            uid, input_ids, params = message
+            if input_ids is None:
+                scheduler.abort(uid)
+            else:
+                scheduler.submit(uid, input_ids, params)
+        outputs = scheduler.step()
+        if replies is not None and outputs:
+            with suppress(BrokenPipeError):  # The frontend reads no more. Its stop comes next.
+                replies.send(outputs)
+
+
+def launch_server() -> None:
+    config = parse_args(sys.argv[1:])
+    context = mp.get_context("spawn")  # A forked child cannot use CUDA.
+    requests = context.Queue()
+    requests.cancel_join_thread()  # At exit, do not wait for a scheduler that reads no more.
+    replies, replies_writer = context.Pipe(duplex=False)
+    parallel = "pp_info" if config.pp_info.size > 1 else "tp_info"
+    workers = [
+        context.Process(
+            target=run_scheduler,
+            args=(
+                replace(config, **{parallel: DistributedInfo(rank, config.world.size)}),
+                *((requests, replies_writer) if rank == 0 else (None, None)),
+            ),
+            name=f"scheduler-{rank}",
+        )
+        for rank in range(config.world.size)
+    ]
+    ready = stopping = False
+
+    def stop(signum, frame):
+        # Ctrl-C or SIGTERM, once. A launcher that forwards the signal, as `uv run` does,
+        # delivers one stop twice: the second would kill a scheduler during its cleanup.
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            raise KeyboardInterrupt
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, stop)  # Uvicorn replays the signal after it serves.
+    try:
+        for worker in workers:
+            worker.start()
+        replies_writer.close()  # Ours is a copy. Without it, a dead scheduler reads as EOF.
+        # Rank 0 reports once every rank has loaded the model.
+        logger.info(f"Scheduler {next_reply(replies, workers)}")
+        ready = True
+        if config.shell:
+            shell(config, requests, replies, workers)
+        else:
+            uvicorn.run(
+                create_app(Frontend(config, requests, replies, workers)),
+                host=config.server_host,
+                port=config.server_port,
+                timeout_graceful_shutdown=5,  # Open streams must not hold Ctrl-C up.
+            )
+    except EOFError:
+        raise SystemExit("A scheduler process exited") from None
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stopping = True  # From here on a signal changes nothing. The cleanup is short.
+        if ready:
+            # Ask the schedulers to stop, and wait for them. A killed process would
+            # skip its cleanup: NCCL, CUDA graphs, and multiprocessing locks.
+            replies.close()  # Rank 0 may be waiting for us to read outputs nobody wants.
+            requests.put(None)
+            for worker in workers:
+                worker.join(timeout=5)
+        for worker in workers:
+            if worker.is_alive():  # Still loading the model, or stuck.
+                worker.kill()

@@ -1,0 +1,300 @@
+"""Scheduling on a CPU: admission, chunked prefill, token budgets, and aborts.
+
+A real page table and KV allocator keep rows, locks, and frees observable. Only the
+GPU forward is replaced: forward() below does what it does to a request's state.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from nanosgl.config import Config
+from nanosgl.core import Batch, Output, Request, SamplingParams
+from nanosgl.engine import ForwardOutput, GraphRunner
+from nanosgl.kvcache import KVCacheManager
+from nanosgl.llm import LLM
+from nanosgl.scheduler import Scheduler
+from nanosgl.utils import load_eos_token_ids
+
+EOS = 99
+
+
+@pytest.fixture
+def scheduler():
+    """Eight request rows over four pages of four tokens, and a 16-token context."""
+    scheduler = object.__new__(Scheduler)
+    scheduler.config = Config("unused", page_size=4, max_running_req=8, max_extend_tokens=16)
+    table = torch.zeros((9, 32), dtype=torch.int32)  # The last row feeds graph padding.
+    scheduler.engine = SimpleNamespace(page_table=table, max_seq_len=16, stream=None)
+    scheduler.cache_manager = KVCacheManager(4, 4, table, "radix")
+    scheduler.free_rows = list(range(8))
+    scheduler.pending, scheduler.running, scheduler.rejected, scheduler.aborted = [], [], [], []
+    scheduler.in_flight = scheduler.stream = None  # No stream: these tests run on a CPU.
+    scheduler.eos_token_ids = {EOS}
+    return scheduler
+
+
+def admit(scheduler, prompt=(1, 2, 3), **params):
+    scheduler.submit(0, list(prompt), SamplingParams(**params))
+    (request,) = scheduler._prefill_batch().reqs
+    return request
+
+
+def forward(scheduler, request):
+    """One forward pass, as far as the request can tell: KV is allocated and lengths advance."""
+    scheduler.cache_manager.allocate_paged([request])
+    request.advance_after_forward()
+
+
+def deliver(scheduler, request, token, phase="decode"):
+    """The sampled token reaches the CPU."""
+    batch = Batch([request], phase)
+    batch.emits = [True]
+    output = ForwardOutput(None, torch.tensor([token]), SimpleNamespace(synchronize=lambda: None))
+    return scheduler._finish_batch(batch, output)
+
+
+def assert_everything_is_released(scheduler):
+    assert scheduler.idle and len(set(scheduler.free_rows)) == 8
+    scheduler.cache_manager.check_integrity()
+    assert scheduler.cache_manager.available_tokens == 16
+
+
+def test_admission_reserves_whole_pages_for_short_requests(scheduler):
+    for uid in range(7):
+        scheduler.submit(uid, [uid], SamplingParams(max_tokens=1))
+    batch = scheduler._prefill_batch()
+    assert len(batch.reqs) == 4  # Four physical pages, not sixteen one-token slots.
+    assert len(scheduler.pending) == 3
+    scheduler.cache_manager.allocate_paged(batch.reqs)
+    assert scheduler.cache_manager.free_pages.numel() == 0
+    for request in batch.reqs:
+        request.advance_after_forward()
+        scheduler._free_request(request)
+    scheduler.cache_manager.check_integrity()
+
+
+def test_prepared_batch_owns_its_flattened_inputs_kv_slots_and_sampling_tensors(scheduler):
+    scheduler.device = torch.device("cpu")
+    scheduler.engine.graph_runner = SimpleNamespace(
+        pad_batch=lambda batch: setattr(batch, "padded_reqs", batch.reqs)
+    )
+    scheduler.engine.attn_backend = SimpleNamespace(prepare_metadata=lambda batch: None)
+    object.__setattr__(scheduler.config, "model_config", SimpleNamespace(vocab_size=100))
+    scheduler.submit(0, [5, 6, 7], SamplingParams(temperature=0.5, max_tokens=1))
+    scheduler.submit(1, [8, 9], SamplingParams(max_tokens=1))
+    batch = scheduler._prefill_batch()
+    scheduler._prepare_batch(batch)
+    assert batch.input_ids.tolist() == [5, 6, 7, 8, 9]  # Ragged prompts, flattened: T = 5.
+    assert batch.positions.tolist() == [0, 1, 2, 0, 1]
+    assert batch.last_token_indices.tolist() == [2, 4]  # One logit row per request.
+    assert batch.out_loc.tolist() == [0, 1, 2, 4, 5]  # Each request writes KV to its own page.
+    assert batch.rows.tolist() == [request.table_idx for request in batch.reqs]
+    # An overlapped forward samples after step() returns, so the batch keeps these alive.
+    assert batch.sampling_args.temperatures.tolist() == [0.5, 1.0]
+    assert batch.sampling_args.greedy_mask.tolist() == [False, True]
+
+
+def test_graph_padding_rows_write_only_to_the_dummy_page(scheduler):
+    # A decode graph pads its batch with dummy requests. Their KV writes must land on
+    # the page no request owns; in a live request's row they would overwrite its KV.
+    scheduler.device = torch.device("cpu")
+    table = scheduler.engine.page_table
+    dummy = Request(-1, [0], SamplingParams(max_tokens=1), table_idx=8)
+    table[8].fill_(16)  # Slot 16: one past the four real pages of four tokens.
+    runner = object.__new__(GraphRunner)
+    runner.graph_bs_list, runner.max_graph_bs, runner.dummy_req = [1, 4], 4, dummy
+    scheduler.engine.graph_runner = runner
+    scheduler.engine.attn_backend = SimpleNamespace(prepare_metadata=lambda batch: None)
+    object.__setattr__(scheduler.config, "model_config", SimpleNamespace(vocab_size=100))
+    scheduler.submit(0, [1, 2, 3], SamplingParams(max_tokens=4))
+    scheduler.submit(1, [4, 5], SamplingParams(max_tokens=4))
+    first, second = scheduler._prefill_batch().reqs
+    forward(scheduler, first)
+    forward(scheduler, second)
+
+    batch = Batch([first, second], "decode")
+    scheduler._prepare_batch(batch)
+    assert batch.rows.tolist() == [first.table_idx, second.table_idx, 8, 8]
+    assert batch.positions.tolist() == [3, 2, 0, 0]  # Each request's next position.
+    own = [int(table[first.table_idx, 3]), int(table[second.table_idx, 2])]
+    assert batch.out_loc.tolist() == [*own, 16, 16]
+
+
+def test_chunked_prefill_splits_the_prompt_and_keeps_one_row(scheduler):
+    object.__setattr__(scheduler.config, "max_extend_tokens", 3)
+    scheduler.submit(0, list(range(7)), SamplingParams(max_tokens=2))
+    rows, chunk_lengths, intermediate = [], [], []
+    while scheduler.pending and len(rows) < 4:  # Bounded: a prompt that never completes fails.
+        request = scheduler._prefill_batch().reqs[0]
+        rows.append(request.table_idx)
+        chunk_lengths.append(request.num_new_tokens)
+        intermediate.append(request.is_prefill_chunk)
+        forward(scheduler, request)
+    assert chunk_lengths == [3, 3, 1]
+    assert intermediate == [True, True, False]
+    assert len(set(rows)) == 1
+    scheduler._free_request(request)
+    assert_everything_is_released(scheduler)
+
+
+def test_matching_prefix_is_locked_and_mapped_before_the_row_is_used(scheduler):
+    ids = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+    pages = scheduler.cache_manager._allocate(1)
+    locations = scheduler.cache_manager._page_to_token(pages)
+    scheduler.cache_manager.prefix_cache.insert_prefix(ids, locations)
+    request = admit(scheduler, prompt=[1, 2, 3, 4, 5], max_tokens=2)
+    assert request.cached_len == 4
+    assert scheduler.cache_manager.prefix_cache.protected_size == 4
+    assert torch.equal(scheduler.engine.page_table[request.table_idx, :4], locations)
+    assert request.num_new_tokens == 1  # Only the token after the cached prefix is computed.
+
+
+def test_abort_during_chunking_releases_its_row_and_pages_once(scheduler):
+    object.__setattr__(scheduler.config, "max_extend_tokens", 3)
+    request = admit(scheduler, prompt=range(7), max_tokens=2)
+    forward(scheduler, request)
+    scheduler.abort(0)
+    # Releasing KV is GPU work. It waits for the step, which runs it on the stream
+    # that allocates KV; from any other stream it would race with that one.
+    assert not request.is_finished
+    scheduler.step()
+    assert request.is_finished
+    scheduler.abort(0)  # A second abort finds nothing.
+    scheduler.step()
+    assert_everything_is_released(scheduler)
+
+
+def test_context_clipping_does_not_mutate_shared_sampling_settings(scheduler):
+    params = SamplingParams(max_tokens=10)
+    scheduler.submit(0, list(range(14)), params)
+    scheduler.submit(1, list(range(3)), params)
+    assert [request.sampling_params.max_tokens for request in scheduler.pending] == [2, 10]
+    assert params.max_tokens == 10
+
+
+@pytest.mark.parametrize("length", [0, 16, 17])
+def test_a_prompt_that_cannot_run_is_answered_with_an_error(scheduler, length):
+    scheduler.submit(42, list(range(length)), SamplingParams())
+    assert not scheduler.pending and not scheduler.idle  # The next step returns the error.
+    (output,) = scheduler.rejected
+    assert output.uid == 42 and "context limit" in output.error
+
+
+def test_overlap_delivers_the_full_output_budget_before_finishing(scheduler):
+    request = admit(scheduler, max_tokens=2)
+    forward(scheduler, request)  # Prefill samples token 10.
+    forward(scheduler, request)  # The next decode samples 11 before 10 reaches the CPU.
+    assert not request.can_decode
+    assert deliver(scheduler, request, 10, "prefill") == [Output(0, 10)]
+    assert request.num_output_tokens == 1 and not request.is_finished
+    assert deliver(scheduler, request, 11) == [Output(0, 11, "length")]
+    assert request.num_output_tokens == 2
+    assert_everything_is_released(scheduler)
+
+
+@pytest.mark.parametrize("max_tokens", [1, 2, 5])
+def test_serial_completion_has_the_same_token_budget(scheduler, max_tokens):
+    request = admit(scheduler, max_tokens=max_tokens)
+    for i in range(max_tokens):
+        forward(scheduler, request)
+        (output,) = deliver(scheduler, request, 10 + i)
+        assert (output.finish_reason == "length") == (i == max_tokens - 1)
+    assert_everything_is_released(scheduler)
+
+
+def test_eos_discards_the_overlapped_lookahead_and_frees_once(scheduler):
+    request = admit(scheduler, max_tokens=5)
+    forward(scheduler, request)
+    forward(scheduler, request)  # Submitted before the EOS below was seen.
+    assert deliver(scheduler, request, EOS) == [Output(0, EOS, "stop")]
+    assert deliver(scheduler, request, 10) == []
+    assert request.num_output_tokens == 1
+    assert_everything_is_released(scheduler)
+
+
+def test_ignored_eos_counts_toward_the_output_budget(scheduler):
+    request = admit(scheduler, max_tokens=2, ignore_eos=True)
+    forward(scheduler, request)
+    assert deliver(scheduler, request, EOS) == [Output(0, EOS)]
+    forward(scheduler, request)
+    assert deliver(scheduler, request, EOS) == [Output(0, EOS, "length")]
+    assert request.input_ids[-2:] == [EOS, EOS]
+
+
+def test_aborted_inflight_request_does_not_reply_or_free_twice(scheduler):
+    request = admit(scheduler, max_tokens=1)  # After its prefill, only the batch holds it.
+    forward(scheduler, request)
+    batch = Batch([request], "prefill")
+    batch.emits = [True]
+    arriving = ForwardOutput(None, torch.tensor([10]), SimpleNamespace(synchronize=lambda: None))
+    scheduler.in_flight = (batch, arriving)
+    scheduler.abort(0)
+    assert scheduler.step() == []  # Its token was already on the way.
+    assert_everything_is_released(scheduler)
+
+
+def fake_llm(steps):
+    """An LLM whose scheduler replays scripted step results."""
+    llm = object.__new__(LLM)
+    llm.tokenizer = SimpleNamespace(encode=lambda text: [1], decode=lambda ids: f"text{ids}")
+    llm.scheduler = SimpleNamespace(submitted=[], idle=True)
+
+    def submit(*request):
+        llm.scheduler.submitted.append(request)
+        llm.scheduler.idle = False
+
+    def step():
+        llm.scheduler.idle = len(steps) == 1
+        return steps.pop(0)
+
+    llm.scheduler.submit, llm.scheduler.step = submit, step
+    return llm
+
+
+def test_offline_generation_collects_each_prompt_and_drops_a_stopping_eos():
+    llm = fake_llm([[Output(0, 5), Output(1, 7, "length")], [Output(0, EOS, "stop")]])
+    params = SamplingParams(max_tokens=4)
+    outputs = llm.generate(["text", [3, 4]], params)
+    assert llm.scheduler.submitted == [(0, [1], params), (1, [3, 4], params)]
+    assert outputs == [{"text": "text[5]", "token_ids": [5]}, {"text": "text[7]", "token_ids": [7]}]
+
+
+def test_offline_generation_reports_a_bad_prompt_after_the_others_finish():
+    llm = fake_llm([[Output(1, None, error="too long"), Output(0, 5)], [Output(0, 6, "length")]])
+    with pytest.raises(ValueError, match="too long"):
+        llm.generate(["first", "second"], SamplingParams())
+    assert llm.scheduler.idle  # Nothing is left running, so this LLM stays usable.
+    with pytest.raises(ValueError, match="one SamplingParams per prompt"):
+        llm.generate(["first", "second"], [SamplingParams()])
+    with pytest.raises(TypeError):  # None is no prompt. The valid one before it is not queued.
+        llm.generate([[3, 4], None], SamplingParams())
+    assert len(llm.scheduler.submitted) == 2  # Only the first call's two prompts.
+
+
+def test_offline_generation_refuses_to_mix_with_an_interrupted_call():
+    llm = fake_llm([])
+    llm.scheduler.idle = False  # Ctrl-C left the last call's requests in the scheduler.
+    with pytest.raises(RuntimeError, match="did not finish"):
+        llm.generate([[3, 4]], SamplingParams())
+    assert llm.scheduler.submitted == []
+
+
+def test_offline_generation_after_shutdown_says_the_llm_is_closed():
+    llm = fake_llm([])
+    llm.scheduler.shutdown = lambda: None
+    llm.shutdown()
+    with pytest.raises(RuntimeError, match="closed"):
+        llm.generate([[3, 4]], SamplingParams())
+    llm.shutdown()  # Closing twice is harmless.
+
+
+def test_stop_tokens_come_from_every_config(tmp_path):
+    assert load_eos_token_ids(str(tmp_path), SimpleNamespace(eos_token_id=[1, 2])) == {1, 2}
+    # Qwen3's config.json names <|im_end|>; only generation_config adds <|endoftext|>.
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id": [151645, 151643]}')
+    config = SimpleNamespace(eos_token_id=151645)
+    assert load_eos_token_ids(str(tmp_path), config) == {151645, 151643}
+    # A multimodal checkpoint may name its stop token only in the text decoder's config.
+    config = SimpleNamespace(eos_token_id=None, text_config=SimpleNamespace(eos_token_id=2))
+    assert load_eos_token_ids(str(tmp_path), config) == {2, 151645, 151643}

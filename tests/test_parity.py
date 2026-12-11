@@ -1,0 +1,759 @@
+"""The parity gate must fail on corruption, and the tables must match the reports."""
+
+import copy
+import importlib.util
+import json
+import math
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+spec = importlib.util.spec_from_file_location("parity_helpers", Path(__file__).parent / "parity.py")
+parity = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(parity)
+
+OTHERS = [6, 7, 8, 9]  # Tokens that fill a top-5 row behind the forced token.
+
+
+def row(target, score):
+    """A top-5 row whose likeliest token is the forced one; the others are far behind."""
+    return [target, *OTHERS], [score, -20.0, -21.0, -22.0, -23.0]
+
+
+def set_scores(report, scores):
+    """Give the single sequence these forced-token scores, with matching top-5 rows."""
+    targets = (report["prompts"][0] + report["continuations"][0])[1:]
+    rows = [row(target, score) for target, score in zip(targets, scores, strict=True)]
+    report["logprobs"] = [list(scores)]
+    report["top_ids"] = [[ids for ids, _ in rows]]
+    report["top_logprobs"] = [[values for _, values in rows]]
+
+
+@pytest.fixture
+def reference():
+    report = {
+        "format_version": parity.FORMAT_VERSION,
+        "engine": "sglang",
+        "model": "same-model",
+        "model_commit": "same-revision",
+        "dtype": "bfloat16",
+        "gpu": "Test GPU",
+        "packages": {"sglang": "1.2.3"},
+        "prompts": [[1, 2]],
+        "tokenized": [[1, 2]],
+        "continuations": [[3, 4, 5]],
+        "greedy": [[3, 4, 5]],
+        "natural": [[3, 4, 11]],
+        "finish": [["stop", 2]],
+    }
+    set_scores(report, [-1.0] * 4)
+    return report
+
+
+def compare(tmp_path, reference, *candidates):
+    paths = [tmp_path / f"{i}.json" for i in range(len(candidates) + 1)]
+    for path, report in zip(paths, (reference, *candidates)):
+        path.write_text(json.dumps(report))
+    return parity.compare(list(map(str, paths)))
+
+
+def test_identical_reports_pass_with_zero_everywhere(tmp_path, reference):
+    measured = parity.metrics(copy.deepcopy(reference), reference)
+    assert compare(tmp_path, reference, copy.deepcopy(reference)) == 0
+    assert [measured[key] for key in ("median", "max", "decode_max", "top5_max", "kl_max")] == [
+        0
+    ] * 5
+    assert measured["same_top"] == 1 and measured["greedy_identical"] == 1
+    assert parity.cells(measured)[0] == "1/1" and len(parity.cells(measured)) == len(parity.COLUMNS)
+
+
+def test_median_keeps_positions_where_only_one_engine_is_certain(tmp_path, reference):
+    # Below every maximum limit. With max(a, b) the filter drops all four positions
+    # and the median is vacuously zero.
+    candidate = copy.deepcopy(reference)
+    set_scores(reference, [-0.15] * 4)
+    set_scores(candidate, [-0.01] * 4)
+    measured, beyond = parity.verdict(candidate, reference, "dense")
+    assert measured["median"] == pytest.approx(0.14) and "median" in beyond
+    assert "max" not in beyond and compare(tmp_path, reference, candidate) == 1
+
+
+def test_decode_error_too_small_for_the_prefill_limit_still_fails(tmp_path, reference):
+    # Measured: a decode RoPE position off by one moved Qwen3-0.6B by only 0.287.
+    candidate = copy.deepcopy(reference)
+    set_scores(candidate, [-1.0, -1.0, -1.0, -1.25])
+    beyond = parity.verdict(candidate, reference, "dense")[1]
+    assert "decode_max" in beyond and "max" not in beyond
+
+
+def test_decode_limit_skips_the_first_continuation_token(reference):
+    # forced[0] is scored by the last prefill position, under the prefill limit.
+    candidate = copy.deepcopy(reference)
+    set_scores(candidate, [-1.0, -1.25, -1.0, -1.0])
+    assert parity.logprob_errors(candidate, reference)[2] == [0.0, 0.0]
+    assert "decode_max" not in parity.verdict(candidate, reference, "dense")[1]
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("bad_side", ["reference", "candidate"])
+@pytest.mark.parametrize("key", ["logprobs", "top_logprobs"])
+def test_nonfinite_scores_fail_on_either_side(tmp_path, reference, bad_value, bad_side, key):
+    candidate = copy.deepcopy(reference)
+    rows = (reference if bad_side == "reference" else candidate)[key][0]
+    if key == "logprobs":
+        rows[-1] = bad_value
+    else:
+        rows[-1][-1] = bad_value
+    assert compare(tmp_path, reference, candidate) == 1
+
+
+def test_greedy_divergence_alone_does_not_fail_identical_scores(tmp_path, reference):
+    candidate = copy.deepcopy(reference)
+    candidate["greedy"] = [[9, 9, 9]]
+    assert compare(tmp_path, reference, candidate) == 0
+    assert parity.metrics(candidate, reference)["greedy_identical"] == 0
+
+
+def test_maximum_error_includes_mutually_certain_positions(reference):
+    candidate = copy.deepcopy(reference)
+    set_scores(reference, [-0.001] * 4)
+    set_scores(candidate, [-0.001, -0.001, -0.001, -0.02])
+    measured = parity.metrics(candidate, reference)
+    assert measured["median"] == 0 and measured["max"] == pytest.approx(0.019)
+
+
+def test_the_median_covers_uncertain_positions_and_the_means_are_means(reference):
+    candidate = copy.deepcopy(reference)
+    set_scores(reference, [-0.001, -0.001, -0.001, -1.0])
+    set_scores(candidate, [-0.001, -0.001, -0.001, -1.1])
+    measured = parity.metrics(candidate, reference)
+    assert measured["median"] == pytest.approx(0.1)  # Over all four it would be 0.
+    assert (
+        measured["top5_mean"] == pytest.approx(0.025) and measured["kl_mean"] < measured["kl_max"]
+    )
+
+
+def test_cells_follow_the_column_order():
+    measured = {
+        "prompts": 7,
+        "prompt_id_mismatches": 1,
+        "median": 0.01,
+        "max": 0.2,
+        "decode_max": 0.1,
+        "same_top": 0.5,
+        "flip_max": 0.3,
+        "top5_mean": 0.04,
+        "top5_max": 0.5,
+        "kl_mean": 1e-3,
+        "kl_max": 2e-2,
+        "greedy_identical": 5,
+        "stop_mismatches": 2,
+        "stops_by_token": 4,
+    }
+    assert dict(zip(parity.COLUMNS, parity.cells(measured), strict=True)) == {
+        "Prompt IDs equal": "6/7",
+        "Log-prob error: median / max / decode max": "0.010 / 0.200 / 0.100",
+        "Same top token": "50.0% (largest flip 0.300)",
+        "Top-5 log-prob difference: mean / max": "0.040 / 0.500",
+        "KL: mean / max": "1.0e-03 / 2.0e-02",
+        "Greedy identical": "5/7",
+        "Stops agree": "5/7 (4 at a stop token)",
+    }
+
+
+def test_identical_all_certain_scores_have_a_defined_median(tmp_path, reference):
+    set_scores(reference, [0.0] * 4)
+    assert compare(tmp_path, reference, copy.deepcopy(reference)) == 0
+
+
+def test_a_flip_between_nearly_tied_tokens_passes_but_a_real_disagreement_fails(reference):
+    reference["top_logprobs"][0][0] = [-1.0, -1.02, -3.0, -4.0, -5.0]  # 2 leads 6 by 0.02.
+    near_tie = copy.deepcopy(reference)
+    near_tie["top_ids"][0][0] = [6, 2, 7, 8, 9]  # Here 6 leads the forced token 2 by 0.01.
+    near_tie["top_logprobs"][0][0] = [-0.99, -1.0, -3.0, -4.0, -5.0]
+    measured, beyond = parity.verdict(near_tie, reference, "dense")
+    assert (measured["same_top"], beyond) == (0.75, [])
+    assert measured["flip_max"] == pytest.approx(0.03)
+
+    stranger = copy.deepcopy(reference)
+    stranger["top_ids"][0][0] = [99, 2, 6, 7, 8]  # The reference never listed token 99:
+    stranger["top_logprobs"][0][0] = [-0.5, -1.0, -2.0, -3.0, -4.0]  # it scores -5 or less.
+    measured, beyond = parity.verdict(stranger, reference, "dense")
+    assert "flip_max" in beyond and measured["flip_max"] == pytest.approx(0.5 + 4.0)
+
+
+def test_a_flip_among_exactly_tied_tokens_is_no_disagreement(reference):
+    # Measured on Llama-3.2-1B: five digits tie at -2.277, so which five are listed is chance.
+    reference["logprobs"][0][0] = -3.0  # The forced token 2 is not among them.
+    reference["top_ids"][0][0] = [10, 11, 12, 13, 14]
+    reference["top_logprobs"][0][0] = [-2.277] * 5
+    candidate = copy.deepcopy(reference)
+    candidate["top_ids"][0][0] = [15, 10, 11, 12, 13]  # Token 15 was sixth in the reference.
+    candidate["top_logprobs"][0][0] = [-2.213, -2.338, -2.338, -2.338, -2.338]
+    measured, beyond = parity.verdict(candidate, reference, "dense")
+    assert beyond == [] and measured["flip_max"] == pytest.approx(0.125)
+
+
+def one_position(report, probabilities, forced):
+    """One scored position over tokens 10, 11, ...: the forced token's score and the top five."""
+    top = sorted(range(len(probabilities)), key=lambda i: -probabilities[i])[: parity.TOP_K]
+    report["prompts"] = report["tokenized"] = [[1]]
+    report["continuations"] = report["greedy"] = [[forced]]
+    report["logprobs"] = [[math.log(probabilities[forced - 10])]]
+    report["top_ids"] = [[[10 + i for i in top]]]
+    report["top_logprobs"] = [[[math.log(probabilities[i]) for i in top]]]
+
+
+def test_kl_sees_a_sharper_distribution_and_never_exceeds_the_exact_value(reference):
+    # One position over a vocabulary of eight tokens; the engines keep their own top five.
+    p = [0.4, 0.3, 0.1, 0.08, 0.06, 0.03, 0.02, 0.01]
+    q = [x**1.5 for x in p]
+    q = [x / sum(q) for x in q]  # The same logits at a lower temperature.
+    exact = sum(a * math.log(a / b) for a, b in zip(p, q))
+    candidate = copy.deepcopy(reference)
+    one_position(reference, p, forced=10), one_position(candidate, q, forced=10)
+    measured = parity.metrics(candidate, reference)
+    assert 0.5 * exact < measured["kl_max"] <= exact
+    assert measured["top5_max"] == pytest.approx(abs(math.log(q[4] / p[4])))
+
+
+@pytest.mark.parametrize(
+    "p,q,forced",
+    [
+        (
+            [0.5, 0.3, 0.1, 0.05, 0.03, 0.005, 0.005, 0.005, 0.004, 0.001],
+            [0.5, 0.005, 0.005, 0.005, 0.004, 0.3, 0.1, 0.05, 0.03, 0.001],
+            10,
+        ),
+        # Ours gives 0.4 to a token that the reference does not list. The reference
+        # spreads that chance over many tokens, most of which it cannot list either.
+        ([0.5, 0.001, *[0.499 / 39] * 39], [0.5, 0.4, *[0.1 / 39] * 39], 10),
+        # The engines swapped: the reference gives 0.4 to a token that ours does not list.
+        ([0.5, 0.4, *[0.1 / 39] * 39], [0.5, 0.001, *[0.499 / 39] * 39], 10),
+        # Five-way ties, so the different top tokens are no flip. Token 20 is in neither row.
+        ([0.19] * 5 + [0.008] * 5 + [0.006, 0.004], [0.008] * 5 + [0.19] * 5 + [0.006, 0.004], 20),
+    ],
+    ids=[
+        "four-tokens-listed-alone",
+        "one-token-only-ours-lists",
+        "one-token-only-the-reference-lists",
+        "no-shared-token",
+    ],
+)
+def test_kl_sees_chance_on_tokens_that_only_one_engine_lists(reference, p, q, forced):
+    # The forced token scores the same and no top token flips: only the KL can fail these.
+    # One bucket for every token that the rows do not share would measure 0.03 at most.
+    exact = sum(a * math.log(a / b) for a, b in zip(p, q))
+    candidate = copy.deepcopy(reference)
+    one_position(reference, p, forced), one_position(candidate, q, forced)
+    measured, beyond = parity.verdict(candidate, reference, "dense")
+    assert beyond == ["kl_mean", "kl_max"] and 0.5 * exact < measured["kl_max"] <= exact
+
+
+def test_kl_allows_for_the_five_decimals_that_reports_keep():
+    # Ours leaves 5e-7 outside its top five. Rounded as in a report, its five add up to
+    # more than one, as if the token that the reference gives 1% were impossible for us.
+    p = [0.4, 0.25, 0.2, 0.1, 0.04, 0.01]
+    q = [0.4, 0.25, 0.2, 0.1, 0.05 - 5e-7, 5e-7]
+    exact = sum(a * math.log(a / b) for a, b in zip(p, q))
+    theirs, ours = ({i: round(math.log(x), 5) for i, x in enumerate(row[:5])} for row in (p, q))
+    assert sum(map(math.exp, ours.values())) > 1
+    assert 0.5 * exact < parity.kl_lower_bound(theirs, ours) <= exact
+
+
+def test_kl_caps_a_token_by_the_fifth_probability_of_the_engine_that_does_not_list_it():
+    # The reference lists five of its six equal tokens, and ours lists the other five.
+    # With the two engines' fifths exchanged, the result would be 0.059: above the exact KL.
+    p, q = [1 / 6] * 6, [1 / 7] * 5 + [2 / 7]
+    exact = sum(a * math.log(a / b) for a, b in zip(p, q))
+    theirs, ours = {i: math.log(p[i]) for i in range(5)}, {i: math.log(q[i]) for i in range(1, 6)}
+    assert 0.5 * exact < parity.kl_lower_bound(theirs, ours) <= exact + 1e-5
+
+
+def test_kl_limits_see_probability_that_moved_between_other_tokens(reference):
+    # The forced token scores the same and stays on top: only the KL can fail this.
+    candidate = copy.deepcopy(reference)
+    reference["top_logprobs"][0][0] = [-1.0, -1.2, -20.0, -21.0, -22.0]
+    candidate["top_logprobs"][0][0] = [-1.0, -2.2, -20.0, -21.0, -22.0]
+    assert parity.verdict(candidate, reference, "dense")[1] == ["kl_mean", "kl_max"]
+
+
+def test_reports_that_share_no_top_token_show_no_top5_difference(reference):
+    candidate = copy.deepcopy(reference)  # The forced tokens score -1.0, below all five.
+    candidate["top_ids"] = [[[10, 11, 12, 13, 14]] * 4]
+    candidate["top_logprobs"] = [[[-0.5, -0.6, -0.7, -0.8, -0.9]] * 4]
+    measured = parity.metrics(candidate, reference)  # A 0.000 would read as agreement.
+    assert measured["top5_max"] == math.inf and parity.cells(measured)[3] == "inf / inf"
+
+
+def test_top5_difference_skips_tokens_far_below_the_top_one(reference):
+    # Measured on the 30B MoE: beside a token at probability 1, the others sat at -18
+    # in one engine and -24 in the other. Nobody samples them, and the KL ignores them.
+    candidate = copy.deepcopy(reference)
+    reference["top_logprobs"][0][0] = [-1.0, -1.5, -24.0, -25.0, -27.5]
+    candidate["top_logprobs"][0][0] = [-1.0, -1.7, -18.0, -19.0, -19.5]
+    measured = parity.metrics(candidate, reference)
+    assert measured["top5_max"] == pytest.approx(0.2) and measured["kl_max"] < 0.01
+
+
+def test_a_wrong_stop_or_a_wrong_prompt_id_fails(reference):
+    early = copy.deepcopy(reference)
+    early["finish"] = [["stop", 1]]  # Stopped one token before the reference did.
+    assert parity.verdict(early, reference, "dense")[1] == ["stop_mismatches"]
+    retokenized = copy.deepcopy(reference)
+    retokenized["tokenized"] = [[1, 1, 2]]  # For example, a doubled BOS token.
+    assert parity.verdict(retokenized, reference, "dense")[1] == ["prompt_id_mismatches"]
+    assert parity.cells(parity.metrics(retokenized, reference))[0] == "0/1"
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("continuations", [[3, 4, 6]]),
+        ("prompts", [[1, 7]]),
+        ("dtype", "float16"),
+        ("model", "other-model"),
+        ("model_commit", "other-revision"),
+        ("logprobs", [[-1.0] * 3]),
+        ("logprobs", [[-1.0] * 5]),
+        ("logprobs", [[]]),
+        ("prompts", []),
+        ("format_version", 2),
+        ("top_ids", [[[2, 6, 7, 8, 9]] * 4]),  # Every row is the first position's row.
+        ("top_logprobs", [[[-1.0, -2.0, -3.0, -4.0, -5.0]] * 3]),
+        ("tokenized", []),
+        ("finish", []),
+    ],
+)
+def test_incomparable_or_incomplete_reports_fail(tmp_path, reference, key, value):
+    candidate = copy.deepcopy(reference)
+    candidate[key] = value
+    assert compare(tmp_path, reference, candidate) == 1
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["positive", "unsorted", "fractional ID", "four tokens", "twin", "paused", "half a token"],
+)
+def test_each_malformed_row_is_rejected_by_its_own_check(reference, damage):
+    if damage in ("paused", "half a token"):  # Only "stop" or "length", and a whole count.
+        reference["finish"] = [["paused", 2]] if damage == "paused" else [["stop", 2.5]]
+    elif damage == "positive":
+        set_scores(reference, [0.5, -1.0, -1.0, -1.0])
+    elif damage == "unsorted":  # The forced token 2 is unlisted and below all five.
+        reference["top_ids"][0][0] = [6, 7, 8, 9, 10]
+        reference["top_logprobs"][0][0] = [-0.5, -0.4, -0.3, -0.2, -0.1]
+    elif damage == "fractional ID":
+        reference["greedy"] = [[3.0, 4, 5]]
+    elif damage == "four tokens":
+        reference["top_ids"][0] = [ids[:4] for ids in reference["top_ids"][0]]
+    else:
+        reference["top_ids"][0][0] = [2, 6, 6, 8, 9]
+    with pytest.raises(ValueError):
+        parity.validate_report(reference)
+
+
+def test_a_forced_token_outside_the_top_five_must_score_below_all_of_them(reference):
+    reference["top_ids"][0][0] = [6, 7, 8, 9, 10]  # The forced token 2 is not listed.
+    reference["top_logprobs"][0][0] = [-0.1, -0.2, -0.3, -0.4, -0.5]
+    parity.validate_report(reference)  # Its score, -1.0, is below the fifth entry.
+    reference["logprobs"][0][0] = -0.45
+    with pytest.raises(ValueError, match="line up"):
+        parity.validate_report(reference)
+
+
+def test_one_failing_candidate_fails_the_comparison_and_the_command(
+    monkeypatch, tmp_path, reference, capsys
+):
+    broken = copy.deepcopy(reference)
+    set_scores(broken, [-1.0, -1.0, -1.0, -9.0])
+    assert compare(tmp_path, reference, broken, copy.deepcopy(reference)) == 1
+    assert "0.json, dense limits" in capsys.readouterr().out
+    monkeypatch.setattr(
+        sys, "argv", ["parity.py", "compare", *map(str, sorted(tmp_path.iterdir()))]
+    )
+    assert parity.main() == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert "1.json: FAIL on max, decode_max" in lines[1] and "2.json: PASS" in lines[3]
+
+
+def test_an_unreadable_candidate_fails_without_hiding_the_next_one(tmp_path, reference, capsys):
+    assert compare(tmp_path, reference, [1, 2], copy.deepcopy(reference)) == 1
+    paths = [str(tmp_path / name) for name in ("0.json", "missing.json", "2.json")]
+    assert parity.compare(paths) == 1
+    assert capsys.readouterr().out.count("2.json: PASS") == 2
+
+
+@pytest.mark.parametrize("downloaded", ["same-revision", "wrong-revision"])
+def test_dump_pins_and_records_the_downloaded_snapshot_revision(
+    monkeypatch, tmp_path, reference, downloaded
+):
+    reference_path, output = tmp_path / "reference.json", tmp_path / "output.json"
+    reference_path.write_text(json.dumps(reference))
+    calls = []
+
+    def snapshot(model, **kwargs):
+        calls.append((model, kwargs["revision"]))
+        return f"/cache/snapshots/{downloaded}"
+
+    def scored(model_path, dtype, given, **settings):
+        assert (model_path, dtype, settings) == (
+            f"/cache/snapshots/{downloaded}",
+            "bfloat16",
+            {"fault": None},
+        )
+        measured = ("tokenized", "greedy", "logprobs", "top_ids", "top_logprobs", "finish")
+        return {key: copy.deepcopy(given[key]) for key in measured}
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot)
+    monkeypatch.setattr(parity, "dump_nanosgl", scored)
+    monkeypatch.setattr("torch.cuda.get_device_name", lambda device: "Test GPU")
+    args = SimpleNamespace(
+        reference=str(reference_path),
+        model="same-model",
+        dtype="bfloat16",
+        revision=None,
+        engine="nanosgl",
+        options="{}",
+        fault=None,
+        out=str(output),
+    )
+    if downloaded == "same-revision":
+        parity.dump(args)
+        report = json.loads(output.read_text())
+        assert (report["model_commit"], report["gpu"]) == ("same-revision", "Test GPU")
+        assert parity.verdict(report, reference, "dense")[1] == []
+    else:
+        with pytest.raises(ValueError, match="revision"):
+            parity.dump(args)
+        assert not output.exists()
+    assert calls == [("same-model", "same-revision")]
+
+
+def test_a_local_checkpoint_records_no_revision_and_cannot_stand_in_for_a_pinned_one(
+    monkeypatch, tmp_path, reference
+):
+    keys = ("tokenized", "greedy", "logprobs", "top_ids", "top_logprobs", "natural", "finish")
+    measured = {key: reference[key] for key in keys}
+    monkeypatch.setattr(parity, "dump_hf", lambda model_path, dtype: copy.deepcopy(measured))
+    monkeypatch.setattr("torch.cuda.get_device_name", lambda device: "Test GPU")
+    arguments = {"model": str(tmp_path), "dtype": "bfloat16", "revision": "some-revision"}
+    arguments.update(options="{}", fault=None, out=str(tmp_path / "hf.json"))
+    parity.dump(SimpleNamespace(engine="hf", reference=None, **arguments))
+    assert json.loads((tmp_path / "hf.json").read_text())["model_commit"] is None
+
+    reference["model"] = str(tmp_path)  # Its model_commit names a Hub revision.
+    (tmp_path / "pinned.json").write_text(json.dumps(reference))
+    with pytest.raises(ValueError, match="not the revision"):
+        parity.dump(
+            SimpleNamespace(engine="nanosgl", reference=str(tmp_path / "pinned.json"), **arguments)
+        )
+
+
+def test_dump_passes_the_rank_count_the_fault_and_the_reference_dtype_on(
+    monkeypatch, tmp_path, reference
+):
+    # A local directory: nothing is downloaded.
+    reference.update(model=str(tmp_path), model_commit=None, dtype="float16")
+    path, output = tmp_path / "reference.json", tmp_path / "output.json"
+    path.write_text(json.dumps(reference))
+    seen = []
+
+    def ranks(model_path, dtype, given, kind, size, **settings):
+        seen.append((model_path, dtype, kind, size, settings))
+        measured = ("tokenized", "greedy", "logprobs", "top_ids", "top_logprobs", "finish")
+        return {key: copy.deepcopy(given[key]) for key in measured}
+
+    monkeypatch.setattr(parity, "dump_nanosgl_ranks", ranks)
+    monkeypatch.setattr("torch.cuda.get_device_name", lambda device: "Test GPU")
+    parity.dump(
+        SimpleNamespace(
+            reference=str(path),
+            model=str(tmp_path),
+            dtype="bfloat16",  # The reference's dtype and revision win over these two.
+            revision="some-revision",
+            engine="nanosgl",
+            options='{"pp": 2}',
+            fault="decode-rope-shift",
+            out=str(output),
+        )
+    )
+    assert seen == [(str(tmp_path), "float16", "pp", 2, {"fault": "decode-rope-shift"})]
+    report = json.loads(output.read_text())
+    assert (report["options"], report["fault"]) == ({"pp": 2}, "decode-rope-shift")
+    assert report["dtype"] == "float16"
+
+
+def test_dump_refuses_arguments_that_would_record_a_false_report(tmp_path, reference):
+    path = tmp_path / "reference.json"
+    path.write_text(json.dumps(reference))
+    for engine, given in (("nanosgl", None), ("sglang", str(path)), ("hf", str(path))):
+        with pytest.raises(ValueError, match="needs --reference"):
+            parity.dump(SimpleNamespace(engine=engine, reference=given))
+    arguments = {"engine": "sglang", "reference": None, "model": "same-model"}
+    for fault, options in (("decode-rope-shift", "{}"), (None, '{"tp": 2}')):
+        with pytest.raises(ValueError, match="nanosgl only"):
+            parity.dump(SimpleNamespace(**arguments, fault=fault, options=options))
+    arguments.update(engine="nanosgl", reference=str(path), fault=None, options="{}")
+    with pytest.raises(ValueError, match="of the same --model"):
+        parity.dump(SimpleNamespace(**{**arguments, "model": "other-model"}))
+    del reference["natural"]  # A nano-sglang report: it holds no free run to replay.
+    path.write_text(json.dumps(reference))
+    with pytest.raises(ValueError, match="must be an hf or sglang report"):
+        parity.dump(SimpleNamespace(**arguments))
+    path.write_text("{}")  # An empty file is a bad reference, not a missing one.
+    with pytest.raises(ValueError, match="Unsupported report format"):
+        parity.dump(SimpleNamespace(**arguments))
+
+
+def test_worker_exit_does_not_hide_a_just_flushed_queue_result(monkeypatch):
+    import multiprocessing as mp
+    import queue
+
+    report = {"result": "last worker's flushed report"}
+    results = Mock()
+    results.get.side_effect = [queue.Empty, report]
+    workers = [Mock(exitcode=0), Mock(exitcode=0)]
+    for worker in workers:
+        worker.is_alive.return_value = False
+    context = SimpleNamespace(Queue=lambda: results, Process=Mock(side_effect=workers))
+    monkeypatch.setattr(mp, "get_context", lambda method: context)
+    assert parity.dump_nanosgl_ranks("unused", "float16", {}, "pp", 2, fault=None) == report
+    assert context.Process.call_args.kwargs["args"][-1] == {"fault": None}
+    results.close.assert_called_once()
+    results.join_thread.assert_called_once()
+
+
+def test_sglang_adapter_reads_prefill_and_decode_scores_from_one_request(monkeypatch):
+    prompt = [1, 2, 3]
+    tokenizer = SimpleNamespace(chat_template=None, encode=lambda text: prompt)
+    requests = []
+
+    def scored(token, logprob):
+        return (logprob, token, None)
+
+    class Engine:
+        tokenizer_manager = SimpleNamespace(tokenizer=tokenizer)
+
+        def __init__(self, **kwargs):
+            assert kwargs["dtype"] == "float16"
+
+        def generate(self, *, input_ids, sampling_params, **kwargs):
+            requests.append((input_ids, sampling_params, kwargs))
+            if not kwargs:  # The free run: one token, then a stop token.
+                reason = {"type": "stop", "matched": 7}
+                return {"output_ids": [5, 7], "meta_info": {"finish_reason": reason}}
+            new = list(range(40, 40 + parity.MAX_NEW_TOKENS))
+            top = [[scored(token, -1.0 - k) for k in range(parity.TOP_K)] for token in range(400)]
+            meta = {
+                "input_token_logprobs": [scored(1, None), scored(2, -0.2), scored(3, -0.3)],
+                "output_token_logprobs": [scored(token, -token / 100) for token in new],
+                "input_top_logprobs": [None, top[2], top[3]],
+                "output_top_logprobs": [top[token] for token in new],
+            }
+            return {"output_ids": new, "meta_info": meta}
+
+        def shutdown(self):
+            requests.append("shutdown")
+
+    monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace(Engine=Engine))
+    report = parity.dump_sglang("unused", "float16")
+    count = len(parity.RAW) + 1
+    assert report["tokenized"] == [prompt] * count and requests[-1] == "shutdown"
+    assert requests[0][0] == prompt and requests[0][1]["ignore_eos"] is True
+    assert requests[0][2] == {"return_logprob": True, "logprob_start_len": 0, "top_logprobs_num": 5}
+    assert requests[1][:2] == (prompt, {"temperature": 0, "max_new_tokens": parity.STOP_BUDGET})
+    assert report["greedy"][0] == list(range(40, 72))
+    assert report["logprobs"][0] == [-0.2, -0.3] + [-token / 100 for token in range(40, 72)]
+    assert report["top_ids"][0][:3] == [[2] * 5, [3] * 5, [40] * 5]
+    assert report["top_logprobs"][0][-1] == [-1.0, -2.0, -3.0, -4.0, -5.0]
+    assert (report["natural"], report["finish"]) == ([[5, 7]] * count, [["stop", 1]] * count)
+
+
+def test_chat_prompts_are_added_only_with_a_template_and_as_plain_id_lists():
+    calls = []
+
+    def apply_chat_template(messages, **kwargs):
+        calls.append((messages, kwargs))
+        return [7, 8]
+
+    tokenizer = SimpleNamespace(chat_template="{{ x }}", apply_chat_template=apply_chat_template)
+    texts = parity.prompt_texts(tokenizer)
+    assert len(texts) == len(parity.RAW) + 1 + len(parity.CHAT)
+    assert len(parity.prompt_texts(SimpleNamespace(chat_template=None))) == len(parity.RAW) + 1
+    assert parity.tokenize(tokenizer, texts[-1]) == [7, 8]
+    assert calls == [
+        (
+            [{"role": "user", "content": parity.CHAT[-1]}],
+            {"tokenize": True, "add_generation_prompt": True, "return_dict": False},
+        )
+    ]
+
+
+@pytest.fixture
+def repository(monkeypatch, tmp_path, reference):
+    """A scratch repository with one registered model and its reference report."""
+    monkeypatch.setattr(parity, "ROOT", tmp_path)
+    monkeypatch.setattr(parity, "REPORTS", tmp_path / "docs/parity")
+    model = {"model": "same-model", "limits": "dense", "variants": {"tp2": {"tp": 2}}}
+    monkeypatch.setattr(parity, "MODELS", {"toy": {**model, "faults": ["decode-rope-shift"]}})
+    folder = tmp_path / "docs/parity/toy"
+    folder.mkdir(parents=True)
+    (folder / "sglang.json").write_text(json.dumps(reference))
+    for path in (tmp_path / "README.md", tmp_path / "docs/parity/README.md"):
+        path.write_text("Before.\n<!-- parity:start -->\nstale\n<!-- parity:end -->\nAfter.\n")
+    return folder
+
+
+def test_tables_show_each_report_and_demand_that_faults_are_caught(
+    monkeypatch, repository, reference
+):
+    broken = copy.deepcopy(reference)
+    set_scores(broken, [-1.0, -1.0, -1.0, -9.0])
+    fault = repository / "broken-decode-rope-shift.json"
+    for path, report in (("nanosgl", reference), ("nanosgl-tp2", reference), (fault.stem, broken)):
+        (repository / f"{path}.json").write_text(json.dumps(report))
+    (repository / "nanosgl-removed-variant.json").write_text("not in MODELS, so not read")
+    summary, details, ok = parity.tables()
+    assert ok and "| same-model | 1/1 | 0.000 / 0.000 / 0.000 |" in summary
+    assert "| PASS: 2 of 2 runs, 1 of 1 faults caught |" in summary
+    assert "SGLang 1.2.3, bfloat16, Test GPU" in summary
+    rows = details.splitlines()[2:5]
+    assert [row.split("|")[1].strip() for row in rows] == [
+        "`toy/nanosgl.json`",
+        "`toy/nanosgl-tp2.json`",
+        "`toy/broken-decode-rope-shift.json`",
+    ]
+    assert rows[2].endswith("| FAIL, as intended (max, decode_max, kl_mean, kl_max) |")
+    assert "Limits, dense: `median` ≤ 0.06" in details
+
+    readme, guide = repository.parents[2] / "README.md", repository.parent / "README.md"
+    readme.write_text(readme.read_text() + "A second <!-- parity:end --> in prose stays.\n")
+    assert parity.write_tables() == 0 and parity.write_tables() == 0  # Rewriting changes nothing.
+    start, end = "<!-- parity:start -->", "<!-- parity:end -->"
+    after = f"After.\nA second {end} in prose stays.\n"
+    assert readme.read_text() == f"Before.\n{start}\n{summary}\n{end}\n{after}"
+    assert guide.read_text() == f"Before.\n{start}\n{details}\n{end}\nAfter.\n"
+    readme.write_text("No markers here.\n")
+    with pytest.raises(ValueError, match="README.md needs"):
+        parity.write_tables()
+
+    fault.write_text(json.dumps(reference))  # A fault that nothing caught.
+    summary, details, ok = parity.tables()
+    assert not ok and "NOT CAUGHT" in details
+    assert "| FAIL: 2 of 2 runs, 0 of 1 faults caught |" in summary
+    fault.write_text(json.dumps(broken))
+    off = copy.deepcopy(reference)
+    set_scores(off, [-1.0, -2.0, -1.0, -1.0])
+    (repository / "nanosgl-tp2.json").write_text(json.dumps(off))  # A healthy run that fails.
+    summary, details, ok = parity.tables()
+    assert not ok and "| FAIL (max, kl_mean, kl_max) |" in details
+    assert "| FAIL: 1 of 2 runs, 1 of 1 faults caught |" in summary
+    monkeypatch.setitem(parity.LIMITS, "wide", {"max": 5.0})  # Each model names its limits.
+    monkeypatch.setitem(parity.MODELS["toy"], "limits", "wide")
+    assert parity.tables()[2] and "Limits, wide: `max` ≤ 5.0" in parity.tables()[1]
+    (repository / "nanosgl.json").unlink()  # No row may be published without its report.
+    with pytest.raises(ValueError, match="toy/nanosgl.json.*parity.py run toy"):
+        parity.tables()
+
+
+def test_run_reuses_a_committed_reference_and_records_every_configuration(
+    monkeypatch, repository, reference
+):
+    commands = []
+
+    def record(command, **kwargs):
+        assert kwargs["check"] is True  # A failed dump must stop the run.
+        commands.append([str(part) for part in command])
+        out = Path(commands[-1][commands[-1].index("--out") + 1])
+        out.write_text(json.dumps(reference))
+
+    monkeypatch.setattr(parity.subprocess, "run", record)
+    monkeypatch.setattr(parity.os, "chdir", lambda path: None)
+    assert parity.run(["toy"]) == 1  # The recorded "fault" equals the reference: not caught.
+    script = str(Path(parity.__file__).resolve())
+    nanosgl = [sys.executable, script, "dump", "--model", "same-model", "--engine", "nanosgl"]
+    nanosgl += ["--reference", str(repository / "sglang.json")]
+    assert commands == [
+        [*nanosgl, "--out", str(repository / "nanosgl.json")],
+        [*nanosgl, "--options", '{"tp": 2}', "--out", str(repository / "nanosgl-tp2.json")],
+        [
+            *nanosgl,
+            "--fault",
+            "decode-rope-shift",
+            "--out",
+            str(repository / "broken-decode-rope-shift.json"),
+        ],
+    ]
+
+    python = repository.parents[2] / ".parity/sglang/bin/python"
+    python.parent.mkdir(parents=True)
+    python.touch()  # With the SGLang environment, the reference is recorded again first.
+    commands.clear()
+    parity.run([])
+    sglang = [str(python), script, "dump", "--model", "same-model", "--engine", "sglang"]
+    sglang += ["--out", str(repository / "sglang.json"), "--dtype", "bfloat16"]
+    assert commands[0] == [*sglang, "--revision", "same-revision"] and len(commands) == 4
+    with pytest.raises(ValueError, match="Not in MODELS: other"):
+        parity.run(["other"])
+    (repository / "sglang.json").unlink()
+    python.unlink()
+    with pytest.raises(SystemExit, match="install SGLang"):
+        parity.run(["toy"])
+
+
+def test_run_makes_a_tiny_checkpoint_and_records_its_transformers_reference(
+    monkeypatch, repository
+):
+    commands = []
+
+    def record(command, **kwargs):
+        assert kwargs["check"] is True
+        commands.append([str(part) for part in command])
+
+    monkeypatch.setattr(parity.subprocess, "run", record)
+    monkeypatch.setattr(parity.os, "chdir", lambda path: None)
+    monkeypatch.setattr(parity, "write_tables", lambda: 0)
+    tiny = {"model": ".parity/absent/yarn", "reference": "hf", "dtype": "float16"}
+    monkeypatch.setattr(parity, "MODELS", {"tiny": {**tiny, "limits": "dense"}})
+    assert parity.run(["tiny"]) == 0
+    script = Path(parity.__file__).resolve()
+    dump = [sys.executable, str(script), "dump", "--model", ".parity/absent/yarn", "--engine"]
+    folder = repository.parent / "tiny"
+    assert commands == [
+        [sys.executable, str(script.with_name("make_tiny_checkpoints.py")), ".parity/absent"],
+        [*dump, "hf", "--out", str(folder / "hf.json"), "--dtype", "float16"],
+        [
+            *dump,
+            "nanosgl",
+            "--reference",
+            str(folder / "hf.json"),
+            "--out",
+            str(folder / "nanosgl.json"),
+        ],
+    ]
+
+
+def test_committed_reports_pass_and_the_published_tables_show_them():
+    summary, details, ok = parity.tables()
+    assert ok, details  # Every healthy run passes; every deliberate fault is caught.
+    for path, body in (
+        (parity.ROOT / "README.md", summary),
+        (parity.REPORTS / "README.md", details),
+    ):
+        assert f"<!-- parity:start -->\n{body}\n<!-- parity:end -->" in path.read_text(), path
+    for name, model in parity.MODELS.items():  # Nothing is missing, and nothing is stale.
+        expected = {model.get("reference", "sglang"), *parity.candidates(model)}
+        assert {path.stem for path in (parity.REPORTS / name).glob("*.json")} == expected, name
+    folders = {path.name for path in parity.REPORTS.iterdir() if path.is_dir()}
+    assert folders == set(parity.MODELS)
+    # Pipeline stages only hand the hidden state on: PP=2 repeats the one-process numbers.
+    for name, single in (("qwen3-0.6b", "nanosgl-graphs"), ("qwen3-30b-a3b", "nanosgl")):
+        one, two = (
+            json.loads((parity.REPORTS / name / f"{stem}.json").read_text())
+            for stem in (single, "nanosgl-pp2")
+        )
+        assert all(one[key] == two[key] for key in ("logprobs", "top_logprobs", "greedy")), name

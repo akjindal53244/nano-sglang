@@ -1,0 +1,235 @@
+"""Admission and one scheduling step: which requests run next, and what they return.
+
+Start at Scheduler.step: choose prefill or decode, submit GPU work, then retire a
+completed batch. Callers use three methods: submit, abort, and step. llm.py drives
+them in one process; server.py drives them from a queue.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from itertools import accumulate, chain
+
+import torch
+from nanosgl.config import Config
+from nanosgl.core import Batch, Output, Request, SamplingParams
+from nanosgl.engine import Engine, ForwardOutput, make_device_tensor, prepare_sampling_args
+from nanosgl.kvcache import KVCacheManager
+from nanosgl.utils import align_ceil, load_eos_token_ids
+
+
+class Scheduler:
+    def __init__(self, config: Config):
+        self.engine = Engine(config)
+        self.config = config = self.engine.config  # Resolved backend and allocation page size.
+        self.device = self.engine.device
+        # Scheduling is GPU work too: the page table, the free list, and batch metadata
+        # are tensors. With overlap it has its own stream, so it does not queue behind
+        # the forward that is still running on the engine's.
+        self.stream = torch.cuda.Stream(self.device) if config.overlap else self.engine.stream
+        # [requests + 1]: each row's latest sampled token, which its next decode reads
+        # on the GPU without waiting for the CPU copy. The extra row feeds graph padding.
+        rows = len(self.engine.page_table)
+        self.next_tokens = torch.zeros(rows, dtype=torch.int32, device=self.device)
+        self.free_rows = list(range(config.max_running_req))
+        self.cache_manager = KVCacheManager(
+            self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type
+        )
+        self.eos_token_ids = load_eos_token_ids(config.model_path, config.hf_config)
+        self.pending: list[Request] = []  # Waiting, or partway through a chunked prefill.
+        self.running: list[Request] = []  # Decoding. Lists keep the same order on every rank.
+        self.in_flight: tuple[Batch, ForwardOutput] | None = None
+        self.rejected: list[Output] = []  # Errors that the next step returns.
+        self.aborted: list[int] = []  # Requests that the next step stops.
+
+    @property
+    def idle(self) -> bool:
+        # A final GPU-to-CPU copy can still be pending after decode becomes empty.
+        waiting = self.pending or self.running or self.in_flight
+        return not (waiting or self.rejected or self.aborted)
+
+    def submit(self, uid: int, input_ids: list[int], params: SamplingParams) -> None:
+        """Queue a request. If it cannot run, the next step returns its error."""
+        room = self.engine.max_seq_len - len(input_ids)
+        if not input_ids or room < 1:
+            error = (
+                "Prompt must contain tokens and leave room for output "
+                f"within the {self.engine.max_seq_len}-token context limit."
+            )
+            self.rejected.append(Output(uid, None, error=error))
+            return
+        # Clip a copy: callers often share one SamplingParams between prompts.
+        params = replace(params, max_tokens=min(params.max_tokens, room))
+        self.pending.append(Request(uid, list(input_ids), params))
+
+    def abort(self, uid: int) -> None:
+        """Stop a request wherever it is. It returns no more tokens."""
+        # The next step does it. Releasing KV pages is GPU work, and only a step
+        # runs GPU work, on one stream: a second stream could read the free list
+        # before the first had finished writing it.
+        self.aborted.append(uid)
+
+    def _abort(self, uid: int) -> None:
+        for index, pending in enumerate(self.pending):
+            if pending.uid == uid:
+                self.pending.pop(index)
+                if pending.table_idx >= 0:  # Admitted: a chunked prefill is underway.
+                    self._free_request(pending)
+                return
+        candidates = list(self.running)
+        if self.in_flight is not None:
+            candidates += self.in_flight[0].reqs
+        for request in candidates:
+            if request.uid == uid and not request.is_finished:
+                self._free_request(request)
+                return
+
+    @torch.inference_mode()
+    def step(self) -> list[Output]:
+        """Submit one batch, and return the tokens that are ready to deliver."""
+        # With overlap, this step's bookkeeping runs while the previous forward does.
+        # That forward reads only its own copies of the metadata, never page_table.
+        with torch.cuda.stream(self.stream):
+            for uid in self.aborted:
+                self._abort(uid)
+            self.aborted = []
+            outputs, self.rejected = self.rejected, []
+            batch = self._prefill_batch()  # Prompts first; otherwise all running requests decode.
+            if batch is None and self.running:
+                batch = Batch(list(self.running), "decode")
+            current = None
+            if batch is not None:
+                self._prepare_batch(batch)
+                with torch.cuda.stream(self.engine.stream):
+                    if self.config.overlap:
+                        self.engine.stream.wait_stream(self.stream)
+                    current = (batch, self._run_batch(batch))
+
+            # Overlap queues the next forward BEFORE waiting for the prior CPU
+            # token copy. Serial mode consumes this forward in the same step.
+            completed = self.in_flight if self.config.overlap else current
+            if completed is not None:
+                outputs += self._finish_batch(*completed)
+            self.in_flight = current if self.config.overlap else None
+            return outputs
+
+    def _future_kv_tokens(self, cached_len: int, target_len: int) -> int:
+        # Reserve whole pages, not just token counts. The last sampled token
+        # needs no KV: it is never fed through the model again.
+        page_size = self.config.page_size
+        return align_ceil(target_len, page_size) - align_ceil(cached_len, page_size)
+
+    def _prefill_batch(self) -> Batch | None:
+        budget = self.config.max_extend_tokens
+        reserved = sum(
+            self._future_kv_tokens(r.cached_len, r.max_total_len - 1) for r in self.running
+        )
+        scheduled = []
+        for request in self.pending:
+            if budget == 0 or (request.table_idx < 0 and not self._admit(request, reserved)):
+                break
+            reserved += self._future_kv_tokens(request.cached_len, request.max_total_len - 1)
+            request.scheduled_len = min(request.cached_len + budget, request.prompt_len)
+            budget -= request.num_new_tokens
+            scheduled.append(request)
+        # An unfinished prompt keeps its place at the front of the queue.
+        chunks = [r for r in scheduled if r.is_prefill_chunk]
+        self.pending = chunks + self.pending[len(scheduled) :]
+        return Batch(scheduled, "prefill") if scheduled else None
+
+    def _admit(self, request: Request, reserved: int) -> bool:
+        """Give a new request a row and its cached prefix, if its KV budget fits."""
+        if not self.free_rows:
+            return False
+        # Cache KV, not logits: recompute at least the final prompt token.
+        prefix = torch.tensor(request.input_ids[:-1], dtype=torch.int32)
+        handle = self.cache_manager.prefix_cache.match_prefix(prefix)
+        needed = self._future_kv_tokens(handle.cached_len, request.max_total_len - 1)
+        # Lock before counting: a matched prefix that was evictable is no longer available.
+        self.cache_manager.lock(handle)
+        if needed + reserved > self.cache_manager.available_tokens:
+            self.cache_manager.unlock(handle)
+            return False
+        request.table_idx, request.cache_handle = self.free_rows.pop(), handle
+        request.cached_len = handle.cached_len
+        if handle.cached_len:  # Point the row at the shared prefix's KV slots.
+            row = self.engine.page_table[request.table_idx, : handle.cached_len]
+            row.copy_(handle.get_matched_indices())
+        return True
+
+    def _prepare_batch(self, batch: Batch) -> None:
+        """Allocate KV pages, then copy the batch's inputs and metadata to the GPU."""
+        self.engine.graph_runner.pad_batch(batch)
+        self.cache_manager.allocate_paged(batch.reqs)
+        device, reqs = self.device, batch.padded_reqs
+        # One entry per new token, T in all: its position, and its request's page-table row.
+        positions = list(chain(*(range(r.cached_len, r.scheduled_len) for r in reqs)))
+        token_rows = list(chain(*([r.table_idx] * r.num_new_tokens for r in reqs)))
+        batch.positions = make_device_tensor(positions, torch.int32, device)
+        token_rows = make_device_tensor(token_rows, torch.int64, device)
+        batch.out_loc = self.engine.page_table[token_rows, batch.positions.long()]  # [T] KV slots
+        batch.rows = make_device_tensor([r.table_idx for r in reqs], torch.int64, device)
+        if batch.is_prefill:  # Prompt tokens come from CPU; decode reads next_tokens instead.
+            chunks = (r.input_ids[r.cached_len : r.scheduled_len] for r in batch.reqs)
+            batch.input_ids = make_device_tensor(list(chain(*chunks)), torch.int32, device)
+            # The model needs one logit row per request, regardless of the
+            # attention library's private metadata representation.
+            ends = accumulate(r.num_new_tokens for r in batch.reqs)
+            batch.last_token_indices = make_device_tensor(
+                [e - 1 for e in ends], torch.int64, device
+            )
+        self.engine.attn_backend.prepare_metadata(batch)
+        vocab_size = self.config.model_config.vocab_size
+        batch.sampling_args = prepare_sampling_args(batch, device, vocab_size)
+        batch.emits = [not r.is_prefill_chunk for r in batch.reqs]
+
+    def _run_batch(self, batch: Batch) -> ForwardOutput:
+        rows = batch.rows
+        if batch.is_decode:  # The previous samples may not have reached the CPU yet.
+            batch.input_ids = self.next_tokens[rows]
+        forward = self.engine.forward_batch(batch, batch.sampling_args)
+        # A prefill chunk's sample is discarded, and harmless here: the request's
+        # final chunk overwrites this slot before any decode reads it.
+        self.next_tokens[rows[: batch.size]] = forward.next_tokens_gpu
+        # rows was made on the metadata stream. The write above is queued behind
+        # copy_done_event, the last thing a later step waits for. Tell the allocator,
+        # or it could reuse rows' memory before the write runs.
+        rows.record_stream(self.engine.stream)
+        # dict.fromkeys drops duplicates and keeps order, identically on every rank.
+        self.running = [r for r in dict.fromkeys(self.running + batch.reqs) if r.can_decode]
+        return forward
+
+    def _finish_batch(self, batch: Batch, forward: ForwardOutput) -> list[Output]:
+        """Wait for a batch's tokens to reach the CPU, then retire the requests that end."""
+        forward.copy_done_event.synchronize()
+        outputs = []
+        for index, (request, emits) in enumerate(zip(batch.reqs, batch.emits)):
+            # Overlap may submit a lookahead before EOS/cancellation is
+            # observed. Intermediate chunks and retired requests never reply.
+            if not emits or request.is_finished:
+                continue
+            token_id, reason = int(forward.next_tokens_cpu[index]), None
+            request.input_ids.append(token_id)
+            # Only delivered CPU tokens count toward the output budget;
+            # scheduled_len may already include the following forward.
+            if not request.sampling_params.ignore_eos and token_id in self.eos_token_ids:
+                reason = "stop"
+            elif request.num_output_tokens >= request.sampling_params.max_tokens:
+                reason = "length"
+            outputs.append(Output(request.uid, token_id, reason))
+            if reason is not None:
+                self._free_request(request)
+            elif batch.is_prefill:
+                self.cache_manager.cache_req(request, finished=False)
+        return outputs
+
+    def _free_request(self, request: Request) -> None:
+        request.is_finished = True
+        if request in self.running:
+            self.running.remove(request)
+        self.free_rows.append(request.table_idx)
+        self.cache_manager.cache_req(request, finished=True)
+
+    def shutdown(self) -> None:
+        torch.cuda.synchronize(self.device)
+        self.engine.shutdown()

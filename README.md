@@ -1,0 +1,228 @@
+# Nano-SGLang
+
+A small LLM inference engine for learning how serving works, from a chat message
+to GPU execution and back. This educational revamp builds on
+[sgl-project/mini-sglang](https://github.com/sgl-project/mini-sglang), with the
+readability goals of [nanoGPT](https://github.com/karpathy/nanoGPT) and
+[nanochat](https://github.com/karpathy/nanochat).
+
+The package is **13 Python files, about 3,400 lines, and no native code**. The
+transformer is an ordinary PyTorch `nn.Module`. One scheduler handles both offline
+and online inference. The optimizations remain visible: continuous batching,
+chunked prefill, paged KV storage, radix prefix reuse, CUDA graphs, CPU/GPU
+overlap, tensor and pipeline parallelism, and routed experts.
+
+| File | What it owns |
+|---|---|
+| [llm.py](python/nanosgl/llm.py) | Offline API: submit prompts, step the scheduler, collect tokens |
+| [scheduler.py](python/nanosgl/scheduler.py) | Which requests run next: admission, prefill and decode batches, overlap |
+| [engine.py](python/nanosgl/engine.py) | One GPU: weights, KV sizing, CUDA graphs, the forward pass, sampling |
+| [model.py](python/nanosgl/model.py) | The transformer, RoPE, tensor-parallel layers, checkpoint loading |
+| [attention.py](python/nanosgl/attention.py) | Attention kernels over paged KV |
+| [kvcache.py](python/nanosgl/kvcache.py) | KV storage, page allocation, the radix prefix cache |
+| [moe.py](python/nanosgl/moe.py) | Routed experts (Qwen3-MoE) |
+| [server.py](python/nanosgl/server.py) | HTTP and shell: text in, text out, one scheduler process per rank |
+| [core.py](python/nanosgl/core.py), [config.py](python/nanosgl/config.py), [distributed.py](python/nanosgl/distributed.py), [utils.py](python/nanosgl/utils.py) | Request and batch state, settings, ranks, helpers |
+
+## Run it
+
+The reference environment is **Linux, Python 3.12, PyTorch 2.9.1 with CUDA 12.8**.
+You need an NVIDIA GPU, a compatible driver, the CUDA toolkit (`nvcc`), a C++
+compiler, and Python's headers (`python3.12-dev` if you use the system Python):
+FlashInfer and Triton compile kernels on first use, and the first launch can take
+about a minute.
+
+```bash
+git clone https://github.com/akjindal53244/nano-sglang
+cd nano-sglang
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -e '.[dev]' -c constraints.txt --torch-backend cu128
+python -m nanosgl --model Qwen/Qwen3-0.6B --shell
+```
+
+Try `What is 2+2? /no_think`. Qwen3 otherwise may produce a long thinking trace.
+`/reset` clears the conversation; `/exit` closes the workers.
+
+This checkout is tested on **RTX PRO 6000 Blackwell (SM120)**. `--attn auto` selects
+FlashInfer for both phases there. Backend performance tuning remains in
+[TODO.md](TODO.md). [constraints.txt](constraints.txt) records the tested direct
+dependency versions; it is a reference environment, not a complete platform lock.
+
+## Follow a single request
+
+Start without graphs, overlap, or prefix reuse. Then enable each optimization
+and compare the output IDs. The same scheduler executes both versions.
+
+```python
+from nanosgl.core import SamplingParams
+from nanosgl.llm import LLM
+
+with LLM(
+    "Qwen/Qwen3-0.6B",
+    num_page_override=16384,  # A small, fixed KV pool for this example.
+    max_seq_len_override=2048,
+    max_running_req=4,
+    cuda_graph_bs=[],  # No CUDA graphs: faster startup for one prompt.
+    overlap=False,
+    cache_type="naive",
+) as llm:
+    ids = llm.tokenizer.apply_chat_template(
+        [{"role": "user", "content": "What is 2+2?"}],
+        tokenize=True,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    result = llm.generate([ids], SamplingParams(temperature=0, max_tokens=32))
+    print(result[0]["text"])
+```
+
+String inputs to `LLM.generate` are raw prompts. Supply chat-template IDs, as
+above, when matching the shell or HTTP behavior.
+
+Read [model.py](python/nanosgl/model.py) first if you want to begin with the
+familiar transformer. To trace execution, follow
+[llm.py](python/nanosgl/llm.py) → [scheduler.py](python/nanosgl/scheduler.py) →
+[engine.py](python/nanosgl/engine.py) → the model. The
+[walkthrough guide](docs/learning-guide.md) explains the state and memory
+invariants.
+
+## Serve chat over HTTP
+
+```bash
+python -m nanosgl --model Qwen/Qwen3-0.6B \
+    --max-running-requests 8 --cuda-graph-max-bs 8
+```
+
+```bash
+curl http://127.0.0.1:1919/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"Qwen/Qwen3-0.6B", "messages":[{"role":"user","content":"What is 2+2? /no_think"}], "temperature":0, "max_tokens":64}'
+```
+
+Add `"stream":true` for SSE output. `/v1/models` lists the loaded model. This is a
+small chat-completions API: it supports text messages, temperature, top-k, top-p,
+output budgets, and cancellation. Send `"prompt"` instead of `"messages"` to skip
+the chat template. `max_tokens` defaults to 1024, since admission reserves KV for
+the whole budget. Unsupported settings such as tools, stop strings, multiple
+completions, and nonzero penalties are rejected. Usage token counts are currently
+omitted.
+
+The server is two kinds of process. The frontend serves HTTP, applies the chat
+template, and turns tokens back into text. Each GPU rank runs a scheduler in its
+own process. A queue carries requests to the schedulers, and a pipe brings their
+tokens back. If a scheduler dies, the server exits with a nonzero code.
+
+## Check correctness
+
+```bash
+python -m pytest -q
+python tests/smoke.py --report /tmp/nanosgl-reference.json
+python tests/smoke.py --serial --no-graph --page-size 16 \
+    --compare /tmp/nanosgl-reference.json
+```
+
+The GPU smoke workload repeats prompts, forces chunked prefill, pads decode batches,
+checks that a cache hit preserves the logit distribution, and checks KV accounting.
+Its last line gives the cached logits' mean shift, largest shift, and cosine against
+the cold run.
+Reports include checkpoint and software revisions, source hashes, input IDs, and
+output IDs. Use a local Hub snapshot path with `--model` to freeze the checkpoint.
+CPU tests need no model download.
+
+On this SM120 setup, the hybrid backend can also be checked with:
+
+```bash
+python tests/smoke.py --attn fi,trtllm --compare /tmp/nanosgl-reference.json
+```
+
+## Parity with SGLang
+
+[tests/parity.py](tests/parity.py) measures how closely this engine reproduces
+[SGLang](https://github.com/sgl-project/sglang) on the same checkpoint, dtype, and
+token IDs. SGLang generates 32 greedy tokens for each prompt. Nano-SGLang is then
+forced through those same tokens, so a rounding difference that changes one argmax
+cannot shorten the comparison. All numbers are in nats.
+
+<!-- parity:start -->
+| Model | Prompt IDs equal | Log-prob error: median / max / decode max | Same top token | Top-5 log-prob difference: mean / max | KL: mean / max | Greedy identical | Stops agree | Result |
+|---|---|---|---|---|---|---|---|---|
+| Qwen/Qwen3-0.6B | 7/7 | 0.022 / 0.447 / 0.086 | 98.8% (largest flip 0.125) | 0.037 / 0.549 | 4.5e-04 / 1.5e-02 | 6/7 | 7/7 (4 at a stop token) | PASS: 4 of 4 runs, 1 of 1 faults caught |
+| unsloth/Qwen2.5-0.5B | 3/3 | 0.017 / 0.340 / 0.125 | 98.9% (largest flip 0.250) | 0.039 / 0.372 | 4.4e-04 / 5.2e-03 | 2/3 | 3/3 (1 at a stop token) | PASS: 1 of 1 runs |
+| NousResearch/Llama-3.2-1B | 3/3 | 0.021 / 0.303 / 0.098 | 96.0% (largest flip 0.250) | 0.029 / 0.290 | 2.8e-04 / 3.6e-03 | 2/3 | 3/3 (1 at a stop token) | PASS: 1 of 1 runs |
+| Qwen/Qwen3-30B-A3B | 7/7 | 0.039 / 3.207 / 0.192 | 99.5% (largest flip 0.375) | 0.059 / 3.207 | 1.3e-03 / 1.0e-01 | 7/7 | 7/7 (2 at a stop token) | PASS: 3 of 3 runs, 1 of 1 faults caught |
+
+Measured against SGLang 0.5.23, bfloat16, NVIDIA RTX PRO 6000 Blackwell Workstation Edition.
+<!-- parity:end -->
+
+| Column | Meaning |
+|---|---|
+| Prompt IDs equal | Prompts that both engines' tokenizers and chat templates turn into the same IDs |
+| Log-prob error | The difference in the forced token's log-probability, at every position. The median skips positions where both engines are more than 95% sure. Decode max covers only the tokens that decode steps produce |
+| Same top token | Positions where both engines rank the same token first. Where they differ, the flip is how far the engines disagree about those two tokens. bf16 rounding moves a logit near 30 by 0.125, so flips between near-ties are that small. The reports keep top fives for the last 288 positions of each sequence, so this column and the next two cover those |
+| Top-5 log-prob difference | The same difference, over every token that both engines list in their top five and that either finds at least 1% as likely as its top token |
+| KL | KL(SGLang ‖ Nano-SGLang) at each of those positions, from below. Tokens that both top fives list count one by one. The tokens that only SGLang lists are one bucket, and all the others are another. How much Nano-SGLang gives the first bucket is unknown, but each token outside its top five has at most its fifth probability. The same is done for the tokens that only Nano-SGLang lists, and the larger result counts. The full value cannot be smaller, beyond the reports' rounding |
+| Greedy identical | Prompts whose 32 freely generated tokens are the same. bf16 rounding can flip a near-tie, so this is reported and not required |
+| Stops agree | Given SGLang's free run, Nano-SGLang stops at no earlier token, and treats the last token as SGLang did: as a stop token, or as an ordinary one |
+
+A run passes when its prompt IDs and stops agree and its log-prob error, largest
+flip, and KL stay within limits. `Result` counts every recorded run of a model: the
+default configuration in this table and, where listed, TP=2, PP=2, and chunked
+prefill with CUDA graphs and overlap. A fault is a deliberately broken run, which
+the limits must reject. [docs/parity](docs/parity/README.md) has every run and the
+limits. To measure again, or to add a model (one entry in `MODELS`):
+
+```bash
+python tests/parity.py run              # Every model; rewrites the tables.
+python tests/parity.py run qwen3-0.6b   # One model.
+```
+
+The script's docstring shows how to install SGLang in its own environment. Without
+it, `run` reuses the committed SGLang reports. `pytest` checks that the committed
+reports pass and that these tables match them.
+
+## Scope and switches
+
+Run `python -m nanosgl --help` for the CLI. Useful switches are `--attn`,
+`--page-size`, `--cache naive`, `--disable-overlap`, `--cuda-graph-max-bs 0`,
+`--max-prefill-length`, `--tp`, and `--pp`.
+
+The implemented decoder families are Llama, Qwen2/2.5, Qwen3, Qwen3-MoE, and the
+Mistral text decoder. The exact architecture table lives in `model.py`.
+Hybrid/recurrent attention, sliding-window attention, vision input, quantization,
+and speculative decoding are outside this implementation; a checkpoint with an
+active sliding window is rejected at load. Qwen3.8-27B support is follow-up work.
+
+`--tp N` splits each layer across N ranks; `--pp N` splits the decoder into N stages
+of layers. They are alternatives, not a grid. With fewer GPUs than ranks, ranks
+share a GPU and NCCL runs over loopback TCP: slow, but the real code path, so both
+can be studied on one GPU. Only that single-GPU mode has been tested so far.
+
+Optional tools have separate dependencies:
+
+```bash
+uv pip install -e '.[benchmark]' -c constraints.txt  # OpenAI client + Parquet reader
+```
+
+See [benchmark/README.md](benchmark/README.md) for workloads and timing definitions.
+
+## Todo
+
+1. **Model support.** Qwen3.8-27B (dense, multimodal) and Inkling-2-mini (MoE,
+   multimodal, looped architecture).
+2. **A conceptual walkthrough of the code.** Short chapters in the style of a blog
+   post. Each one teaches a concept, checks it with calculations, and connects it to
+   the code in this repository. Each ends with a few questions and answers, and a few
+   tips and facts worth remembering.
+3. **Talk to it.** Host the code and the chapters, with a chatbot on top, similar to
+   the one in the verl repository. Ask it anything: it can refer to the code and the
+   chapters, and search and fetch from the web.
+4. **Coding assignments.** One or two exercises on this codebase, such as fixing a
+   bug or extending the engine with a new feature.
+5. **Multi-GPU support.** `--tp` and `--pp` are tested only with every rank on one
+   GPU. Run and validate both across several GPUs.
+
+[TODO.md](TODO.md) has engineering notes for Qwen3.8-27B, for item 5, and for
+attention backend tuning.
+
+Nano-SGLang is released under the [MIT license](LICENSE).

@@ -1,0 +1,269 @@
+"""Engine decisions on a CPU: memory sizing, graph sizes, sampling, and the attention glue."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+from nanosgl.config import Config, cuda_graph_sizes
+from nanosgl.core import Batch, Request, SamplingParams
+from nanosgl.distributed import DistributedInfo
+from nanosgl.engine import (
+    Engine,
+    GraphRunner,
+    largest_prefill,
+    page_table_width,
+    prepare_sampling_args,
+    resolve_engine_config,
+    sample,
+)
+from nanosgl.kvcache import KVCacheManager
+
+
+def config_with_context(context: int, **settings) -> Config:
+    config = Config("unused", **settings)
+    object.__setattr__(config, "model_config", SimpleNamespace(max_position=context))
+    return config
+
+
+@pytest.mark.parametrize(
+    "capability,requested,page_size,expected",
+    [
+        ((8, 0), "auto", 1, ("fi", 1)),
+        ((9, 0), "auto", 1, ("fi", 1)),
+        ((10, 0), "auto", 1, ("trtllm", 64)),
+        ((10, 3), "auto", 1, ("trtllm", 64)),
+        ((12, 0), "auto", 1, ("fi", 1)),  # RTX PRO 6000 / GeForce Blackwell
+        ((12, 0), "auto", 16, ("fi", 16)),
+        ((12, 0), "fi,trtllm", 1, ("fi,trtllm", 64)),  # TRT-LLM needs pages of 16, 32, or 64.
+        ((12, 0), "trtllm", 32, ("trtllm", 32)),
+    ],
+)
+def test_attention_backend_and_page_size_follow_the_gpu(
+    monkeypatch, capability, requested, page_size, expected
+):
+    monkeypatch.setattr("nanosgl.engine.compute_capability", lambda: capability)
+    config = Config("unused", attention_backend=requested, page_size=page_size)
+    resolved = resolve_engine_config(config)
+    assert (resolved.attention_backend, resolved.page_size) == expected
+    assert (config.attention_backend, config.page_size) == (requested, page_size)
+
+
+@pytest.mark.parametrize(
+    "max_running_req,context,expected",
+    [
+        (32, 64, [63] * 32),
+        (3, 64, [63, 63, 63]),
+        (1, 64, [63]),
+        (3, 8192, [683, 683, 682]),
+        (4096, 64, [1] * 4096),  # More rows than budget: a full decode batch is the largest.
+    ],
+)
+def test_warmup_covers_the_largest_batch_the_scheduler_can_form(max_running_req, context, expected):
+    # Several short prompts can fill the prefill budget when one alone cannot.
+    config = config_with_context(context, max_running_req=max_running_req, max_extend_tokens=2048)
+    assert largest_prefill(config) == expected
+
+
+@pytest.mark.parametrize("page_size,context", [(64, 990), (64, 32), (256, 2000), (16, 990), (1, 7)])
+def test_the_longest_request_fits_its_page_table_row(page_size, context):
+    # Pages are allocated whole, so the last one may pass the context limit. On a GPU,
+    # a write past the end of the row is an out-of-bounds index that stops the engine.
+    config = config_with_context(context, page_size=page_size)
+    page_table = torch.zeros((1, page_table_width(config)), dtype=torch.int32)
+    manager = KVCacheManager(context // page_size + 1, page_size, page_table, "naive")
+    longest = Request(0, [0] * (context - 1), SamplingParams(max_tokens=1), table_idx=0)
+    manager.allocate_paged([longest])
+    assert page_table[0, : context - 1].tolist() == list(range(context - 1))
+
+
+@pytest.mark.parametrize("ranks_per_gpu", [1, 2])
+def test_automatic_kv_sizing_shares_device_memory_once(ranks_per_gpu):
+    config = Config("unused", tp_info=DistributedInfo(0, ranks_per_gpu), memory_ratio=0.9)
+    model = SimpleNamespace(head_dim=128, num_kv_heads=4, num_layers=48)
+    object.__setattr__(config, "model_config", model)
+    engine = object.__new__(Engine)
+    engine.ranks_per_gpu = ranks_per_gpu
+    initial_free, current_free, activations = 94 << 30, 34 << 30, 1 << 30
+    engine._sync_get_memory = lambda: current_free
+
+    pages = engine._determine_num_pages(initial_free, activations, config)
+    page_bytes = 2 * 48 * (4 // ranks_per_gpu) * 128 * config.dtype.itemsize
+    # All ranks together must leave room for the ratio's headroom and each one's
+    # activation peak. The remaining capacity should miss that bound by <1 page/rank.
+    remaining = current_free - pages * page_bytes * ranks_per_gpu
+    reserved = (1 - config.memory_ratio) * initial_free + activations * ranks_per_gpu
+    assert 0 <= remaining - reserved < page_bytes * ranks_per_gpu
+
+
+@pytest.mark.parametrize(
+    "limit,expected", [(0, []), (1, [1]), (3, [1, 2]), (8, [1, 2, 4, 8]), (20, [1, 2, 4, 8, 16])]
+)
+def test_cuda_graph_sizes_respect_the_requested_limit(limit, expected):
+    assert cuda_graph_sizes(limit) == expected
+
+
+def test_decode_batches_pad_to_the_next_captured_size():
+    runner = object.__new__(GraphRunner)
+    runner.graph_bs_list, runner.max_graph_bs, runner.dummy_req = [1, 4], 4, "padding"
+
+    def padded_size(size, phase="decode"):
+        batch = Batch(["request"] * size, phase)
+        runner.pad_batch(batch)
+        return batch.padded_size
+
+    # Five requests exceed every captured graph, so that batch runs eagerly, unpadded.
+    assert [padded_size(n) for n in (1, 2, 3, 4, 5)] == [1, 4, 4, 4, 5]
+    assert padded_size(2, "prefill") == 2  # Graphs replay decode only.
+
+
+def sampling_args(*params, vocab_size):
+    requests = [SimpleNamespace(sampling_params=p) for p in params]
+    return prepare_sampling_args(Batch(requests, "decode"), torch.device("cpu"), vocab_size)
+
+
+def test_mixed_sampling_keeps_greedy_tied_maxima_deterministic(monkeypatch):
+    import flashinfer.sampling as sampling
+
+    args = sampling_args(
+        SamplingParams(temperature=0, top_p=0.5),
+        SamplingParams(temperature=1),
+        vocab_size=3,
+    )
+    logits = torch.tensor([[5.0, 5.0, 0.0], [0.0, 0.0, 5.0]])
+    monkeypatch.setattr(sampling, "softmax", lambda values, *a, **kw: values.softmax(-1))
+    monkeypatch.setattr(sampling, "top_p_sampling_from_probs", lambda *a: torch.tensor([1, 2]))
+    # The sampler deliberately selects the *other* tied maximum for row 0.
+    # Exact greedy semantics require argmax's first index, even in this batch.
+    assert sample(logits, args).tolist() == [0, 2]
+
+
+SAMPLERS = [
+    "sampling_from_probs",
+    "top_k_sampling_from_probs",
+    "top_p_sampling_from_probs",
+    "top_k_top_p_sampling_from_probs",
+]
+
+
+@pytest.mark.parametrize("top_k,top_p,sampler", zip([-1, 5, -1, 5], [1.0, 1.0, 0.5, 0.5], SAMPLERS))
+def test_each_filter_reaches_its_sampler_with_tempered_probabilities(
+    monkeypatch, top_k, top_p, sampler
+):
+    import flashinfer.sampling as sampling
+
+    args = sampling_args(SamplingParams(0.5, top_k=top_k, top_p=top_p), vocab_size=10)
+    calls = []
+
+    def fake(name):
+        def sampler(probs, *filters):
+            calls.append((name, probs, filters))
+            return torch.tensor([7])
+
+        return sampler
+
+    monkeypatch.setattr(sampling, "softmax", lambda x, t, **kw: (x / t.unsqueeze(1)).softmax(-1))
+    for name in SAMPLERS:
+        monkeypatch.setattr(sampling, name, fake(name))
+    logits = torch.tensor([[1.0, 2.0, 3.0]])
+    assert sample(logits, args).tolist() == [7]
+    ((name, probs, filters),) = calls
+    assert name == sampler
+    torch.testing.assert_close(probs, (logits / 0.5).softmax(-1))
+    expected = ([[5]] if top_k > 0 else []) + ([[0.5]] if top_p < 1 else [])
+    assert [values.tolist() for values in filters] == expected
+
+
+def test_top_k_above_the_vocabulary_filters_nothing():
+    # The HTTP API accepts any integer. One too large for int32 would stop the scheduler.
+    def top_k(*values):
+        params = [SamplingParams(temperature=1, top_k=value) for value in values]
+        return sampling_args(*params, vocab_size=100).top_k
+
+    assert top_k(2**40, 100, -1) is None
+    assert top_k(2**40, 5).tolist() == [100, 5]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_only_the_last_tp_rank_samples_and_every_rank_receives_its_tokens(monkeypatch, rank):
+    import nanosgl.engine as engine
+
+    eng = object.__new__(Engine)
+    eng.config = Config("unused", tp_info=DistributedInfo(rank, 2))
+    eng.device, eng.stream = torch.device("cpu"), "engine stream"
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: "engine stream")
+    eng.graph_runner = SimpleNamespace(can_use_cuda_graph=lambda batch: False)
+    eng.model, eng.attn_backend = Mock(return_value=torch.zeros(1, 4)), None
+    sampler, broadcast = Mock(return_value=torch.tensor([3])), Mock()
+    monkeypatch.setattr(engine, "sample", sampler)
+    monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **kw: self)
+    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda stream: None))
+    request = Request(42, [1, 2, 3], SamplingParams(max_tokens=2), table_idx=0)
+    eng.forward_batch(Batch([request], "decode"), None)
+    assert sampler.called == (rank == 1)
+    assert broadcast.call_args.kwargs["src"] == 1
+
+
+def test_trtllm_workspace_starts_with_zeroed_synchronization_counters(monkeypatch):
+    from nanosgl.attention import TRTLLMBackend
+
+    empty = torch.empty
+
+    def dirty_empty(*args, **kwargs):
+        # Simulate recycled memory containing stale semaphore values.
+        return empty(*args, **kwargs).fill_(1)
+
+    monkeypatch.setattr(torch, "empty", dirty_empty)
+    backend = TRTLLMBackend(
+        SimpleNamespace(head_dim=64),
+        SimpleNamespace(device=torch.device("cpu")),
+        torch.zeros((1, 1), dtype=torch.int32),
+        page_size=64,
+    )
+    assert torch.count_nonzero(backend.workspace_buffer).item() == 0
+
+
+def test_trtllm_decode_preserves_query_rows_from_a_fused_qkv_projection(monkeypatch):
+    import flashinfer.decode
+    from nanosgl.attention import PagedAttentionMetadata, TRTLLMBackend
+
+    # Each request occupies a full QKV row, so Q's batch stride exceeds its width.
+    qkv = torch.arange(24, dtype=torch.float32).view(2, 12)
+    q, k, v = qkv.split(4, dim=-1)
+    q = q.view(2, 2, 2)
+    assert not q.is_contiguous()
+
+    def dense_decode(*, query, **kwargs):
+        # Model a kernel that reads packed [request, head, feature] rows.
+        heads, head_dim = query.shape[1:]
+        return query.as_strided(query.shape, (heads * head_dim, head_dim, 1)).clone()
+
+    monkeypatch.setattr(flashinfer.decode, "trtllm_batch_decode_with_kv_cache", dense_decode)
+    backend = object.__new__(TRTLLMBackend)
+    backend.workspace_buffer = torch.empty(0)
+    backend.scale = 1.0
+    backend.kvcache = SimpleNamespace(store_kv=Mock(), k=[k], v=[v])
+    batch = Batch([], "decode")
+    batch.out_loc = torch.tensor([0, 1])
+    batch.attn_metadata = PagedAttentionMetadata(
+        cu_seqlens_k=torch.tensor([0, 1, 2]),
+        cu_seqlens_q=torch.tensor([0, 1, 2]),
+        cache_seqlens=torch.tensor([1, 1]),
+        max_seqlen_k=1,
+        max_seqlen_q=1,
+        page_table=torch.tensor([[0], [1]]),
+    )
+    output = backend.forward(q, k, v, 0, batch)
+    assert torch.equal(output, q)
+    backend.kvcache.store_kv.assert_called_once_with(k, v, batch.out_loc, 0)
+
+
+def test_graph_page_table_keeps_a_partial_final_page():
+    from nanosgl.attention import TRTLLMBackend
+
+    backend = object.__new__(TRTLLMBackend)
+    backend.kvcache = SimpleNamespace(device=torch.device("cpu"))
+    backend.page_size, backend.capture = 64, None
+    backend.init_capture_graph(max_seq_len=32, bs_list=[1, 4])
+    assert backend.capture.page_table.shape == (4, 1)

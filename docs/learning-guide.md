@@ -80,10 +80,11 @@ or sharded parameter carries a `weight_loader` that copies its part of a checkpo
 tensor into place, so the layer that knows a layout also loads it. Q, K, and V are
 each sharded **before** landing in `qkv_proj`: splitting the packed tensor into
 equal pieces would give ranks the wrong heads. A tied head *is* the embedding
-parameter, loaded once. Loading fails unless every element of every parameter
-was written, so a missing checkpoint tensor cannot leave random weights behind.
-It also fails on a repeated tensor, which could otherwise stand in for a missing
-slice of the same size.
+parameter, loaded once. The loader checks each projection's shape before taking
+the rank's slice, rejects repeated slices, then checks that every parameter was
+filled. The total element count alone can miss an error. If gate and up need
+eight rows each, nine gate rows and seven up rows would still add up to sixteen.
+The ninth gate row would overlap the first up row and leave the last row unwritten.
 
 ## Trace one message to a response
 
@@ -127,7 +128,7 @@ For a live walkthrough, stop in these functions in order:
 
 1. `server.tokenize`: apply the chat template directly to IDs. Rendering to a
    string and encoding with special tokens again can duplicate BOS.
-2. `Scheduler.submit`: check the context limit and queue the request.
+2. `Scheduler.submit`: check the context limit and token IDs, then queue the request.
 3. `_prefill_batch`: match a prefix, lock it, reserve capacity, choose a prompt chunk.
 4. `_prepare_batch`: allocate pages, build input IDs and positions, prepare kernel metadata.
 5. `Engine.forward_batch`: run the model or graph, sample, enqueue the CPU copy.
@@ -136,11 +137,15 @@ For a live walkthrough, stop in these functions in order:
 
 The last `Output` of a request distinguishes `stop` (any EOS token from
 `config.json` or `generation_config.json`) from `length` (output budget).
-An ignored EOS remains an output token. A client that disconnects cancels its
-stream, and a whole reply checks for that after each token. The frontend then
-sends an abort, and the scheduler's next step releases the request's row and
-pages once. Invalid prompt lengths return an error instead of leaving a waiting
-client without a reply.
+An ignored EOS remains an output token. Starlette watches the connection for a
+streamed reply. For a whole reply, `_whole_reply` waits for either completion or
+disconnect, even before the first token arrives. If the client leaves, cancelling
+the generator sends an abort. The next scheduler step releases any row and pages
+that the request owns.
+
+The scheduler checks token IDs against the full model vocabulary before admission.
+An invalid ID can fail an embedding lookup on one rank. Under TP, every rank would
+consider the ID someone else's responsibility and the sum would be a zero vector.
 
 A dead scheduler process can never reply. The frontend checks its workers once a
 second and exits with a nonzero code when one is gone, so clients see a closed
@@ -246,13 +251,16 @@ CPU:   prepare batch N -> submit N -> retire CPU result N-1 -> prepare N+1
 GPU:         forward N-1 -> sample/copy -> forward N -> sample/copy
 ```
 
-Batch metadata is built on a separate CUDA stream, and the engine stream waits
-for it before each forward. The reverse wait is unnecessary: a forward reads only
-its own copies of page-table rows, and `next_tokens` is read and written only on
-the engine stream. Allocating and releasing pages is GPU work too, since the free
-list and the page table are tensors, and all of it runs on that one stream, inside
-`step`. So `abort` only records a request: released from any other stream, its
-pages could join a free list that the first stream had not finished writing.
+At startup the scheduling stream waits once for the engine stream to initialize
+the page table and free list. From then on, the scheduling stream owns both
+tensors. It allocates and releases pages inside `step`, so `abort` only records
+the request until the next step.
+
+Before each forward, the engine stream waits for the scheduling stream to finish
+the batch metadata. The scheduler can then prepare the next batch while the
+forward runs. Each forward reads its own copy of the page-table rows, and only
+the engine stream reads and writes `next_tokens`.
+
 A `Batch` owns its index and sampling tensors, and the scheduler
 keeps it until the corresponding work finishes: memory freed earlier could be
 reused while the forward still reads it. FlashInfer also reuses pinned host
@@ -271,8 +279,9 @@ extra work. Prefill and sampling remain outside the captured model forward.
 | `trtllm` | FlashInfer TRTLLM context and decode entry points |
 | `fi,trtllm` | FlashInfer prefill, TRTLLM decode |
 
-An API name is not a hardware-support guarantee. Auto selection uses `trtllm` on
-SM10x and `fi` everywhere else. RTX PRO 6000 Blackwell is SM120; the SM10x TRTLLM
+Auto selection checks every GPU assigned to a rank. All ranks must agree on
+the page size, so they use `trtllm` only if every active GPU supports the target
+architecture. Otherwise they use `fi`. RTX PRO 6000 Blackwell is SM120. The SM10x TRTLLM
 prefill path does not work there, but `fi,trtllm` does. TRTLLM requires allocator
 page sizes 16/32/64; other values are resolved to 64. Backend speed depends on
 model, batch, context, and phase; no speed ranking is assumed here.

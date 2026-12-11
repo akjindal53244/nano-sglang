@@ -22,7 +22,6 @@ from nanosgl.kvcache import MHAKVCache
 from nanosgl.model import DecoderForCausalLM, create_model, load_weights
 from nanosgl.utils import (
     align_ceil,
-    compute_capability,
     div_ceil,
     div_even,
     format_memory,
@@ -454,9 +453,12 @@ def resolve_engine_config(config: Config) -> Config:
     """Resolve hardware defaults without mutating the frozen caller configuration."""
     backend, page_size = config.attention_backend, config.page_size
     if backend == "auto":
-        # TRT-LLM's prefill kernels target SM10x; SM12x (e.g. RTX PRO 6000) has none.
-        is_sm10x = (10, 0) <= compute_capability() < (12, 0)
-        backend = "trtllm" if is_sm10x else "fi"
+        # All ranks must agree on the page size. Check the GPUs the ranks will
+        # use, since TRT-LLM prefill targets SM10x and is unavailable on SM12x.
+        num_devices = min(config.world.size, torch.cuda.device_count())
+        capabilities = [torch.cuda.get_device_capability(i) for i in range(num_devices)]
+        use_trtllm = num_devices > 0 and all((10, 0) <= cap < (12, 0) for cap in capabilities)
+        backend = "trtllm" if use_trtllm else "fi"
         logger.info(f"Auto-selected attention backend: {backend}")
 
     if "trtllm" in backend and page_size not in [16, 32, 64]:

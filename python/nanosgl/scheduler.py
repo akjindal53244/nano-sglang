@@ -7,6 +7,7 @@ them in one process; server.py drives them from a queue.
 
 from __future__ import annotations
 
+import operator
 from dataclasses import replace
 from itertools import accumulate, chain
 
@@ -43,6 +44,10 @@ class Scheduler:
         self.cache_manager = KVCacheManager(
             self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type
         )
+        if config.overlap:
+            # Startup created the page table and free list on the engine stream.
+            # Wait once before the scheduler takes ownership of both.
+            self.stream.wait_stream(self.engine.stream)
         self.eos_token_ids = load_eos_token_ids(config.model_path, config.hf_config)
         self.pending: list[Request] = []  # Waiting, or partway through a chunked prefill.
         self.running: list[Request] = []  # Decoding. Lists keep the same order on every rank.
@@ -67,9 +72,23 @@ class Scheduler:
             )
             self.rejected.append(Output(uid, None, error=error))
             return
+        # An invalid ID can fail embedding on one GPU or silently map to zero under TP.
+        # Keep plain integers so the caller can't change a tensor after validation.
+        vocab_size = self.config.model_config.vocab_size
+        ids = []
+        try:
+            for token in input_ids:
+                token_id = operator.index(token)  # Accept integer scalars, never truncate floats.
+                if isinstance(token, bool) or not 0 <= token_id < vocab_size:
+                    raise ValueError
+                ids.append(token_id)
+        except (TypeError, ValueError):
+            error = f"Prompt token IDs must be integers in [0, {vocab_size})."
+            self.rejected.append(Output(uid, None, error=error))
+            return
         # Clip a copy: callers often share one SamplingParams between prompts.
         params = replace(params, max_tokens=min(params.max_tokens, room))
-        self.pending.append(Request(uid, list(input_ids), params))
+        self.pending.append(Request(uid, ids, params))
 
     def abort(self, uid: int) -> None:
         """Stop a request wherever it is. It returns no more tokens."""

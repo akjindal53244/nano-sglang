@@ -24,6 +24,7 @@ def scheduler():
     """Eight request rows over four pages of four tokens, and a 16-token context."""
     scheduler = object.__new__(Scheduler)
     scheduler.config = Config("unused", page_size=4, max_running_req=8, max_extend_tokens=16)
+    object.__setattr__(scheduler.config, "model_config", SimpleNamespace(vocab_size=100))
     table = torch.zeros((9, 32), dtype=torch.int32)  # The last row feeds graph padding.
     scheduler.engine = SimpleNamespace(page_table=table, max_seq_len=16, stream=None)
     scheduler.cache_manager = KVCacheManager(4, 4, table, "radix")
@@ -84,7 +85,6 @@ def test_prepared_batch_owns_its_flattened_inputs_kv_slots_and_sampling_tensors(
         pad_batch=lambda batch: setattr(batch, "padded_reqs", batch.reqs)
     )
     scheduler.engine.attn_backend = SimpleNamespace(prepare_metadata=lambda batch: None)
-    object.__setattr__(scheduler.config, "model_config", SimpleNamespace(vocab_size=100))
     scheduler.submit(0, [5, 6, 7], SamplingParams(temperature=0.5, max_tokens=1))
     scheduler.submit(1, [8, 9], SamplingParams(max_tokens=1))
     batch = scheduler._prefill_batch()
@@ -112,7 +112,6 @@ def test_graph_padding_rows_write_only_to_the_dummy_page(scheduler):
     runner.graph_bs_list, runner.max_graph_bs, runner.dummy_req = [1, 4], 4, dummy
     scheduler.engine.graph_runner = runner
     scheduler.engine.attn_backend = SimpleNamespace(prepare_metadata=lambda batch: None)
-    object.__setattr__(scheduler.config, "model_config", SimpleNamespace(vocab_size=100))
     scheduler.submit(0, [1, 2, 3], SamplingParams(max_tokens=4))
     scheduler.submit(1, [4, 5], SamplingParams(max_tokens=4))
     first, second = scheduler._prefill_batch().reqs
@@ -190,6 +189,28 @@ def test_a_prompt_that_cannot_run_is_answered_with_an_error(scheduler, length):
     assert not scheduler.pending and not scheduler.idle  # The next step returns the error.
     (output,) = scheduler.rejected
     assert output.uid == 42 and "context limit" in output.error
+
+
+@pytest.mark.parametrize("token", [-1, 100, 2**64, 1.5, True, "7"])
+def test_invalid_token_ids_fail_before_prefill_and_leave_the_llm_usable(scheduler, token):
+    """An invalid prompt leaves no work behind and the next valid prompt runs normally."""
+    llm = object.__new__(LLM)
+    llm.scheduler = scheduler
+    with pytest.raises(ValueError, match="token IDs"):
+        llm.generate([[1, token, 2]], SamplingParams())
+    assert_everything_is_released(scheduler)
+    request = admit(scheduler, prompt=[0, 99], max_tokens=1)
+    forward(scheduler, request)
+    assert deliver(scheduler, request, 5, "prefill") == [Output(0, 5, "length")]
+    assert_everything_is_released(scheduler)
+
+
+def test_admission_keeps_the_validated_value_of_integer_scalars(scheduler):
+    """Reusing a caller's tensor cannot change a token that the scheduler already checked."""
+    token = torch.tensor(99)
+    scheduler.submit(0, [0, token], SamplingParams(max_tokens=1))
+    token.fill_(100)  # The caller can reuse the tensor before prefill.
+    assert scheduler.pending[0].input_ids == [0, 99]
 
 
 def test_overlap_delivers_the_full_output_budget_before_finishing(scheduler):

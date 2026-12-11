@@ -24,11 +24,13 @@ class SamplingParams:
     max_tokens: int = 1024
 
     def __post_init__(self) -> None:
+        """Reject an output budget that could never hold a token."""
         if self.max_tokens < 1:
             raise ValueError("max_tokens must be at least 1")
 
     @property
     def is_greedy(self) -> bool:
+        """Whether sampling reduces to argmax: zero temperature, or a top-k of one."""
         return self.temperature <= 0.0 or self.top_k == 1
 
 
@@ -68,15 +70,18 @@ class Request:
     is_finished: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
+        """Start from the prompt: its length, all of it scheduled, and the total budget."""
         self.prompt_len = self.scheduled_len = len(self.input_ids)
         self.max_total_len = self.prompt_len + self.sampling_params.max_tokens
 
     @property
     def is_prefill_chunk(self) -> bool:
+        """Whether the scheduled tokens end before the prompt does, so that no output follows."""
         return self.scheduled_len < self.prompt_len
 
     @property
     def num_new_tokens(self) -> int:
+        """Tokens the next forward computes: scheduled, but without KV yet."""
         return self.scheduled_len - self.cached_len
 
     def advance_after_forward(self) -> None:
@@ -92,6 +97,7 @@ class Request:
 
     @property
     def can_decode(self) -> bool:
+        """Whether one more decode step may be scheduled for this request."""
         budget_left = self.scheduled_len < self.max_total_len
         return budget_left and not self.is_prefill_chunk and not self.is_finished
 
@@ -127,16 +133,20 @@ class Batch:
 
     @property
     def is_prefill(self) -> bool:
+        """Whether this batch computes prompt tokens."""
         return self.phase == "prefill"
 
     @property
     def is_decode(self) -> bool:
+        """Whether this batch computes one new token per request."""
         return self.phase == "decode"
 
     @property
     def size(self) -> int:
+        """The number of real requests."""
         return len(self.reqs)
 
     @property
     def padded_size(self) -> int:
+        """The number of rows the GPU computes: the requests, plus any CUDA-graph padding."""
         return len(self.padded_reqs)

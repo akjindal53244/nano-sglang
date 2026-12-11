@@ -26,6 +26,7 @@ from transformers import (
 
 
 def main(out: Path) -> None:
+    """Save four randomly initialized models under ``out``, each with Qwen3's tokenizer."""
     tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
     common = {
         "vocab_size": len(tokenizer),

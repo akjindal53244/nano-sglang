@@ -11,6 +11,7 @@ from nanosgl.llm import LLM
 
 
 def main():
+    """Generate for 256 random prompts of random lengths, and print output tokens per second."""
     random.seed(0)
     num_requests, max_input_length, max_output_length = 256, 1024, 1024
     prompts = [

@@ -21,6 +21,7 @@ from nanosgl.kvcache import KVCacheManager
 
 
 def config_with_context(context: int, **settings) -> Config:
+    """A Config whose model allows ``context`` positions, with no checkpoint to read."""
     config = Config("unused", **settings)
     object.__setattr__(config, "model_config", SimpleNamespace(max_position=context))
     return config
@@ -42,6 +43,10 @@ def config_with_context(context: int, **settings) -> Config:
 def test_attention_backend_and_page_size_follow_the_gpu(
     monkeypatch, capability, requested, page_size, expected
 ):
+    """auto picks TRT-LLM on SM10x and FlashInfer elsewhere; TRT-LLM forces a page size it has.
+
+    The caller's Config stays as it was.
+    """
     monkeypatch.setattr("nanosgl.engine.compute_capability", lambda: capability)
     config = Config("unused", attention_backend=requested, page_size=page_size)
     resolved = resolve_engine_config(config)
@@ -60,6 +65,7 @@ def test_attention_backend_and_page_size_follow_the_gpu(
     ],
 )
 def test_warmup_covers_the_largest_batch_the_scheduler_can_form(max_running_req, context, expected):
+    """The warm-up prefill spreads the whole token budget over every row, within the context."""
     # Several short prompts can fill the prefill budget when one alone cannot.
     config = config_with_context(context, max_running_req=max_running_req, max_extend_tokens=2048)
     assert largest_prefill(config) == expected
@@ -67,8 +73,11 @@ def test_warmup_covers_the_largest_batch_the_scheduler_can_form(max_running_req,
 
 @pytest.mark.parametrize("page_size,context", [(64, 990), (64, 32), (256, 2000), (16, 990), (1, 7)])
 def test_the_longest_request_fits_its_page_table_row(page_size, context):
-    # Pages are allocated whole, so the last one may pass the context limit. On a GPU,
-    # a write past the end of the row is an out-of-bounds index that stops the engine.
+    """Allocating the longest request stays inside its page-table row.
+
+    Pages are allocated whole, so the last one may pass the context limit. On a GPU,
+    a write past the end of the row is an out-of-bounds index that stops the engine.
+    """
     config = config_with_context(context, page_size=page_size)
     page_table = torch.zeros((1, page_table_width(config)), dtype=torch.int32)
     manager = KVCacheManager(context // page_size + 1, page_size, page_table, "naive")
@@ -79,6 +88,7 @@ def test_the_longest_request_fits_its_page_table_row(page_size, context):
 
 @pytest.mark.parametrize("ranks_per_gpu", [1, 2])
 def test_automatic_kv_sizing_shares_device_memory_once(ranks_per_gpu):
+    """KV sizing fills the memory budget to within a page per rank, also when ranks share a GPU."""
     config = Config("unused", tp_info=DistributedInfo(0, ranks_per_gpu), memory_ratio=0.9)
     model = SimpleNamespace(head_dim=128, num_kv_heads=4, num_layers=48)
     object.__setattr__(config, "model_config", model)
@@ -100,14 +110,17 @@ def test_automatic_kv_sizing_shares_device_memory_once(ranks_per_gpu):
     "limit,expected", [(0, []), (1, [1]), (3, [1, 2]), (8, [1, 2, 4, 8]), (20, [1, 2, 4, 8, 16])]
 )
 def test_cuda_graph_sizes_respect_the_requested_limit(limit, expected):
+    """Graph sizes are 1, 2, 4, then multiples of 8, none above the limit. A limit of 0: none."""
     assert cuda_graph_sizes(limit) == expected
 
 
 def test_decode_batches_pad_to_the_next_captured_size():
+    """A decode batch pads to the smallest captured size that holds it. Nothing else is padded."""
     runner = object.__new__(GraphRunner)
     runner.graph_bs_list, runner.max_graph_bs, runner.dummy_req = [1, 4], 4, "padding"
 
     def padded_size(size, phase="decode"):
+        """The padded size the runner gives a batch of ``size`` requests."""
         batch = Batch(["request"] * size, phase)
         runner.pad_batch(batch)
         return batch.padded_size
@@ -118,11 +131,13 @@ def test_decode_batches_pad_to_the_next_captured_size():
 
 
 def sampling_args(*params, vocab_size):
+    """The BatchSamplingArgs of a decode batch whose requests have these SamplingParams."""
     requests = [SimpleNamespace(sampling_params=p) for p in params]
     return prepare_sampling_args(Batch(requests, "decode"), torch.device("cpu"), vocab_size)
 
 
 def test_mixed_sampling_keeps_greedy_tied_maxima_deterministic(monkeypatch):
+    """A greedy request batched with a sampled one still gets argmax's first of two tied maxima."""
     import flashinfer.sampling as sampling
 
     args = sampling_args(
@@ -150,13 +165,17 @@ SAMPLERS = [
 def test_each_filter_reaches_its_sampler_with_tempered_probabilities(
     monkeypatch, top_k, top_p, sampler
 ):
+    """Each combination of top-k and top-p calls its own sampler, on softmax(logits / T)."""
     import flashinfer.sampling as sampling
 
     args = sampling_args(SamplingParams(0.5, top_k=top_k, top_p=top_p), vocab_size=10)
     calls = []
 
     def fake(name):
+        """A sampler called ``name`` that records its call and returns token 7."""
+
         def sampler(probs, *filters):
+            """Record the probabilities and the filter tensors it was given."""
             calls.append((name, probs, filters))
             return torch.tensor([7])
 
@@ -175,8 +194,13 @@ def test_each_filter_reaches_its_sampler_with_tempered_probabilities(
 
 
 def test_top_k_above_the_vocabulary_filters_nothing():
-    # The HTTP API accepts any integer. One too large for int32 would stop the scheduler.
+    """A top_k of the vocabulary size or more is clamped, and dropped when no request filters.
+
+    The HTTP API accepts any integer. One too large for int32 would stop the scheduler.
+    """
+
     def top_k(*values):
+        """The top_k tensor of a batch with these top_k values, or None."""
         params = [SamplingParams(temperature=1, top_k=value) for value in values]
         return sampling_args(*params, vocab_size=100).top_k
 
@@ -186,6 +210,7 @@ def test_top_k_above_the_vocabulary_filters_nothing():
 
 @pytest.mark.parametrize("rank", [0, 1])
 def test_only_the_last_tp_rank_samples_and_every_rank_receives_its_tokens(monkeypatch, rank):
+    """Under TP only the last rank runs the sampler, and its tokens are broadcast to the others."""
     import nanosgl.engine as engine
 
     eng = object.__new__(Engine)
@@ -206,12 +231,13 @@ def test_only_the_last_tp_rank_samples_and_every_rank_receives_its_tokens(monkey
 
 
 def test_trtllm_workspace_starts_with_zeroed_synchronization_counters(monkeypatch):
+    """The TRT-LLM workspace is zero-filled even when torch.empty returns recycled memory."""
     from nanosgl.attention import TRTLLMBackend
 
     empty = torch.empty
 
     def dirty_empty(*args, **kwargs):
-        # Simulate recycled memory containing stale semaphore values.
+        """torch.empty over recycled memory: stale semaphore values in place of zeros."""
         return empty(*args, **kwargs).fill_(1)
 
     monkeypatch.setattr(torch, "empty", dirty_empty)
@@ -225,6 +251,7 @@ def test_trtllm_workspace_starts_with_zeroed_synchronization_counters(monkeypatc
 
 
 def test_trtllm_decode_preserves_query_rows_from_a_fused_qkv_projection(monkeypatch):
+    """TRT-LLM decode reads each request's own Q rows when Q is a strided view of fused QKV."""
     import flashinfer.decode
     from nanosgl.attention import PagedAttentionMetadata, TRTLLMBackend
 
@@ -235,7 +262,7 @@ def test_trtllm_decode_preserves_query_rows_from_a_fused_qkv_projection(monkeypa
     assert not q.is_contiguous()
 
     def dense_decode(*, query, **kwargs):
-        # Model a kernel that reads packed [request, head, feature] rows.
+        """A kernel that reads packed [request, head, feature] rows, whatever the batch stride."""
         heads, head_dim = query.shape[1:]
         return query.as_strided(query.shape, (heads * head_dim, head_dim, 1)).clone()
 
@@ -260,6 +287,7 @@ def test_trtllm_decode_preserves_query_rows_from_a_fused_qkv_projection(monkeypa
 
 
 def test_graph_page_table_keeps_a_partial_final_page():
+    """With a context shorter than one page, the graph's page table still has one column."""
     from nanosgl.attention import TRTLLMBackend
 
     backend = object.__new__(TRTLLMBackend)

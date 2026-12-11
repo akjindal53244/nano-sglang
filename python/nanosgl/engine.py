@@ -36,6 +36,8 @@ logger = init_logger(__name__)
 
 @dataclass
 class BatchSamplingArgs:
+    """Sampling settings as [B] GPU tensors. None: no request in the batch needs that step."""
+
     temperatures: torch.Tensor | None  # None: every request is greedy.
     top_k: torch.Tensor | None = None
     top_p: torch.Tensor | None = None
@@ -43,10 +45,12 @@ class BatchSamplingArgs:
 
 
 def make_device_tensor(data: list, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Send a list to the GPU without waiting: pinned memory makes the copy asynchronous."""
     return torch.tensor(data, dtype=dtype, pin_memory=True).to(device, non_blocking=True)
 
 
 def prepare_sampling_args(batch: Batch, device: torch.device, vocab_size: int) -> BatchSamplingArgs:
+    """Collect the batch's sampling settings as tensors, leaving out filters nobody uses."""
     params = [r.sampling_params for r in batch.reqs]
     greedy = [p.is_greedy for p in params]
     if all(greedy):
@@ -108,6 +112,7 @@ class GraphRunner:
         max_seq_len: int,
         dummy_req: Request,
     ) -> None:
+        """Allocate the fixed input and logits buffers, then capture a graph per batch size."""
         sizes = config.cuda_graph_bs
         if sizes is None:
             # No batch exceeds max_running_req. Every size is captured at startup, so stop
@@ -154,6 +159,7 @@ class GraphRunner:
             batch.out_loc = self.out_loc[:bs]
 
             def run() -> None:
+                """One decode forward over the fixed buffers: the kernels a graph records."""
                 logits = model(batch, self.attn_backend)
                 if logits is not None:
                     self.logits[:bs] = logits
@@ -170,6 +176,7 @@ class GraphRunner:
         logger.info(f"CUDA graphs use {format_memory(used)}")
 
     def can_use_cuda_graph(self, batch: Batch) -> bool:
+        """Whether this is a decode batch that fits the largest captured graph."""
         return batch.is_decode and batch.size <= self.max_graph_bs
 
     def pad_batch(self, batch: Batch) -> None:
@@ -190,6 +197,7 @@ class GraphRunner:
         return None if self.logits is None else self.logits[: batch.size]
 
     def destroy_cuda_graphs(self) -> None:
+        """Drop the captured graphs now, not whenever the garbage collector would."""
         # Captured graphs may hold NCCL resources; release them before the communicator.
         del self.graph_map
         gc.collect()
@@ -219,13 +227,21 @@ def page_table_width(config: Config) -> int:
 
 
 class ForwardOutput(NamedTuple):
+    """One forward's sampled tokens [B]: on the GPU, and a CPU copy valid after the event."""
+
     next_tokens_gpu: torch.Tensor
     next_tokens_cpu: torch.Tensor
     copy_done_event: torch.cuda.Event
 
 
 class Engine:
+    """One rank's model, KV pool, page table, attention backend, and CUDA graphs.
+
+    Under TP or PP every rank builds an Engine from the same Config and its own rank.
+    """
+
     def __init__(self, config: Config):
+        """Load the model, measure what a prefill needs, and give the memory left to KV."""
         set_parallel_info(config.tp_info, config.world)
         self.config = config = resolve_engine_config(config)
 
@@ -354,6 +370,7 @@ class Engine:
         return int(peak)
 
     def _determine_num_pages(self, init_free: int, activation_memory: int, config: Config) -> int:
+        """The KV pool's size in pages: the override, or what the memory budget leaves."""
         cache_per_page = (
             2  # key + value
             * config.model_config.head_dim
@@ -394,6 +411,11 @@ class Engine:
         return int(free_memory)
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
+        """Run one batch, advance its requests, and sample a token for each.
+
+        Nothing here waits for the GPU. The caller synchronizes on copy_done_event
+        before it reads next_tokens_cpu.
+        """
         assert torch.cuda.current_stream() == self.stream
         # logits: [batch.size, vocab], or None on all but the last pipeline stage.
         if self.graph_runner.can_use_cuda_graph(batch):
@@ -421,6 +443,7 @@ class Engine:
         return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
 
     def shutdown(self) -> None:
+        """Release the CUDA graphs first, then the process group and the rank information."""
         self.graph_runner.destroy_cuda_graphs()
         if self.cpu_group is not None:
             torch.distributed.destroy_process_group()

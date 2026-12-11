@@ -43,6 +43,7 @@ def tp(monkeypatch):
     """Make this process one tensor-parallel rank, as Engine does at startup."""
 
     def set_rank(rank: int, size: int) -> None:
+        """Set the tensor-parallel rank that layers built afterwards will read."""
         monkeypatch.setattr("nanosgl.distributed._TP_INFO", DistributedInfo(rank, size))
 
     set_rank(0, 1)
@@ -50,6 +51,7 @@ def tp(monkeypatch):
 
 
 def rope_table(rope_scaling, base=BASE):
+    """Our cos/sin table [MAX_POSITION, HEAD_DIM] for a rope_scaling setting."""
     config = SimpleNamespace(
         head_dim=HEAD_DIM, rope_theta=base, max_position=MAX_POSITION, rope_scaling=rope_scaling
     )
@@ -57,6 +59,7 @@ def rope_table(rope_scaling, base=BASE):
 
 
 def hf_tables(rope_scaling):
+    """Transformers' cos and sin tables for the same setting, each [MAX_POSITION, HEAD_DIM // 2]."""
     config = LlamaConfig(
         hidden_size=HEAD_DIM,
         num_attention_heads=1,
@@ -101,6 +104,7 @@ def hf_tables(rope_scaling):
     ],
 )
 def test_rope_tables_match_transformers(rope_scaling):
+    """Every supported rope_scaling variant gives the cos and sin values Transformers computes."""
     cos, sin = rope_table(rope_scaling).chunk(2, dim=-1)
     expected_cos, expected_sin = hf_tables(rope_scaling)
     torch.testing.assert_close(cos, expected_cos, atol=1e-4, rtol=1e-5)
@@ -108,8 +112,10 @@ def test_rope_tables_match_transformers(rope_scaling):
 
 
 def test_llama3_rope_without_a_transition_band_cuts_off_sharply():
-    # low == high leaves 0/0 for a wave that fits its limit exactly. Like SGLang, slow
-    # that wave down with the longer ones.
+    """low == high leaves no transition band, and 0/0 for a wave that fits its limit exactly.
+
+    Like SGLang, slow that wave down with the longer ones.
+    """
     config = SimpleNamespace(head_dim=HEAD_DIM, rope_theta=BASE, rope_scaling=None)
     plain, _ = rope_frequencies(config)
     waves = 2 * math.pi / plain
@@ -124,12 +130,14 @@ def test_llama3_rope_without_a_transition_band_cuts_off_sharply():
 
 
 def test_rope_check_rejects_a_small_base_error():
+    """The table comparison is sharp enough to fail on a 5% error in the RoPE base."""
     expected_cos, _ = hf_tables(None)
     cos, _ = rope_table(None, base=BASE * 1.05).chunk(2, dim=-1)
     assert not torch.allclose(cos, expected_cos, atol=2e-3)
 
 
 def test_yarn_check_rejects_missing_amplitude():
+    """A YaRN table without its amplitude fails the comparison, already at position zero."""
     # Comparing inverse frequencies alone would pass this exact bug.
     unit_table = rope_table({**YARN, "attention_factor": 1.0})
     expected_cos, _ = hf_tables(YARN)
@@ -139,6 +147,7 @@ def test_yarn_check_rejects_missing_amplitude():
 
 
 def test_checkpoints_the_decoder_would_compute_wrongly_are_rejected():
+    """A real sliding window or a non-SwiGLU activation is refused: the kernels would ignore it."""
     small = {"hidden_size": 128, "num_attention_heads": 2, "max_position_embeddings": 64}
     with pytest.raises(ValueError, match="Sliding-window"):
         ModelConfig.from_hf(MistralConfig(sliding_window=8, **small))
@@ -149,6 +158,7 @@ def test_checkpoints_the_decoder_would_compute_wrongly_are_rejected():
 
 
 def test_settings_the_engine_cannot_run_are_rejected():
+    """Config refuses a 32-bit dtype and TP with PP, and caps a context override at the model's."""
     with pytest.raises(ValueError, match="dtype"):
         Config("unused", dtype=torch.float32)
     with pytest.raises(ValueError, match="not both"):
@@ -161,6 +171,7 @@ def test_settings_the_engine_cannot_run_are_rejected():
 
 @torch.no_grad()
 def test_vocabulary_gather_restores_batch_order_before_trimming_padding(tp, monkeypatch):
+    """The LM head makes gathered [rank, batch, vocab] logits batch-major, then drops padding."""
     tp(0, 2)
     head = ParallelLMHead(5, 2)
     # all_gather concatenates [rank, batch, local_vocab], rather than
@@ -173,6 +184,7 @@ def test_vocabulary_gather_restores_batch_order_before_trimming_padding(tp, monk
 
 
 def test_uneven_vocabulary_shards_are_padded_with_zero_rows(tp):
+    """Five rows over two ranks: three each, the spare one zero. A wrong vocabulary size fails."""
     weights = torch.arange(10.0).view(5, 2)
     shards = []
     for rank in range(2):
@@ -188,6 +200,7 @@ def test_uneven_vocabulary_shards_are_padded_with_zero_rows(tp):
 
 
 def test_packed_loaders_place_each_rank_shard(tp):
+    """The fused QKV and gate_up loaders put a rank's slice at its offset in the packed weight."""
     config = SimpleNamespace(
         num_qo_heads=8, num_kv_heads=4, head_dim=2, hidden_size=4, intermediate_size=4,
         rms_norm_eps=1e-6,
@@ -211,6 +224,7 @@ def test_packed_loaders_place_each_rank_shard(tp):
 
 @torch.no_grad()
 def test_tensor_parallel_shards_sum_to_the_whole_layer(tp, monkeypatch):
+    """Summed over ranks, sharded projections and embeddings equal the unsharded layer."""
     # o_proj and down_proj: each rank holds a slice of the input columns. The embedding:
     # each rank holds a slice of the rows, and exactly one rank owns each token ID.
     monkeypatch.setattr("nanosgl.model.all_reduce", lambda value: value)
@@ -230,6 +244,7 @@ def test_tensor_parallel_shards_sum_to_the_whole_layer(tp, monkeypatch):
 
 @torch.no_grad()
 def test_expert_gate_and_up_land_in_their_own_halves(tp):
+    """An expert's gate and up tensors load into the first and second half of its packed weight."""
     experts = Experts(num_experts=2, hidden_size=4, intermediate_size=3)
     gate, up = torch.randn(3, 4), torch.randn(3, 4)
     for name, value in (("gate", gate), ("up", up)):
@@ -241,6 +256,7 @@ def test_expert_gate_and_up_land_in_their_own_halves(tp):
 
 
 def test_prefill_projects_only_the_last_token_of_each_request():
+    """Prefill sends one hidden state per request to the LM head; decode sends them all."""
     decoder = object.__new__(DecoderForCausalLM)
     torch.nn.Module.__init__(decoder)
     decoder.rope, decoder.lm_head = None, lambda hidden: hidden
@@ -252,12 +268,14 @@ def test_prefill_projects_only_the_last_token_of_each_request():
 
 @pytest.mark.parametrize("num_layers,stages", [(28, 2), (28, 3), (7, 3), (4, 4)])
 def test_pipeline_stages_cover_every_layer_exactly_once(num_layers, stages):
+    """Stages split the layers into contiguous ranges whose sizes differ by at most one."""
     ranges = [stage_layers(num_layers, DistributedInfo(s, stages)) for s in range(stages)]
     assert [layer for r in ranges for layer in r] == list(range(num_layers))
     assert max(map(len, ranges)) - min(map(len, ranges)) <= 1
 
 
 def test_pipeline_stages_load_only_their_own_weights_under_local_names():
+    """_stage_key gives each checkpoint key to the stage that owns it, with layers renumbered."""
     config = SimpleNamespace(num_layers=4, tie_word_embeddings=True)
     stages = [DistributedInfo(0, 2), DistributedInfo(1, 2)]
     expected = {
@@ -276,6 +294,7 @@ def test_pipeline_stages_load_only_their_own_weights_under_local_names():
 
 
 def tiny_config(architecture="LlamaForCausalLM", tie=False, **sizes):
+    """A ModelConfig stand-in small enough for a CPU; ``sizes`` override its defaults."""
     defaults = {
         "num_layers": 1, "vocab_size": 8, "hidden_size": 4, "intermediate_size": 8,
         "num_qo_heads": 2, "num_kv_heads": 1, "head_dim": 2,
@@ -288,6 +307,7 @@ def tiny_config(architecture="LlamaForCausalLM", tie=False, **sizes):
 
 
 def llama_checkpoint(tie):
+    """Random tensors under Transformers' key names for tiny_config; tied means no lm_head."""
     tensors = {
         "model.embed_tokens.weight": torch.randn(8, 4),
         "model.norm.weight": torch.randn(4),
@@ -308,12 +328,14 @@ def llama_checkpoint(tie):
 
 @pytest.mark.parametrize("tie", [True, False])
 def test_weight_loading_fills_every_parameter_or_fails(tp, monkeypatch, tmp_path, tie):
+    """Loading handles tied and multimodal checkpoints, and fails on a missing or repeated slice."""
     from safetensors.torch import save_file
 
     monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config: None)
     tensors = llama_checkpoint(tie)
 
     def load():
+        """Build the tiny model and load whatever checkpoint tmp_path holds now."""
         model = create_model(tiny_config(tie=tie))
         load_weights(model, str(tmp_path), tiny_config(tie=tie), DistributedInfo(0, 1))
         return model
@@ -354,6 +376,7 @@ def test_weight_loading_fills_every_parameter_or_fails(tp, monkeypatch, tmp_path
     ],
 )
 def test_every_architecture_keeps_its_checkpoint_keys_and_shapes(tp, monkeypatch, architecture):
+    """Each family builds parameters with the names and shapes its checkpoint loader expects."""
     monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config: None)
     sizes = {"num_layers": 2, "vocab_size": 10, "hidden_size": 128, "intermediate_size": 256}
     with torch.device("meta"):

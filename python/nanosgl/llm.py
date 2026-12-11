@@ -10,7 +10,13 @@ from nanosgl.utils import load_tokenizer
 
 
 class LLM:
+    """A model loaded in this process: generate for a list of prompts, with no server.
+
+    Use it as a context manager, or call shutdown(), to release the GPU memory.
+    """
+
     def __init__(self, model_path: str, dtype: torch.dtype = torch.bfloat16, **kwargs):
+        """Load the tokenizer and the engine. Other keyword arguments are Config fields."""
         self.tokenizer = load_tokenizer(model_path)
         self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs))
 
@@ -19,7 +25,11 @@ class LLM:
         prompts: list[str] | list[list[int]],
         sampling_params: list[SamplingParams] | SamplingParams,
     ) -> list[dict]:
-        """A string is a raw prompt. Pass chat-template token IDs for a chat."""
+        """Generate for every prompt at once: one {"text", "token_ids"} dict per prompt.
+
+        A string is a raw prompt. Pass chat-template token IDs for a chat. One
+        SamplingParams serves every prompt; a list gives each prompt its own.
+        """
         if self.scheduler is None:
             raise RuntimeError("LLM is closed")
         if not self.scheduler.idle:  # An interrupted call left requests numbered like ours.
@@ -44,13 +54,16 @@ class LLM:
         return [{"text": self.tokenizer.decode(ids), "token_ids": ids} for ids in outputs]
 
     def shutdown(self) -> None:
+        """Release the model, the KV pool, and the CUDA graphs. A second call does nothing."""
         if self.scheduler is not None:
             self.scheduler.shutdown()
             self.scheduler = None  # Release model, KV pool, and graph buffers together.
             torch.cuda.empty_cache()
 
     def __enter__(self):
+        """Return this LLM. Leaving the with block shuts it down."""
         return self
 
     def __exit__(self, *exc):
+        """Shut down, whether or not the block raised."""
         self.shutdown()

@@ -8,6 +8,7 @@ from triton.testing import do_bench_cudagraph
 
 
 def main():
+    """Check store_kv for 1 to 32768 tokens, and print its time next to PyTorch indexing."""
     head_size, num_slots = 128, 1 << 20
     k_cache = torch.randn((num_slots, head_size), device="cuda", dtype=torch.float16)
     v_cache = torch.randn_like(k_cache)
@@ -20,6 +21,7 @@ def main():
         assert torch.equal(k_cache[slots], k) and torch.equal(v_cache[slots], v), num_tokens
 
         def indexing(index=slots.long()):
+            """The PyTorch equivalent: two indexed assignments."""
             k_cache[index] = k
             v_cache[index] = v
 

@@ -25,7 +25,10 @@ EOS = 0
 
 
 class FakeEngine:
+    """A CPU engine whose forward checks the KV each request reads; see the module docstring."""
+
     def __init__(self, config, num_pages, max_seq_len):
+        """A page table with its padding row. Dictionaries stand in for KV storage and the model."""
         self.config, self.max_seq_len = config, max_seq_len
         self.page_table = torch.zeros((config.max_running_req + 1, 64), dtype=torch.int32)
         self.page_table[-1].fill_(num_pages * config.page_size)  # The padding row's dummy page.
@@ -35,15 +38,18 @@ class FakeEngine:
         self.attn_backend = SimpleNamespace(prepare_metadata=self.prepare_metadata)
         self.kv, self.history = {}, {}  # slot -> (token, position); uid -> every token so far
 
-    def pad_batch(self, batch):  # Decode batches pad to a multiple of four, as graphs pad.
+    def pad_batch(self, batch):
+        """Pad decode batches to a multiple of four, as captured graphs pad them."""
         padding = -batch.size % 4 if batch.is_decode else 0
         batch.padded_reqs = batch.reqs + [self.dummy_req] * padding
 
-    def prepare_metadata(self, batch):  # What the attention adapters copy from page_table.
+    def prepare_metadata(self, batch):
+        """Copy each request's page-table row, as the attention adapters do."""
         rows = [self.page_table[r.table_idx, : r.scheduled_len] for r in batch.padded_reqs]
         batch.attn_metadata = [row.clone() for row in rows]
 
     def forward_batch(self, batch, args):
+        """Write the new tokens' KV, check that each request reads its own history, and sample."""
         new_tokens = sum(r.num_new_tokens for r in batch.reqs)
         assert batch.size <= self.config.max_running_req
         assert batch.is_decode or new_tokens <= self.config.max_extend_tokens
@@ -65,6 +71,7 @@ class FakeEngine:
 
 
 def make_scheduler(page_size, num_pages, rows, budget, overlap):
+    """A Scheduler built without a GPU, around a FakeEngine and a real KVCacheManager."""
     config = Config(
         "unused",
         page_size=page_size,
@@ -119,6 +126,10 @@ def check_owners(scheduler):
 
 @pytest.mark.parametrize("seed", range(40))
 def test_random_traffic_delivers_each_requests_own_tokens_and_leaks_nothing(seed, monkeypatch):
+    """Under random submits and aborts, each request gets its own tokens and finish reason.
+
+    After every step each row and page has one owner. At the end nothing is left running.
+    """
     # The fake engine has no CUDA stream to switch to or record, even where a GPU is visible.
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)

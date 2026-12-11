@@ -15,6 +15,7 @@ from transformers import AutoTokenizer
 
 
 async def main():
+    """Send 64 random prompts at once; report time to first text and request latency."""
     random.seed(42)
     batch_size, max_input_length, max_output_length = 64, 8192, 1024
     async with AsyncOpenAI(base_url="http://127.0.0.1:1919/v1", api_key="dummy") as client:

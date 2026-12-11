@@ -15,12 +15,14 @@ def cache():
 
 
 def test_empty_prefix_has_valid_empty_indices(cache):
+    """A miss returns the root: zero tokens and an empty slot tensor, not an error."""
     handle = cache.prefix_cache.match_prefix(torch.tensor([], dtype=torch.int32))
     assert handle.cached_len == 0
     assert handle.get_matched_indices().numel() == 0
 
 
 def test_split_locks_and_eviction_keep_accounting_consistent(cache):
+    """A partial match splits an edge; locking its first half leaves only the second evictable."""
     tree = cache.prefix_cache
     ids = torch.arange(8, dtype=torch.int32)
     tree.insert_prefix(ids, ids.clone())
@@ -35,6 +37,7 @@ def test_split_locks_and_eviction_keep_accounting_consistent(cache):
 
 
 def test_integrity_check_detects_corrupt_counters(cache):
+    """The check recounts the tree, so a counter that has drifted from it is reported."""
     cache.prefix_cache.evictable_size = 4
     with pytest.raises(RuntimeError, match="accounting"):
         cache.prefix_cache.check_integrity()
@@ -42,6 +45,7 @@ def test_integrity_check_detects_corrupt_counters(cache):
 
 @pytest.mark.parametrize("page_size", [4, 8])
 def test_eviction_returns_whole_aligned_pages(page_size):
+    """Evicted token slots return to the free list as whole pages, each named by its first slot."""
     cache = KVCacheManager(4, page_size, torch.empty(1), cache_type="radix")
     cache._allocate(4)  # Exhaust the pool, then let the tree own three of its pages.
     slots = torch.arange(3 * page_size, dtype=torch.int32)
@@ -60,6 +64,7 @@ def test_duplicate_prefix_repoints_the_live_row_before_freeing_its_pages():
     ids = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
 
     def admit(row):
+        """Miss the cache, give the row four fresh slots, and return the request that owns them."""
         handle = cache.prefix_cache.match_prefix(ids[:-1])
         cache.lock(handle)
         table[row, :4] = cache._page_to_token(cache._allocate(4))

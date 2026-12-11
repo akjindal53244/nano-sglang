@@ -29,10 +29,12 @@ def generate_recording_logits(llm, prompts, settings):
     original_forward, original_sample = engine.Engine.forward_batch, engine.sample
 
     def forward_batch(self, batch, args):
+        """Remember the batch, so that sample knows which request each logits row belongs to."""
         current["batch"] = batch
         return original_forward(self, batch, args)
 
     def sample(logits, args):
+        """Save the logits [vocab] of each row that samples an output token, then sample."""
         for row, request in enumerate(current["batch"].reqs):
             if not request.is_prefill_chunk:
                 step = request.scheduled_len - request.prompt_len - 1
@@ -67,6 +69,7 @@ def assert_same_distribution(cold, cached):
 
 
 def main():
+    """Generate for four prompts three times, compare the cold and cached runs, print a report."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
     parser.add_argument(

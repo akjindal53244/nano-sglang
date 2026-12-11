@@ -30,31 +30,39 @@ class HybridBackend:
         prefill_backend: AttentionBackend,
         decode_backend: AttentionBackend,
     ) -> None:
+        """Keep one backend for prefill and another for decode."""
         self.prefill_backend = prefill_backend
         self.decode_backend = decode_backend
 
     def forward(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch
     ) -> torch.Tensor:
+        """Attend with the backend of this batch's phase."""
         backend = self.prefill_backend if batch.is_prefill else self.decode_backend
         return backend.forward(q, k, v, layer_id, batch)
 
     def prepare_metadata(self, batch: Batch) -> None:
+        """Build the metadata that this batch's backend reads."""
         backend = self.prefill_backend if batch.is_prefill else self.decode_backend
         return backend.prepare_metadata(batch)
 
     def init_capture_graph(self, max_seq_len: int, bs_list: list[int]) -> None:
+        """Graphs capture only decode, so only the decode backend allocates graph buffers."""
         self.decode_backend.init_capture_graph(max_seq_len, bs_list)
 
     def prepare_for_capture(self, batch: Batch) -> None:
+        """Let the decode backend set up a capture of this batch size."""
         self.decode_backend.prepare_for_capture(batch)
 
     def prepare_for_replay(self, batch: Batch) -> None:
+        """Let the decode backend hand this batch's metadata to its graph."""
         self.decode_backend.prepare_for_replay(batch)
 
 
 @dataclass
 class CaptureBuffers:
+    """Metadata at fixed addresses, which captured decode graphs read and each replay refills."""
+
     seq_lens: torch.Tensor
     cu_seqlens_k: torch.Tensor
     cu_seqlens_q: torch.Tensor
@@ -62,6 +70,7 @@ class CaptureBuffers:
 
     @classmethod
     def create(cls, max_bs: int, max_seq_len: int, device: torch.device):
+        """Allocate for the largest captured batch, filled as a decode of one-token sequences."""
         return cls(
             seq_lens=torch.ones((max_bs,), dtype=torch.int32, device=device),
             cu_seqlens_k=torch.arange(0, max_bs + 1, dtype=torch.int32, device=device),
@@ -75,6 +84,8 @@ logger = init_logger(__name__)
 
 @dataclass
 class FIMetadata:
+    """What FlashInfer plans a batch from: sequence boundaries on the CPU, KV slots on the GPU."""
+
     cu_seqlens_q_cpu: torch.Tensor
     cu_seqlens_k_cpu: torch.Tensor
     indices: torch.Tensor  # GPU physical token slots, concatenated across requests.
@@ -85,7 +96,13 @@ class FIMetadata:
 
 
 class FlashInferBackend:
+    """FlashInfer's FA2 kernels, reading the KV pool as pages of one token.
+
+    A batch is planned once, by the first layer that runs it. Later layers reuse the plan.
+    """
+
     def __init__(self, config: ModelConfig, kv_cache: MHAKVCache, page_table: torch.Tensor) -> None:
+        """Create the prefill and decode wrappers over one shared workspace."""
         from flashinfer import (
             BatchDecodeWithPagedKVCacheWrapper,
             BatchPrefillWithPagedKVCacheWrapper,
@@ -126,6 +143,7 @@ class FlashInferBackend:
         self.last_event.record()
 
     def _initialize_metadata_once(self, metadata: FIMetadata) -> None:
+        """Plan the batch's attention on first use. The other layers reuse the plan."""
         if metadata.initialized:
             return
 
@@ -171,6 +189,7 @@ class FlashInferBackend:
         self.last_event.record()
 
     def _get_ones_cpu(self, bs: int) -> torch.Tensor:
+        """Pinned ones [bs]: with pages of one token, every last page holds one token."""
         if bs <= len(self.cached_ones_cpu):
             return self.cached_ones_cpu[:bs]
         # padding to next pow of 2
@@ -181,7 +200,10 @@ class FlashInferBackend:
     def forward(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch
     ) -> torch.Tensor:
+        """Store the new K and V, then attend: q [T, q_heads, head_dim] -> the same shape."""
+
         def _flatten_cache(cache: torch.Tensor) -> torch.Tensor:
+            """[page, token, head, dim] -> [slot, 1, head, dim]: one page per token."""
             # FI sees token-sized pages, independently of the allocator's page
             # size. Thus its indices are the original physical token offsets.
             return cache.view(-1, 1, cache.shape[2], cache.shape[3])
@@ -195,6 +217,7 @@ class FlashInferBackend:
         return metadata.wrapper.run(q=q, paged_kv_cache=kv_cache)  # [T, q_heads, head_dim]
 
     def prepare_metadata(self, batch: Batch) -> None:
+        """Describe the batch to FlashInfer: per-request query and key lengths, and KV slots."""
         reqs = batch.padded_reqs
 
         padded_size = len(reqs)
@@ -224,6 +247,7 @@ class FlashInferBackend:
         )
 
     def init_capture_graph(self, max_seq_len: int, bs_list: list[int]) -> None:
+        """Allocate the buffers that captured decode graphs of these batch sizes read."""
         assert self.capture is None, "Capture already initialized."
         max_bs = max(bs_list)
         capture = CaptureBuffers.create(max_bs, max_seq_len, self.kvcache.device)
@@ -233,6 +257,7 @@ class FlashInferBackend:
 
     @cached_property
     def use_tensor_cores(self) -> bool:
+        """Whether decode uses the tensor-core kernel: by default, from 4 Q heads per KV head."""
         if (override := FLASHINFER_USE_TENSOR_CORES) is not None:
             logger.warning(f"Overriding FlashInfer tensor core usage to {override}")
             return override
@@ -240,6 +265,7 @@ class FlashInferBackend:
         return GQA >= 4
 
     def prepare_for_capture(self, batch: Batch) -> None:
+        """Create this batch size's graph wrapper over the fixed buffers, and plan a first batch."""
         from flashinfer import CUDAGraphBatchDecodeWithPagedKVCacheWrapper
 
         bs = batch.size
@@ -262,6 +288,7 @@ class FlashInferBackend:
         self._initialize_metadata_once(metadata)
 
     def prepare_for_replay(self, batch: Batch) -> None:
+        """Plan the real batch through its graph wrapper, which fills the fixed buffers."""
         metadata, bs = batch.attn_metadata, batch.padded_size
         assert isinstance(metadata, FIMetadata) and not metadata.initialized
         assert self.capture is not None and bs in self.capture_bs
@@ -271,6 +298,8 @@ class FlashInferBackend:
 
 @dataclass
 class PagedAttentionMetadata:
+    """What the TRT-LLM kernels read for one batch: GPU lengths and a table of page numbers."""
+
     cu_seqlens_k: torch.Tensor
     cu_seqlens_q: torch.Tensor
     cache_seqlens: torch.Tensor
@@ -290,6 +319,7 @@ class TRTLLMBackend:
         page_table: torch.Tensor,
         page_size: int,
     ):
+        """Keep the KV pool and its page size, and allocate a zeroed kernel workspace."""
         self.config = config
         self.kvcache = kv_cache
         self.page_table = page_table
@@ -306,6 +336,7 @@ class TRTLLMBackend:
     def forward(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch
     ) -> torch.Tensor:
+        """Store the new K and V, then run the prefill or decode kernel: [T, q_heads, head_dim]."""
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
         from flashinfer.prefill import trtllm_batch_context_with_kv_cache
 
@@ -347,6 +378,7 @@ class TRTLLMBackend:
         )
 
     def prepare_metadata(self, batch: Batch) -> None:
+        """Send the batch's lengths to the GPU, and turn its token slots into page numbers."""
         reqs = batch.padded_reqs
 
         padded_size = len(reqs)
@@ -389,6 +421,7 @@ class TRTLLMBackend:
         )
 
     def init_capture_graph(self, max_seq_len: int, bs_list: list[int]) -> None:
+        """Allocate the buffers that captured decode graphs read: one table entry per page."""
         assert self.capture is None, "Capture already initialized."
         max_bs = max(bs_list)
         capture = CaptureBuffers.create(
@@ -398,6 +431,7 @@ class TRTLLMBackend:
         self.capture_bs = sorted(bs_list)
 
     def prepare_for_capture(self, batch: Batch) -> None:
+        """Give the batch metadata that views the fixed buffers; the graph records the addresses."""
         assert (bs := batch.size) in self.capture_bs and self.capture
         capture = self.capture
         metadata = PagedAttentionMetadata(
@@ -411,6 +445,7 @@ class TRTLLMBackend:
         batch.attn_metadata = metadata
 
     def prepare_for_replay(self, batch: Batch) -> None:
+        """Copy the real batch's lengths and page numbers into the fixed buffers."""
         metadata, bs = batch.attn_metadata, batch.padded_size
         assert isinstance(metadata, PagedAttentionMetadata)
         assert self.capture is not None and bs in self.capture_bs
@@ -422,6 +457,7 @@ class TRTLLMBackend:
 
 
 def validate_attn_backend(backend: str, allow_auto: bool = True) -> str:
+    """Return the name if it is fi, trtllm, a prefill,decode pair, or an allowed auto."""
     if backend == "auto" and allow_auto:
         return backend
     names = backend.split(",")
@@ -437,6 +473,7 @@ def create_attention_backend(
     page_table: torch.Tensor,
     page_size: int,
 ) -> AttentionBackend:
+    """Build the named backend. Two different names make a HybridBackend."""
     validate_attn_backend(backend, allow_auto=False)
     names = backend.split(",")
     if len(names) == 2 and names[0] != names[1]:

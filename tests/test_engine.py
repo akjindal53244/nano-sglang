@@ -20,6 +20,7 @@ from nanosgl.engine import (
     warmup_slots,
 )
 from nanosgl.kvcache import KVCacheManager
+from nanosgl.media import MAX_PATCHES
 from nanosgl.scheduler import Scheduler
 
 
@@ -183,6 +184,79 @@ def test_automatic_kv_sizing_shares_device_memory_once(ranks_per_gpu):
     remaining = current_free - pages * page_bytes * ranks_per_gpu
     reserved = (1 - config.memory_ratio) * initial_free + activations * ranks_per_gpu
     assert 0 <= remaining - reserved < page_bytes * ranks_per_gpu
+
+
+@pytest.mark.parametrize(
+    "tp,pp,ranks_per_gpu,text_peak",
+    [
+        (1, 1, 1, 8 << 20),  # One large image needs more space than text.
+        (1, 1, 1, 64 << 20),  # Decoder scratch covers vision, but features still live.
+        (2, 1, 2, 8 << 20),  # Two complete vision towers share the device.
+        (1, 2, 2, 8 << 20),  # Only the first pipeline stage owns the tower.
+    ],
+)
+def test_automatic_kv_sizing_keeps_space_for_vision(monkeypatch, tp, pp, ranks_per_gpu, text_peak):
+    """Each visual forward is serial. All merged features can coexist with the decoder."""
+    config = config_with_context(
+        4096,
+        tp_info=DistributedInfo(0, tp),
+        pp_info=DistributedInfo(0, pp),
+        memory_ratio=1.0,
+        max_extend_tokens=64,
+        max_running_req=3,
+    )
+    model = config.model_config
+    model.head_dim, model.num_kv_heads, model.num_layers = 64, 2, 4
+    model.vision_config = SimpleNamespace(
+        in_channels=3, temporal_patch_size=2, patch_size=4, spatial_merge_size=2
+    )
+    features = torch.empty(MAX_PATCHES // 4, 256, dtype=config.dtype)
+    visual = Mock(return_value=SimpleNamespace(pooler_output=features))
+    engine = object.__new__(Engine)
+    engine.model = SimpleNamespace(model=SimpleNamespace(visual=visual))
+    engine.device, engine.cpu_group = torch.device("cpu"), None
+    engine.ranks_per_gpu = ranks_per_gpu
+    free, before, peak = 256 << 20, 128 << 20, 48 << 20
+    engine._sync_get_memory = lambda: free
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: before)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: before + peak)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+
+    pages = engine._determine_num_pages(free, text_peak, config)
+    visual.assert_called_once()
+    pixels = visual.call_args.args[0]
+    assert pixels.shape == (MAX_PATCHES, 3 * 2 * 4**2) and pixels.dtype == config.dtype
+    assert visual.call_args.kwargs["grid_thw"].tolist() == [[1, 64, 128]]
+    embeddings = 64 * 256 * config.dtype.itemsize
+    per_tower = max(peak + embeddings, text_peak) + 3 * features.nbytes
+    # A PP stage without a vision tower needs only its decoder activations.
+    reserved = tp * per_tower + (pp - 1) * text_peak
+    page_bytes = 2 * (4 // pp) * (2 // tp) * 64 * config.dtype.itemsize
+    assert pages == (free - reserved) // (page_bytes * ranks_per_gpu)
+
+
+def test_later_pipeline_stages_use_first_stages_vision_budget():
+    """No encoder on stage one, but its KV capacity must match stage zero."""
+    config = Config("unused", pp_info=DistributedInfo(1, 2))
+    engine = object.__new__(Engine)
+    engine.model = SimpleNamespace(model=SimpleNamespace(visual=None))
+    engine.ranks_per_gpu = 1
+    engine._max_over_ranks = Mock(return_value=128 << 20)
+    assert engine._measure_vision_memory(config, 1 << 20) == 128 << 20
+    engine._max_over_ranks.assert_called_once_with(0)
+
+
+def test_fixed_kv_pool_skips_vision_profiling():
+    """A page override should not allocate a full-size image during startup."""
+    config = config_with_context(4096, num_page_override=64)
+    model = config.model_config
+    model.head_dim, model.num_kv_heads, model.num_layers = 64, 2, 4
+    model.vision_config = object()
+    engine = object.__new__(Engine)
+    engine._measure_vision_memory = Mock()
+    assert engine._determine_num_pages(0, 0, config) == 64
+    engine._measure_vision_memory.assert_not_called()
 
 
 @pytest.mark.parametrize(

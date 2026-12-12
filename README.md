@@ -135,34 +135,43 @@ apply to chats. Raw prompts bypass the template.
 
 ## Qwen3.8-27B parity
 
-**Hugging Face Transformers 5.19.0 is the Qwen3.8 reference.** SGLang 0.5.23
-provides an independent check of cached text scores. On one RTX PRO 6000
-Blackwell (96 GB), Nano's default BF16 SDPA path matched Transformers on
-**20,139 target log probabilities** to six decimals. Both engines used
-[the same checkpoint, inputs and prefill schedules](docs/parity/README.md#qwen38-text-decoder).
-All 16 stop checks agreed.
+**Transformers 5.19.0 is the reference.** The [default BF16 test](tests/defaults.py)
+pins the Qwen checkpoint and lets Transformers choose the dtype, attention
+and cache. It reads each prompt in one call. Nano uses its own defaults,
+including 2,048-token prefill chunks. SGLang 0.5.23 provides an independent
+[configured replay](docs/parity/README.md#independent-sglang-decode-check)
+on the same RTX PRO 6000 Blackwell.
 
-**Has each pair demonstrated parity on both long prompts?** This checks
-the same next tokens after the same histories, with a maximum allowed
-difference of 0.20 nats over 1,024 cached steps. Nano uses eager SDPA.
+**Has each pair demonstrated parity on both long prompts?** The limit is
+0.20 nats on every one of the 1,024 cached next-token scores at fixed
+histories. FP32 is a separate precision experiment.
 
 | Precision | Nano ↔ Transformers | Nano ↔ SGLang | Transformers ↔ SGLang |
 |---|---|---|---|
-| BF16 | Yes | No | No |
+| BF16 | No | No | No |
 | FP32 | Yes | No* | No* |
 
-\* SGLang FP32 was untested. Both BF16 “No” entries are measured failures.
+\* SGLang FP32 was untested. All three BF16 “No” entries are measured failures.
 
 ### Measured scores
 
-Each engine scores the same next token after the same history. The first table
-covers prefill and decode. **Greedy matches** counts complete outputs that
-also agreed when each engine chose its own tokens. On the long prompts, batched
-Nano and single-request HF first chose different tokens at positions 280 and
-378. The last two rows use experimental paged FA2 decode.
+The first table compares BF16 cached text scores with **whole-prompt
+Transformers**. Bold gaps exceed the limit. The other tables isolate
+precision and prefill effects.
 
 <!-- qwen:start -->
-| Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |
+| BF16 text | Cached steps | Nano vs HF | SGLang vs HF | Nano vs SGLang |
+|---|---:|---:|---:|---:|
+| Standard | 217 | 0.044746 | 0.079406 | 0.079406 |
+| 4K | 512 | 0.133074 | **0.227355** | **0.281250** |
+| 8K | 512 | **1.520652** | **14.584130** | **16.104782** |
+
+| FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |
+|---|---:|---:|
+| 4,096 tokens | 512 | 0.000363 |
+| 8,192 tokens | 512 | 0.001037 |
+
+| Matched prefill, Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |
 |---|---:|---:|---:|---|
 | Standard text | 3,225 | 0.000000 | 6/7 | Pass |
 | 4K and 8K text | 13,312 | 0.000000 | 0/2 | Pass |
@@ -170,36 +179,23 @@ Nano and single-request HF first chose different tokens at positions 280 and
 | Photo and rover video | 2,937 | 0.000000 | 2/2 | Pass |
 | Standard text, FA2 | 3,225 | 0.267166 | 6/7 | Pass |
 | 4K and 8K text, FA2 | 13,312 | 2.062888 | 0/2 | **Fail** |
-
-| Text | Cached steps | Nano vs HF | SGLang vs HF | Nano vs SGLang |
-|---|---:|---:|---:|---:|
-| Standard | 217 | 0.000000 | 0.079406 | 0.079406 |
-| 4K | 512 | 0.000000 | **0.281250** | **0.281250** |
-| 8K | 512 | 0.000000 | **16.104782** | **16.104782** |
-
-| FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |
-|---|---:|---:|
-| 4,096 tokens | 512 | 0.000363 |
-| 8,192 tokens | 512 | 0.001037 |
 <!-- qwen:end -->
 
-The second table shows maximum gaps in nats on **the same cached decode
-steps** across Nano SDPA, HF and SGLang 0.5.23. Bold gaps exceed the
-0.20-nat limit. The SGLang check covers text continuations only.
+**Why the 8K failure?** At step 377 the target is a single space.
+Whole-prompt HF scored it at −2.416034, Nano at −0.895382 and
+[SGLang](docs/parity/README.md#independent-sglang-decode-check) at −17.000164.
+[Changing one attention layer](docs/parity/README.md#isolating-step-377-in-transformers)
+with the prior cache fixed flipped the prediction inside Transformers.
+BF16 rounding can change the answer. The optional
+[FP32 decoder](docs/parity/README.md#checking-the-decoder-in-fp32) checks
+the same scores at higher precision and costs more time and memory.
 
-**Why the large 8K gap?** At step 377 the target is a single space.
-Nano SDPA and HF scored it at −0.895382. [SGLang's native scoring
-API](docs/parity/README.md#independent-sglang-decode-check) confirmed
-−17.000164. With the cache held fixed, [changing attention in just one
-Transformers layer](docs/parity/README.md#isolating-step-377-in-transformers)
-moved the score to −8.069941 and flipped the prediction. The decoder can
-amplify small differences in how kernels round BF16 attention results.
-
-**Use BF16 for ordinary inference.** For a higher-precision check, the third
-table compares Nano's opt-in [`--fp32-decoder`](docs/parity/README.md#checking-the-decoder-in-fp32)
-against an independent FP32 Transformers calculation. This slower path fits
-on the same card. The original BF16 failures against SGLang and with paged
-FA2 remain visible above.
+**What did the earlier exact match measure?** In the matched-prefill
+diagnostic, the engines used the same chunk sizes. Eager Nano matched all
+20,139 BF16 target scores to six decimals and all 16 stop checks. Greedy
+matches count complete free outputs. The batched long replies differed at
+tokens 280 and 378. Running one request at a time matched both replies.
+These controls explain the differences and leave the default verdict unchanged.
 
 ### Reproduce the results
 
@@ -210,11 +206,11 @@ From the repository root, print the tables using just Python and the
 python tests/parity.py summary
 ```
 
-For fresh GPU runs, use the [root environment](#run-it). The first two
-commands stage new reports under `.parity/`. The last two investigate the
-long prompts on the pinned 27B checkpoint.
+For fresh GPU runs, use the [root environment](#run-it). Run the first
+command for the default BF16 comparison. The rest are diagnostic checks.
 
 ```bash
+python tests/defaults.py --out /tmp/defaults.json
 python tests/parity.py run tiny-qwen3-5 --faults
 python tests/parity.py run qwen3.8-27b
 python tests/hf_decode.py                     # Isolate the 8K discrepancy in HF

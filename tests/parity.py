@@ -924,40 +924,47 @@ def compare(paths: list[str], limits: str = "dense") -> int:
     return int(failed)
 
 
-def cached_scores(hf, nano, sglang):
-    """Yield aligned (HF, Nano, SGLang) log probabilities for each prompt's cached steps."""
-    for report in (hf, nano):
-        validate_report(report)
-        if report["manifest_sha256"] != sglang["manifest_sha256"]:
-            raise ValueError("SGLang scored a different token history")
-    rows = zip(
-        hf["prompts"],
-        hf["logprobs"],
-        nano["logprobs"],
-        sglang["continuation_logprobs"],
-        strict=True,
-    )
-    for prompt, reference, ours, theirs in rows:
-        if not all(map(math.isfinite, theirs)):
-            raise ValueError("Non-finite SGLang score")
-        # SGLang saves only the continuation. Its first score comes from
-        # the last row of prefill. Align all three histories before skipping it.
-        start = len(prompt) - 1
-        yield list(zip(reference[start:], ours[start:], theirs, strict=True))[1:]
+def continuation_scores(ref, report, sglang=None):
+    """Align compact continuation-only reports to the published input IDs."""
+    validate_report(ref)
+    columns = [report["hf"], report["nanosgl"]]
+    if sglang is not None:
+        columns.append(sglang["continuation_logprobs"])
+    for source in (report, sglang):
+        if source is not None and source["manifest_sha256"] != ref["manifest_sha256"]:
+            raise ValueError("Different replay histories")
+    for targets, *rows in zip(ref["continuations"], *columns, strict=True):
+        if any(len(row) != len(targets) or not all(map(math.isfinite, row)) for row in rows):
+            raise ValueError("Incomplete or non-finite continuation scores")
+        yield list(zip(*rows, strict=True))
 
 
 def precision_gaps(ref, report):
     """Compare full-sequence HF and cached Nano at the same FP32 target positions."""
-    validate_report(ref)
-    if ref["manifest_sha256"] != report["manifest_sha256"]:
-        raise ValueError("FP32 replay used different targets")
-    rows = zip(ref["prompts"], ref["continuations"], report["hf"], report["nanosgl"], strict=True)
-    for prompt, targets, hf, nano in rows:
-        gaps = [abs(a - b) for a, b in zip(hf, nano, strict=True)]
-        if len(gaps) != len(targets) or not all(map(math.isfinite, gaps)):
-            raise ValueError("Missing or non-finite FP32 scores")
-        # Only Nano uses a cache. Row zero predicts the first continuation token.
-        yield len(prompt), len(targets) - 1, gaps[0], max(gaps[1:])
+    for prompt, scores in zip(ref["prompts"], continuation_scores(ref, report), strict=True):
+        gaps = [abs(a - b) for a, b in scores]
+        yield len(prompt), len(gaps) - 1, gaps[0], max(gaps[1:])
+
+
+def default_summary(defaults, sglang):
+    """Whole-prompt HF versus Nano's own default schedule. Skip the prefill prediction."""
+
+    def cached(name):
+        ref = json.loads((REPORTS / "qwen3.8-27b" / f"{name}.json").read_text())
+        return [rows[1:] for rows in continuation_scores(ref, defaults[name], sglang[name])]
+
+    lines = [
+        "| BF16 text | Cached steps | Nano vs HF | SGLang vs HF | Nano vs SGLang |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    batches = [sum(cached("hf"), []), *cached("hf-long")]
+    for label, scores in zip(("Standard", "4K", "8K"), batches, strict=True):
+        gaps = []
+        for i, j in [(1, 0), (2, 0), (1, 2)]:
+            peak = max(abs(row[i] - row[j]) for row in scores)
+            gaps.append(f"**{peak:.6f}**" if peak > DENSE["decode_max"] else f"{peak:.6f}")
+        lines.append(f"| {label} | {len(scores)} | " + " | ".join(gaps) + " |")
+    return lines
 
 
 def qwen_summary(sglang_path: Path | None = None) -> str:
@@ -967,8 +974,18 @@ def qwen_summary(sglang_path: Path | None = None) -> str:
     def read(stem):
         return json.loads((folder / f"{stem}.json").read_text())
 
-    lines = [
-        "| Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |",
+    sglang = json.loads(sglang_path.read_text()) if sglang_path else read("sglang-decode")
+    lines = default_summary(read("defaults"), sglang)
+    lines += [
+        "",
+        "| FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |",
+        "|---|---:|---:|",
+    ]
+    for length, count, _, peak in precision_gaps(read("hf-long"), read("fp32")):
+        lines.append(f"| {length:,} tokens | {count} | {peak:.6f} |")
+    lines += [
+        "",
+        "| Matched prefill, Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |",
         "|---|---:|---:|---:|---|",
     ]
     for label, ref, candidate in [
@@ -986,27 +1003,6 @@ def qwen_summary(sglang_path: Path | None = None) -> str:
         result = "**Fail**" if failed else "Pass"
         lines.append(f"| {label} | {count:,} | {metrics['max']:.6f} | {greedy} | {result} |")
 
-    sglang = json.loads(sglang_path.read_text()) if sglang_path else read("sglang-decode")
-    standard = cached_scores(read("hf"), read("nanosgl"), sglang["hf"])
-    long = cached_scores(read("hf-long"), read("nanosgl-long"), sglang["hf-long"])
-    lines += [
-        "",
-        "| Text | Cached steps | Nano vs HF | SGLang vs HF | Nano vs SGLang |",
-        "|---|---:|---:|---:|---:|",
-    ]
-    for label, scores in zip(("Standard", "4K", "8K"), [sum(standard, []), *long], strict=True):
-        gaps = []
-        for i, j in [(1, 0), (2, 0), (1, 2)]:
-            peak = max(abs(row[i] - row[j]) for row in scores)
-            gaps.append(f"**{peak:.6f}**" if peak > DENSE["decode_max"] else f"{peak:.6f}")
-        lines.append(f"| {label} | {len(scores)} | " + " | ".join(gaps) + " |")
-    lines += [
-        "",
-        "| FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |",
-        "|---|---:|---:|",
-    ]
-    for length, count, _, peak in precision_gaps(read("hf-long"), read("fp32")):
-        lines.append(f"| {length:,} tokens | {count} | {peak:.6f} |")
     return "\n".join(lines)
 
 

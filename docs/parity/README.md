@@ -21,12 +21,41 @@ python -m pytest -q tests/test_parity.py tests/test_multimodal_parity.py \
 
 | Fresh run | What it measures |
 |---|---|
+| [Default BF16](#default-bf16-reference) | Whole-prompt Transformers versus Nano's default scheduler |
 | [Tiny or 27B text](#qwen38-text-decoder) | Standard prompts, eager and paged decode, optional deliberate faults |
 | [Long text](#why-v0-defaults-to-eager-sdpa) | 512 cached steps on each of two retrieval prompts |
 | [Transformers only](#isolating-step-377-in-transformers) | Change one setting at a time at the largest 8K discrepancy |
 | [FP32 check](#checking-the-decoder-in-fp32) | Compare Nano's cached decode with a full causal Transformers pass |
 | [Images and video](#image-and-video-replays) | Tokenization, pixels, positions and scores for seven visual chats |
 | [SGLang](#independent-sglang-decode-check) | Text continuation scores in a separate Docker container |
+
+## Default BF16 reference
+
+Start with [defaults.py](../../tests/defaults.py). It loads
+`Qwen3_5ForConditionalGeneration.from_pretrained(model, revision=revision)`
+and lets Transformers 5.19.0 select the dtype, attention implementation and
+cache. It chose BF16 and SDPA. The model reads the whole prompt in one
+forward pass. The only output restriction, `logits_to_keep=1`, projects
+the last row for next-token scoring. Each following call consumes one
+token with the model's returned cache. The HF run finishes before the
+script imports Nano.
+
+Nano runs with `LLM(path)`, including automatic KV sizing, overlap, eager
+SDPA and a 2,048-token prefill budget. The [report](qwen3.8-27b/defaults.json)
+uses the published IDs for seven standard and two long prompts. Each model
+scores the same continuation, even when it would choose another token.
+This tests raw scores before any sampling policy. Default stochastic
+generation and visual preprocessing are outside this test. The SGLang
+column uses the [configured replay](#independent-sglang-decode-check).
+
+```bash
+out=$(mktemp -d)
+python tests/defaults.py --out "$out/defaults.json"
+```
+
+The remaining experiments change a setting to isolate its effect. The old
+2,048-token HF long replay and the visual comparisons are **matched-schedule
+controls**. Their exact matches do not count toward default BF16 parity.
 
 ## Image and video replays
 
@@ -200,8 +229,9 @@ The scoring pass continues through it so both histories stay the same.
 With SDPA, all 13,312 forced scores and both stop checks agreed exactly.
 The free run batches the two prompts together in Nano, while HF generates
 one at a time. The first different choices occurred at tokens 280 and 378
-(counting from one). This is why we report both fixed-history scores and
-free generation.
+(counting from one). Adding `"max_running_req":1` to Nano's eager options
+below restored both greedy replies and retained all 13,312 matching scores.
+HF still used the diagnostic 2,048-token schedule for this control.
 
 For 8K, cached step 377 predicts continuation token 378. HF gave that token
 a log probability of −0.895 and Nano FA2 gave it −2.958. The absolute gap fell
@@ -239,7 +269,8 @@ python tests/parity.py compare "$out/hf.json" "$out/graphs.json"
 
 The 8K replay reaches `31 has code 5321.` before the disputed prediction.
 Token 220 is a single space. Token 5561 is `" Item"`, including a leading
-space. The reference picks 220 and then 5561, producing two spaces.
+space. The 2,048-token HF control picks 220 and then 5561, producing two spaces.
+Whole-prompt HF picks 5561 directly.
 Comparing text after normalizing whitespace would hide the difference.
 
 [This standalone experiment](../../tests/hf_decode.py) loads the pinned BF16
@@ -308,7 +339,7 @@ positions from the [SGLang comparison](#independent-sglang-decode-check).
 | 8,192 | 468 | -1.242208 | -1.241171 |
 
 At step 377 the higher-precision calculations agree closely with each
-other and sit between the two BF16 scores. Repeating HF with the sequential
+other and sit between the HF and SGLang BF16 scores. Repeating HF with the sequential
 delta rule and math attention computed in query tiles also put the space
 at −11.780075. The reference measures fixed-history text scores. It makes
 no claim about free generation or FP32 SGLang.
@@ -330,19 +361,18 @@ comes from prefill. Entries one onward measure cached decode. We checked the
 continuation scores only. This experiment does not measure free generation,
 all prompt rows, or visual parity with SGLang.
 
-The [three-way comparison](../../README.md#qwen38-27b-parity) verifies the
-same checkpoint and token histories before aligning each cached step.
-Nano SDPA and HF agreed at all 1,241 steps to six decimals. Here is every
-step where SGLang differed from either by more than 0.20 nats. The values
-are the log probabilities assigned to the target token before forcing it.
+The [primary comparison](../../README.md#qwen38-27b-parity) uses whole
+prompts in HF and the default Nano scheduler. The table lists every cached
+step where **any pair** differed by more than 0.20 nats. Each entry is the
+raw log probability of the same target given identical preceding IDs.
 
-| Prompt tokens | Cached step | Target ID | HF and Nano SDPA | SGLang | Absolute gap |
+| Prompt tokens | Cached step | Target ID | HF default | Nano default | SGLang |
 |---:|---:|---:|---:|---:|---:|
-| 4,096 | 204 | 248046 | -0.113943 | -0.329459 | 0.215516 |
-| 4,096 | 512 | 125 | -38.718750 | -38.437500 | 0.281250 |
-| 8,192 | 377 | 220 | -0.895382 | -17.000164 | 16.104782 |
-| 8,192 | 378 | 5561 | -0.641231 | -0.869996 | 0.228765 |
-| 8,192 | 468 | 23 | -0.413663 | -1.751838 | 1.338175 |
+| 4,096 | 204 | 248046 | -0.102104 | -0.113943 | -0.329459 |
+| 4,096 | 512 | 125 | -38.625000 | -38.718750 | -38.437500 |
+| 8,192 | 377 | 220 | -2.416034 | -0.895382 | -17.000164 |
+| 8,192 | 378 | 5561 | -0.897548 | -0.641231 | -0.869996 |
+| 8,192 | 468 | 23 | -0.959949 | -0.413663 | -1.751838 |
 
 On 4K, step 204 is the first stop token. Step 512 deliberately scores an
 unlikely token after that stop. On 8K, all three misses precede any stop.

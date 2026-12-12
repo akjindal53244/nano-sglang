@@ -833,7 +833,7 @@ def test_published_qwen_replays(name):
         assert reports["hf-512"]["options"]["chunk"] == 512
         assert reports["nanosgl-512"]["options"]["max_extend_tokens"] == 512
         pairs.append(("hf-512", "nanosgl-512"))
-        check_sglang_decode(reports)
+        check_default_replays(reports)
         precise = reports.pop("fp32")
         assert precise["options"]["fp32_decoder"]
         for _, steps, first, peak in parity.precision_gaps(reports["hf-long"], precise):
@@ -846,41 +846,41 @@ def test_published_qwen_replays(name):
         assert not errors, (src, dst, metrics, errors)
 
 
-def check_sglang_decode(reports):
-    """SGLang scores the continuation only. Entry zero belongs to prefill."""
-    sglang = reports.pop("sglang-decode")
+def check_default_replays(reports):
+    """The primary comparison uses whole prompts in HF. Score zero belongs to prefill."""
+    defaults, sglang = reports.pop("defaults"), reports.pop("sglang-decode")
+    assert defaults["dtype"] == "torch.bfloat16" and not defaults.get("nano_options")
     guide = (parity.REPORTS / "README.md").read_text()
     outliers = []
-    for suffix in ("", "-long"):
-        hf, nano = reports["hf" + suffix], reports["nanosgl" + suffix]
-        rows = parity.cached_scores(hf, nano, sglang["hf" + suffix])
-        for prompt, targets, scores in zip(hf["prompts"], hf["continuations"], rows, strict=True):
-            assert len(scores) == len(targets) - 1
-            for step, (ref, ours, theirs) in enumerate(scores, start=1):
-                assert ref == ours
-                gap = abs(theirs - ref)
-                if gap > parity.DENSE["decode_max"]:
+    for key in ("hf", "hf-long"):
+        ref = reports[key]
+        rows = parity.continuation_scores(ref, defaults[key], sglang[key])
+        for prompt, targets, scores in zip(ref["prompts"], ref["continuations"], rows, strict=True):
+            for step, (hf, nano, sg) in enumerate(scores[1:], start=1):
+                if max(hf, nano, sg) - min(hf, nano, sg) > parity.DENSE["decode_max"]:
                     outliers.append(
                         f"| {len(prompt):,} | {step} | {targets[step]} | "
-                        f"{ref:.6f} | {theirs:.6f} | {gap:.6f} |"
+                        f"{hf:.6f} | {nano:.6f} | {sg:.6f} |"
                     )
     assert len(outliers) == 5 and "\n".join(outliers) in guide
+    # Changing HF to use Nano's chunk size would incorrectly turn this check green.
+    assert defaults["hf-long"]["hf"][1][377] == -2.416034
 
 
 def test_cached_scores_exclude_prefill_and_reject_unaligned_replays():
     """Even a large difference on the first token belongs to prefill."""
     folder = parity.REPORTS / "qwen3.8-27b"
-    hf = json.loads((folder / "hf.json").read_text())
-    replay = json.loads((folder / "sglang-decode.json").read_text())["hf"]
-    before = list(parity.cached_scores(hf, hf, replay))
-    replay["continuation_logprobs"][0][0] = -100
-    assert list(parity.cached_scores(hf, hf, replay)) == before
-    replay["continuation_logprobs"][0].pop()
-    with pytest.raises(ValueError):
-        list(parity.cached_scores(hf, hf, replay))
-    replay["manifest_sha256"] = "unrelated"
-    with pytest.raises(ValueError, match="history"):
-        list(parity.cached_scores(hf, hf, replay))
+    defaults = json.loads((folder / "defaults.json").read_text())
+    replay = json.loads((folder / "sglang-decode.json").read_text())
+    before = parity.default_summary(defaults, replay)
+    replay["hf"]["continuation_logprobs"][0][0] = -100
+    assert parity.default_summary(defaults, replay) == before
+    replay["hf"]["continuation_logprobs"][0].pop()
+    with pytest.raises(ValueError, match="Incomplete"):
+        parity.default_summary(defaults, replay)
+    replay["hf"]["manifest_sha256"] = "unrelated"
+    with pytest.raises(ValueError, match="histories"):
+        parity.default_summary(defaults, replay)
 
 
 def check_long_replays(reports, reference, chunk):

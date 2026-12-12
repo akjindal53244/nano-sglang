@@ -58,13 +58,16 @@ text tensors. This checks metadata only.
 
 Run `python -m pytest -q` from the repo root. The [parity reports](parity/README.md)
 show how to replay the [published inputs](parity/inputs/) against Transformers
-5.19.0. Match the prefill chunk sizes and force the same continuation before
-comparing scores. The seven text cases pass the dense limits in eager mode.
+5.19.0. Score the same tokens with each engine’s own prefill schedule
+first. Use matched chunks only to isolate rounding effects. The seven
+standard text cases pass the decode limit in eager mode.
 The seven visual cases match the reference scores at the tested schedules.
 Changing chunk size alone can move BF16 scores beyond those limits.
 
-On 4K and 8K prompts SDPA matched the forced scores, though free generation
-diverged. Paged FA2 decode exceeded the error limit and remains opt-in.
+Against [default Transformers](parity/README.md#default-bf16-reference),
+Nano passes the 4K check and exceeds the 0.20-nat limit at 8K. Both
+long prompts match when HF also uses 2,048-token chunks. Paged FA2
+decode exceeded the error limit and remains opt-in.
 [SGLang's forced decode](parity/README.md#independent-sglang-decode-check)
 also had its largest 8K error at cached step 377. [Changing one attention
 layer](parity/README.md#isolating-step-377-in-transformers) reproduced the

@@ -65,7 +65,7 @@ class RMSNormGated(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
-        """Normalize and gate in FP32, then cast once before the output projection."""
+        """Normalize in FP32, round to the model dtype, then scale and apply the SiLU gate."""
         # HF rounds the normalized value before multiplying the plain scale.
         norm = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.eps)
         return (self.weight * norm.to(x.dtype) * F.silu(z.float())).to(x.dtype)
@@ -214,35 +214,49 @@ def gated_delta(raw, weight, g, beta, history, state, meta):
     # Decode is rectangular: one column of tokens for all live requests. The
     # graph always reads slots from the same address, but their owners change.
     slots = meta.slots
-    indices = slots.clamp_min(0)
     y, conv, matrix = advance(
         raw[:, None],
         g[:, None],
         beta[:, None],
-        history.index_select(0, indices),
-        state.index_select(0, indices),
+        slot_rows(history, slots),
+        slot_rows(state, slots),
     )
-    store_rows(history, conv, slots)
-    store_rows(state, matrix, slots)
+    slot_rows(history, slots, conv)
+    slot_rows(state, slots, matrix)
     return y[:, 0].masked_fill((slots < 0)[:, None, None], 0)
 
 
-def store_rows(pool, rows, slots):
-    """Scatter only live rows. Boolean slicing would allocate a dynamic shape in a graph."""
-    if not rows.is_cuda:
+def slot_rows(pool, slots, update=None):
+    """Gather live states, or scatter their updates, ignoring graph padding in both directions.
+
+    Boolean indexing changes shape with the number of live rows. Only this copy
+    needs a custom GPU kernel so graph replay can change that count at runtime.
+    """
+    write = update is not None
+    rows = update.contiguous() if write else pool.new_empty(len(slots), *pool.shape[1:])
+    if pool.is_cuda:
+        width = rows[0].numel()
+        _copy_rows[(len(slots), triton.cdiv(width, 1024))](pool, rows, slots, width, 1024, write)
+    else:
         live = slots >= 0
-        pool[slots[live].long()] = rows[live]
-        return
-    width = rows[0].numel()
-    _store_rows[(len(slots), triton.cdiv(width, 1024))](pool, rows.contiguous(), slots, width, 1024)
+        if write:
+            pool[slots[live].long()] = rows[live]
+        else:
+            rows.zero_()
+            rows[live] = pool[slots[live].long()]
+    return rows
 
 
 @triton.jit
-def _store_rows(Pool, Rows, Slots, width: tl.constexpr, block: tl.constexpr):
-    """A padding row must never overwrite another request's recurrent state."""
+def _copy_rows(Pool, Rows, Slots, width: tl.constexpr, block: tl.constexpr, write: tl.constexpr):
+    """A negative slot reads zeros and writes nothing, even during graph capture."""
     row = tl.program_id(0)
     slot = tl.load(Slots + row)
-    if slot >= 0:
-        col = tl.program_id(1) * block + tl.arange(0, block)
-        data = tl.load(Rows + row * width + col, col < width, 0.0)
-        tl.store(Pool + slot * width + col, data, col < width)
+    col = tl.program_id(1) * block + tl.arange(0, block)
+    valid = (slot >= 0) & (col < width)
+    source = Pool + slot * width + col
+    batch = Rows + row * width + col
+    if write:
+        tl.store(source, tl.load(batch, valid, 0.0), valid)
+    else:
+        tl.store(batch, tl.load(source, valid, 0.0), col < width)

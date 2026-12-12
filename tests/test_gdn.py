@@ -247,7 +247,8 @@ def test_real_geometry_chunk_and_decode():
 
 
 @CUDA
-def test_graph_replay_slots():
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_graph_replay_slots(dtype):
     """Capture only padding, replay with changing live rows, and preserve the last slot."""
     torch.manual_seed(41)
     raw = torch.randn(4, 512, device="cuda")
@@ -255,8 +256,11 @@ def test_graph_replay_slots():
     decay, beta = torch.rand(2, 4, 12, device="cuda")
     history = torch.randn(5, 512, 3, device="cuda")
     state = torch.randn(5, 12, 16, 32, device="cuda")
-    args = raw, weight, decay.log(), beta, history, state
-    reference = [t.cpu() for t in args]
+    history = history.to(dtype)
+    args = raw.to(dtype), weight.to(dtype), decay.log(), beta.to(dtype), history, state
+    # Check FP32 against the CPU loop, and captured BF16 FLA against eager FLA.
+    device = "cpu" if dtype == torch.float32 else "cuda"
+    reference = [t.to(device, copy=True) for t in args]
     meta = metadata([-1] * 4, device="cuda")
     gated_delta(*args, meta)
     graph = torch.cuda.CUDAGraph()
@@ -265,8 +269,8 @@ def test_graph_replay_slots():
     for slots in ([1, 3, 2, 0], [0, -1, -1, -1], [-1] * 4):
         meta.slots.copy_(torch.tensor(slots, device="cuda"))
         graph.replay()
-        expected = gated_delta(*reference, metadata(slots))
-        torch.testing.assert_close(output.cpu(), expected, atol=1e-5, rtol=1e-5)
-        assert torch.equal(history.cpu(), reference[-2])
-        assert torch.equal(state[-1].cpu(), reference[-1][-1])
-        torch.testing.assert_close(state.cpu(), reference[-1], atol=1e-5, rtol=1e-5)
+        expected = gated_delta(*reference, metadata(slots, device=device))
+        torch.testing.assert_close(output.cpu(), expected.cpu(), atol=1e-5, rtol=1e-5)
+        assert torch.equal(history.cpu(), reference[-2].cpu())
+        assert torch.equal(state[-1].cpu(), reference[-1][-1].cpu())
+        torch.testing.assert_close(state.cpu(), reference[-1].cpu(), atol=1e-5, rtol=1e-5)

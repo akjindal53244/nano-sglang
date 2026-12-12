@@ -904,3 +904,101 @@ def test_qwen_rejects_invalid_logits_outside_the_scored_tokens(bad):
 
     with pytest.raises(ValueError, match="Nonfinite raw logits"):
         parity.raw_scores(torch.tensor([[2.0, 0.0, -3.0, -5.0, -10.0, bad]]))
+
+
+def test_qwen_fault_hooks_are_scoped_and_have_to_run(tmp_path, monkeypatch):
+    """Each mutation changes just its intended operation and expires with the context."""
+    import torch
+    from make_tiny_checkpoints import make_qwen3_5
+    from nanosgl.config import Config
+    from nanosgl.model import GemmaRMSNorm, RotaryEmbedding
+
+    make_qwen3_5(tmp_path)
+    config = Config(str(tmp_path), cuda_graph_bs=[])
+    model = torch.nn.Identity()
+    model.rope = RotaryEmbedding(config.model_config, 5)
+    pool = SimpleNamespace(conv=torch.ones(3, 4, 5, 3))
+    engine = SimpleNamespace(
+        config=config, device="cpu", max_seq_len=5, model=model, state_pool=pool
+    )
+
+    gate = torch.full((2, 6, 64), 2.0)
+    original = gate.sigmoid()
+    with parity.qwen_fault(engine, "silu-gate"):
+        assert torch.equal(gate.sigmoid(), torch.nn.functional.silu(gate))
+        assert torch.equal(gate[0].sigmoid(), original[0])
+    assert torch.equal(gate.sigmoid(), original)
+    norm = GemmaRMSNorm(64, 1e-6)
+    norm.weight.data.zero_()
+    with parity.qwen_fault(engine, "no-gemma-offset"):
+        assert not norm(gate).count_nonzero()
+    assert norm(gate).count_nonzero() == gate.numel()
+
+    def width(rope, *args):
+        """Observe only the table passed to the CUDA call."""
+        return rope.cos_sin_cache.shape[1]
+
+    monkeypatch.setattr(RotaryEmbedding, "forward", width)
+    with parity.qwen_fault(engine, "full-rope"):
+        assert model.rope.forward(None, None, None) == 64
+    assert model.rope.forward(None, None, None) == 16
+    metadata = SimpleNamespace(slots=torch.tensor([2, 0, -1]))
+    batch = SimpleNamespace(size=2, linear_metadata=metadata, is_decode=True)
+    with parity.qwen_fault(engine, "reset-conv"):
+        model(batch)
+    assert pool.conv[:, [1, 3]].eq(1).all() and pool.conv[:, [0, 2]].eq(0).all()
+    pool.conv.fill_(1)
+    model(batch)
+    assert pool.conv.eq(1).all()
+    with pytest.raises(ValueError, match="never executed"):
+        with parity.qwen_fault(engine, "reset-conv"):
+            pass
+
+
+def test_qwen_run_stages_pinned_and_local_inputs_and_requires_numeric_faults(
+    tmp_path, monkeypatch, reference
+):
+    """Run staged commands offline and prove a labelled yet undetected fault fails the run."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(parity, "ROOT", tmp_path)
+    monkeypatch.setattr(parity, "MAX_NEW_TOKENS", 3)
+    reference["continuations"][0][-1] = 100
+    reference["logprobs"][0][-1] = -25
+    reference.update(
+        engine="hf",
+        format_version=parity.QWEN_FORMAT,
+        checkpoint_sha256="checkpoint",
+        stop_histories=reference["natural"],
+        stop_budget=parity.QWEN_STOP_BUDGET,
+        score_domain="raw_checkpoint",
+    )
+    reference["manifest_sha256"] = parity.replay_digest(reference)
+    commands = []
+    perturb = True
+
+    def record(command, **kwargs):
+        """Simulate each engine and change only the unlikely token's log-probability."""
+        assert kwargs["check"]
+        args = list(map(str, command))
+        commands.append(args)
+        if "--qwen3-5" in args:
+            return
+        output = Path(args[args.index("--out") + 1])
+        assert output.parent.parent == tmp_path / ".parity"
+        report = copy.deepcopy(reference)
+        report["engine"] = args[args.index("--engine") + 1]
+        if "--fault" in args:
+            report["fault"] = args[-3]
+            if perturb:
+                report["logprobs"][0][-1] -= 1.0
+        output.write_text(json.dumps(report))
+
+    monkeypatch.setattr(parity.subprocess, "run", record)
+    assert parity.run(["tiny-qwen3-5"], faults=True) == 0
+    assert commands[0][-1] == "--qwen3-5"
+    assert sum("--fault" in command for command in commands) == len(parity.QWEN_FAULTS)
+    perturb = False
+    commands.clear()
+    assert parity.run(["qwen3.8-27b"], faults=True) == 1
+    assert commands[0][-2:] == ["--revision", parity.QWEN_MODELS["qwen3.8-27b"]["revision"]]
+    assert not (tmp_path / "docs").exists()

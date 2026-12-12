@@ -1,7 +1,8 @@
 """A repeatable single-GPU check: python tests/smoke.py [--page-size 16] [--serial].
 
-Exercise cold/cache-hit prompts, chunked prefill, graph padding, and greedy
-generation. Print checkpoint/software revisions and token IDs for comparison.
+Exercise repeated prompts, chunked prefill, graph padding, cancellation, and greedy
+generation. Use --cache naive for the Qwen hybrid decoder and --cache radix to
+verify prefix hits on a compatible model.
 
 A cache hit must reproduce the cold distribution, but not always its argmax: only
 the uncached suffix is recomputed, so bf16 rounding can differ and break an exact
@@ -22,14 +23,18 @@ MAX_MEAN_LOGIT_SHIFT = 0.25
 
 
 def generate_recording_logits(llm, prompts, settings):
-    """Run generate() and return (outputs, {(uid, output_step): logits[vocab]})."""
+    """Return outputs, logits by (uid, step), and the real number of prompt tokens computed."""
     import nanosgl.engine as engine
 
     logits_by_step, current = {}, {}
+    prefill_work = 0
     original_forward, original_sample = engine.Engine.forward_batch, engine.sample
 
     def forward_batch(self, batch, args):
         """Remember the batch, so that sample knows which request each logits row belongs to."""
+        nonlocal prefill_work
+        if batch.is_prefill:
+            prefill_work += sum(request.num_new_tokens for request in batch.reqs)
         current["batch"] = batch
         return original_forward(self, batch, args)
 
@@ -43,7 +48,10 @@ def generate_recording_logits(llm, prompts, settings):
 
     engine.Engine.forward_batch, engine.sample = forward_batch, sample
     try:
-        return llm.generate(prompts, settings), logits_by_step
+        outputs = llm.generate(prompts, settings)
+        for output, params in zip(outputs, settings, strict=True):
+            assert len(output["token_ids"]) == params.max_tokens, "Clipped generation budget"
+        return outputs, logits_by_step, prefill_work
     finally:
         engine.Engine.forward_batch, engine.sample = original_forward, original_sample
 
@@ -53,7 +61,7 @@ def assert_same_distribution(cold, cached):
 
     Returns the worst step's mean |logit shift|, largest |logit shift|, and cosine.
     """
-    (cold_outputs, cold_logits), (cached_outputs, cached_logits) = cold, cached
+    (cold_outputs, cold_logits, _), (cached_outputs, cached_logits, _) = cold, cached
     worst_mean, worst_max, worst_cosine = 0.0, 0.0, 1.0
     for uid, (a, b) in enumerate(zip(cold_outputs, cached_outputs, strict=True)):
         ids_a, ids_b = a["token_ids"], b["token_ids"]
@@ -68,6 +76,30 @@ def assert_same_distribution(cold, cached):
     return worst_mean, worst_max, worst_cosine
 
 
+def check_idle(scheduler):
+    """Every live request owns one table row and the same index in the recurrent pool."""
+    assert scheduler.idle, "Outstanding work after generation"
+    assert sorted(scheduler.free_rows) == list(range(scheduler.config.max_running_req)), (
+        "Lost or duplicate request rows"
+    )
+    scheduler.cache_manager.check_integrity()
+
+
+def check_cancellation(scheduler, prompt, settings):
+    """Interrupt the first chunk and a live decode, then reuse the same request ID."""
+    for during_decode in (False, True):
+        scheduler.submit(0, prompt, settings)
+        outputs = scheduler.step()
+        if during_decode:
+            while not outputs and not scheduler.idle:
+                outputs = scheduler.step()
+            assert outputs and outputs[0].finish_reason is None and not outputs[0].error
+            scheduler.step()  # Submit a decode even with serial scheduling.
+        scheduler.abort(0)
+        assert scheduler.step() == [], "A cancelled request replied"
+        check_idle(scheduler)
+
+
 def main():
     """Generate for four prompts three times, compare the cold and cached runs, print a report."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -77,10 +109,20 @@ def main():
     )
     parser.add_argument("--serial", action="store_true", help="Disable CPU/GPU overlap")
     parser.add_argument("--attn", default="fi", help="Attention backend to exercise")
+    parser.add_argument("--cache", choices=["naive", "radix"], help="Default: model policy")
+    parser.add_argument("--max-seq-len", type=int, default=2048)
+    parser.add_argument("--max-prefill-length", type=int, default=128)
+    parser.add_argument("--enable-thinking", action="store_true")
+    parser.add_argument("--reasoning-effort", choices=["low", "medium", "xhigh"])
     parser.add_argument("--no-graph", action="store_true", help="Execute decode eagerly")
     parser.add_argument("--report", type=Path, help="Save a machine-readable reference report")
     parser.add_argument("--compare", type=Path, help="Compare input/output IDs with a saved report")
     args = parser.parse_args()
+    if args.reasoning_effort and not args.enable_thinking:
+        parser.error("--reasoning-effort requires --enable-thinking")
+    template = {"enable_thinking": args.enable_thinking}
+    if args.reasoning_effort:
+        template["reasoning_effort"] = args.reasoning_effort
 
     import torch
     from nanosgl.core import SamplingParams
@@ -97,10 +139,10 @@ def main():
         page_size=page_size,
         num_page_override=16384 // page_size,
         max_running_req=4,
-        max_seq_len_override=2048,
-        max_extend_tokens=128,
+        max_seq_len_override=args.max_seq_len,
+        max_extend_tokens=args.max_prefill_length,
         cuda_graph_bs=[] if args.no_graph else [1, 4],
-        cache_type="radix",
+        cache_type=args.cache,
     )
     try:
         prompts = [
@@ -109,7 +151,7 @@ def main():
                 tokenize=True,
                 return_dict=False,
                 add_generation_prompt=True,
-                enable_thinking=False,
+                **template,
             )
             for text in [
                 "Reply with the single word HELLO.",
@@ -124,12 +166,24 @@ def main():
             SamplingParams(temperature=0, max_tokens=budget, ignore_eos=True)
             for budget in (8, 16, 16, 24)
         ]
-        runs = [generate_recording_logits(llm, prompts, settings) for _ in range(3)]
+        cache = llm.scheduler.config.cache_type
+        if cache == "naive":
+            check_cancellation(llm.scheduler, prompts[-1], settings[-1])
+        runs = []
+        for _ in range(3):
+            runs.append(generate_recording_logits(llm, prompts, settings))
+            check_idle(llm.scheduler)
         outputs = [run[0] for run in runs]
-        llm.scheduler.cache_manager.check_integrity()
+        prefill_work = [run[2] for run in runs]
+        all_tokens = sum(map(len, prompts))
+        if cache == "radix":
+            assert prefill_work[1] < all_tokens, "Expected a nonempty cache hit"
+        else:
+            assert prefill_work == [all_tokens] * 3, "A cold request skipped input tokens"
+            assert outputs[0] == outputs[1], "Reused request slots changed cold generation"
         worst_mean, worst_max, worst_cosine = assert_same_distribution(runs[0], runs[1])
         # The second and third runs recompute the same suffix from the same KV.
-        assert outputs[1] == outputs[2], "Identical cached runs diverged"
+        assert outputs[1] == outputs[2], "Identical repeated runs diverged"
         assert all(result["token_ids"] for result in outputs[0])
         assert outputs[0][1] == outputs[0][2], "Duplicate prompts in one batch diverged"
         root = Path(__file__).resolve().parents[1]
@@ -153,8 +207,13 @@ def main():
             "cuda": torch.version.cuda,
             "packages": {
                 name: importlib.metadata.version(name)
-                for name in ["transformers", "flashinfer-python", "sgl-kernel", "apache-tvm-ffi"]
+                for name in ["transformers", "flashinfer-python", "triton", "apache-tvm-ffi"]
             },
+            "cache_type": cache,
+            "prefill_tokens": prefill_work,
+            "template_options": template,
+            "max_seq_len": llm.scheduler.engine.max_seq_len,
+            "max_extend_tokens": args.max_prefill_length,
             "page_size": llm.scheduler.config.page_size,
             "attention_backend": llm.scheduler.config.attention_backend,
             "cuda_graph_bs": llm.scheduler.config.cuda_graph_bs,
@@ -176,8 +235,9 @@ def main():
             args.report.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report, indent=2))
         print(
-            f"PASS: cold vs cached logits at the worst step: mean shift {worst_mean:.3f}, "
-            f"largest shift {worst_max:.3f}, cosine {worst_cosine:.5f}; KV accounting intact"
+            f"PASS for {cache} cache with prefill counts {prefill_work}. "
+            f"Worst mean logit shift {worst_mean:.3f}, largest shift {worst_max:.3f}, "
+            f"cosine {worst_cosine:.5f}. All request rows accounted for."
         )
     finally:
         llm.shutdown()

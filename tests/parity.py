@@ -2,6 +2,8 @@ r"""Measure how closely nano-sglang reproduces SGLang, and keep the README table
 
     python tests/parity.py run                # Every model in MODELS; rewrites the tables.
     python tests/parity.py run qwen3-0.6b     # One model.
+    python tests/parity.py run tiny-qwen3-5  # Stage hybrid reports under .parity.
+    python tests/parity.py run qwen3.8-27b --faults
     python tests/parity.py table              # Rewrite the tables only; needs no GPU.
     python tests/parity.py compare docs/parity/qwen3-0.6b/sglang.json \
         docs/parity/qwen3-0.6b/nanosgl.json
@@ -46,7 +48,9 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,6 +72,16 @@ CERTAIN_LOGPROB = -0.05
 LIKELY = math.log(0.01)  # Top-5 differences skip tokens under 1% of the top token's chance.
 FORMAT_VERSION = 3
 QWEN_FORMAT = 4  # Explicit cached history, raw scores, and an unlikely-token control.
+QWEN_FAULTS = ("silu-gate", "no-gemma-offset", "full-rope", "reset-conv")
+# Keep provisional runs separate from the evidence used to publish the README.
+QWEN_MODELS = {
+    "tiny-qwen3-5": {"model": ".parity/tiny/qwen3_5", "chunk": 17},
+    "qwen3.8-27b": {
+        "model": "Qwen/Qwen3.8-27B",
+        "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+        "chunk": 512,
+    },
+}
 
 # 128-token prefill chunks, every decode batch padded into a captured graph, overlap.
 CHUNKED = {
@@ -352,6 +366,77 @@ def dump_sglang(model_path, dtype) -> dict:
     return report
 
 
+@contextmanager
+def qwen_fault(engine, fault):
+    """Install one deliberately wrong operation for an eager run, then restore it."""
+    if fault not in QWEN_FAULTS:
+        yield
+        return
+
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    import torch
+    from nanosgl.model import GemmaRMSNorm, RotaryEmbedding
+    from torch.nn import functional as F
+
+    config = engine.config
+    shape = config.model_config
+    if not shape.is_qwen3_5 or config.world.size != 1 or config.cuda_graph_bs != []:
+        raise ValueError("Qwen fault controls require one eager hybrid model")
+    applied = False
+    if fault == "silu-gate":
+        sigmoid = torch.Tensor.sigmoid
+
+        def wrong_gate(x):
+            """Target only the per-head output gate. The GDN beta has two dimensions."""
+            nonlocal applied
+            if x.ndim == 3 and x.shape[1:] == (shape.num_qo_heads, shape.head_dim):
+                applied = True
+                return F.silu(x)
+            return sigmoid(x)
+
+        change = patch.object(torch.Tensor, "sigmoid", wrong_gate)
+    elif fault == "no-gemma-offset":
+
+        def plain_norm(layer, x):
+            """Leave every zero-centered scale uncorrected, preserving the GDN norm."""
+            nonlocal applied
+            applied = True
+            return F.rms_norm(x.float(), layer.weight.shape, layer.weight.float(), layer.eps).to(
+                x.dtype
+            )
+
+        change = patch.object(GemmaRMSNorm, "forward", plain_norm)
+    elif fault == "full-rope":
+        with torch.device(engine.device):
+            wrong = RotaryEmbedding(replace(shape, partial_rotary_factor=1.0), engine.max_seq_len)
+
+        def rotate_all(positions, query, key):
+            """Rotate even the coordinates normally left untouched."""
+            nonlocal applied
+            applied = True
+            return wrong.forward(positions, query, key)
+
+        change = patch.object(engine.model.rope, "forward", rotate_all)
+    else:
+
+        def reset_history(_module, inputs):
+            """Erase just the active requests' convolution history before each decode."""
+            nonlocal applied
+            batch = inputs[0]
+            if batch.is_decode:
+                applied = True
+                slots = batch.linear_metadata.slots[: batch.size].long()
+                engine.state_pool.conv.index_fill_(1, slots, 0)
+
+        change = engine.model.register_forward_pre_hook(reset_history)
+    with change:
+        yield
+    if not applied:
+        raise ValueError(f"Fault {fault} never executed")
+
+
 def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
     """Record nano-sglang's report on the reference's prompt IDs and forced tokens.
 
@@ -413,7 +498,10 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
         score_rows(raw_scores(logits), target, scores, tops)
         return logits.new_full((1,), token, dtype=torch.int32)
 
-    with LLM(model_path, dtype=getattr(torch, dtype), **options) as llm:
+    with (
+        LLM(model_path, dtype=getattr(torch, dtype), **options) as llm,
+        qwen_fault(llm.scheduler.engine, fault),
+    ):
         model = llm.scheduler.engine.model
         world = llm.scheduler.engine.config.world
         if fault == "no-topk-renorm":
@@ -831,11 +919,64 @@ def write_tables() -> int:
     return int(not ok)
 
 
-def run(names: list[str]) -> int:
+def run_qwen(name: str, faults: bool) -> int:
+    """Stage the pinned HF and Nano runs together. Never replace a published report."""
+    spec = QWEN_MODELS[name]
+    base = ROOT / ".parity"
+    base.mkdir(exist_ok=True)
+    folder = Path(tempfile.mkdtemp(dir=base, prefix=f"{name}-"))
+    print(f"Staging {name} in {folder}", flush=True)
+    script = Path(__file__).resolve()
+    command = [sys.executable, script, "dump", "--model", spec["model"]]
+    hf = folder / "hf.json"
+    reference = [*command, "--engine", "hf", "--out", hf]
+    if "revision" in spec:
+        reference.extend(["--revision", spec["revision"]])
+    elif not Path(spec["model"]).is_dir():
+        make = script.with_name("make_tiny_checkpoints.py")
+        subprocess.run([sys.executable, make, Path(spec["model"]).parent, "--qwen3-5"], check=True)
+    subprocess.run(reference, check=True)
+    expected = json.loads(hf.read_text())
+    if expected["format_version"] != QWEN_FORMAT:
+        raise ValueError("Expected a cached Qwen reference")
+    optimized = {"max_extend_tokens": spec["chunk"], "cuda_graph_bs": [4, 8], "overlap": True}
+    cases = candidates(
+        {"variants": {"combined": optimized}, "faults": QWEN_FAULTS if faults else []}
+    )
+    nano = [*command, "--engine", "nanosgl", "--reference", hf]
+    clean = folder / "nanosgl.json"
+    failed = False
+    for stem, args in cases.items():
+        path = folder / f"{stem}.json"
+        subprocess.run([*nano, *args, "--out", path], check=True)
+        result = json.loads(path.read_text())
+        measured, beyond = verdict(result, expected, "dense")
+        if stem == "nanosgl-combined":
+            failed |= bool(compare([str(clean), str(path)]))
+        if stem.startswith("broken-"):
+            # A crash, a malformed report, or a tokenizer mismatch never counts as a catch.
+            numeric = set(beyond) - {"prompt_id_mismatches", "stop_mismatches"}
+            detected = bool(numeric) and result["fault"] == stem.removeprefix("broken-")
+            status = f"caught on {', '.join(sorted(numeric))}" if detected else "NOT CAUGHT"
+            failed |= not detected
+        else:
+            status = f"FAIL on {', '.join(beyond)}" if beyond else "PASS"
+            failed |= bool(beyond)
+        print(f"{path}: {status}\n  {' | '.join(cells(measured))}", flush=True)
+    return int(failed)
+
+
+def run(names: list[str], *, faults: bool = False) -> int:
     """Record every report of the named models (default: all), then rewrite the tables."""
-    if unknown := set(names) - set(MODELS):
+    if unknown := set(names) - set(MODELS) - set(QWEN_MODELS):
         raise ValueError(f"Not in MODELS: {', '.join(sorted(unknown))}")
     os.chdir(ROOT)  # Local checkpoints are named relative to the repository.
+    if any(name in QWEN_MODELS for name in names):
+        if any(name not in QWEN_MODELS for name in names):
+            raise ValueError("Run staged Qwen cases separately from published reports")
+        return max(run_qwen(name, faults) for name in names)
+    if faults:
+        raise ValueError("--faults applies to staged Qwen cases only")
     for name in names or MODELS:
         spec = MODELS[name]
         engine = spec.get("reference", "sglang")
@@ -960,6 +1101,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     runner = commands.add_parser("run", help="Record reports for models in MODELS")
     runner.add_argument("names", nargs="*", help=f"Default: all of {', '.join(MODELS)}")
+    runner.add_argument("--faults", action="store_true", help="Include deliberate Qwen faults")
     commands.add_parser("table", help="Rewrite the README tables from the reports")
     comparer = commands.add_parser("compare", help="Check reports against a reference")
     comparer.add_argument("reports", nargs="+", help="The reference, then candidates")
@@ -970,13 +1112,13 @@ def main() -> int:
     dumper.add_argument("--out", required=True)
     dumper.add_argument("--reference", help="nanosgl: the report whose token IDs to score")
     dumper.add_argument("--options", default="{}", help="nanosgl LLM options as JSON")
-    dumper.add_argument("--fault", choices=["decode-rope-shift", "no-topk-renorm"])
+    dumper.add_argument("--fault", choices=["decode-rope-shift", "no-topk-renorm", *QWEN_FAULTS])
     dumper.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
     dumper.add_argument("--revision", help="Hub revision for a new reference")
     args = parser.parse_args()
     try:
         if args.command == "run":
-            return run(args.names)
+            return run(args.names, faults=args.faults)
         if args.command == "table":
             return write_tables()
         if args.command == "compare":

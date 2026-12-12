@@ -799,7 +799,7 @@ def test_committed_reports_pass_and_the_published_tables_show_them():
         expected = {model.get("reference", "sglang"), *parity.candidates(model)}
         assert {path.stem for path in (parity.REPORTS / name).glob("*.json")} == expected, name
     folders = {path.name for path in parity.REPORTS.iterdir() if path.is_dir()}
-    assert folders == set(parity.MODELS)
+    assert folders == set(parity.MODELS) | set(parity.QWEN_MODELS)
     # Pipeline stages only hand the hidden state on: PP=2 repeats the one-process numbers.
     for name, single in (("qwen3-0.6b", "nanosgl-graphs"), ("qwen3-30b-a3b", "nanosgl")):
         one, two = (
@@ -807,6 +807,36 @@ def test_committed_reports_pass_and_the_published_tables_show_them():
             for stem in (single, "nanosgl-pp2")
         )
         assert all(one[key] == two[key] for key in ("logprobs", "top_logprobs", "greedy")), name
+
+
+@pytest.mark.parametrize("name", parity.QWEN_MODELS)
+def test_published_qwen_replays(name):
+    """Check each V0 pair on identical checkpoint, target and stop histories."""
+    folder = parity.REPORTS / name
+    reports = {path.stem: json.loads(path.read_text()) for path in folder.glob("*.json")}
+    spec = parity.QWEN_MODELS[name]
+    reference = reports["hf"]
+    assert reference["engine"] == "hf"
+    assert reference["format_version"] == parity.QWEN_FORMAT
+    assert reference["model"] == spec["model"]
+    assert reference["model_commit"] == spec.get("revision")
+    combined = reports["nanosgl-combined"]
+    assert combined["options"]["max_extend_tokens"] == spec["chunk"]
+    assert combined["options"]["cuda_graph_bs"] and combined["options"]["overlap"]
+    pairs = [("hf", "nanosgl"), ("hf", "nanosgl-combined"), ("nanosgl", "nanosgl-combined")]
+    if name == "qwen3.8-27b":
+        # Compare the small-chunk diagnostic with its matching HF schedule. The
+        # cross-schedule comparison is reported separately in the parity guide.
+        assert reports["hf-512"]["engine"] == "hf"
+        assert reports["hf-512"]["manifest_sha256"] == reference["manifest_sha256"]
+        assert reports["hf-512"]["options"]["chunk"] == 512
+        assert reports["nanosgl-512"]["options"]["max_extend_tokens"] == 512
+        pairs.append(("hf-512", "nanosgl-512"))
+    assert set(reports) == {stem for pair in pairs for stem in pair}
+    for src, dst in pairs:
+        assert reports[dst]["engine"] == "nanosgl" and reports[dst]["fault"] is None
+        metrics, errors = parity.verdict(reports[dst], reports[src], "dense")
+        assert not errors, (src, dst, metrics, errors)
 
 
 def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):

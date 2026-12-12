@@ -1,5 +1,82 @@
 # Parity reports
 
+## Qwen3.8 text decoder
+
+What happens if we split a prompt halfway through? To test the answer, give
+both engines the same next token at every step. Otherwise a single near-tie
+can send them down different paths, and the next score answers a different
+question. The [five-token walkthrough](../learning-guide.md#follow-five-tokens-through-qwen38)
+explains what must survive each split.
+
+We ran [Qwen3.8-27B](qwen3.8-27b/) at revision
+`37561816e66b5b9153b1b64c10968c18c1e6f4a0` and a [four-layer fixture](tiny-qwen3-5/)
+on one RTX PRO 6000 Blackwell (SM120, 96 GB). Transformers 5.19.0 used
+`Qwen3_5ForConditionalGeneration` with SDPA and a live cache. Both engines
+used PyTorch 2.9.1+cu128, BF16 weights, FP32 recurrent matrices and
+`fla-core` 0.5.1. Nano used PyTorch convolution and SDPA for prompt attention,
+then FlashInfer 0.7.2.post1 FA2 for paged decode. The shared operations make
+this a test of how the pieces fit together. [Independent arithmetic and state
+tests](../../tests/test_gdn.py) check the delta rule separately.
+
+The version 4 files record raw checkpoint log-probabilities. Each case scores
+every prompt target and 32 forced tokens, including one deliberately unlikely
+final target in the first case. The first generated token comes from prefill,
+so 31 scores per case exercise cached decode. A separate stop check replays
+up to 64 reference tokens. All rows below agree on prompt IDs and stop outcomes
+for all seven cases. The 27B run covers 3,225 scores. Greedy counts exact
+32-token matches in free generation.
+
+| Model | Reference | Run | Median / max / decode max error (nats) | Greedy | Dense limits |
+|---|---|---|---|---|---|
+| Tiny | HF | Nano eager | 0.000 / 0.008 / 0.008 | 4/7 | Pass |
+| Tiny | HF | Nano combined, 17 | 0.002 / 0.018 / 0.012 | 2/7 | Pass |
+| 27B | HF | Nano eager | 0.000 / 0.086 / 0.065 | 5/7 | Pass |
+| 27B | HF | Nano combined, 2,048 | 0.000 / 0.267 / 0.116 | 6/7 | Pass |
+| 27B | Nano eager | Nano combined, 2,048 | 0.000 / 0.267 / 0.110 | 6/7 | Pass |
+| 27B | HF, 512 | Nano combined, 512 | 0.000 / 0.116 / 0.116 | 6/7 | Pass |
+| 27B | HF | Nano combined, 512 | 0.005 / 5.017 / 0.116 | 6/7 | **Fail** |
+| 27B | HF | HF, 512 | 0.000 / 5.017 / 0.033 | 7/7 | **Fail** |
+
+HF and Nano eager process each scored prompt in one call unless a chunk size
+is shown. Combined runs use the indicated prefill budget, decode graphs for
+batch sizes 4 and 8, and overlap. The [dense limits](../../tests/parity.py)
+are 0.06 / 0.75 / 0.20 nats, a largest top-token flip of 0.5 and mean / max
+KL lower bounds of 0.001 / 0.05. The median omits positions where both
+engines give the target over 95% probability. The maximum includes them.
+
+**Why keep the two failures?** On the 2,743-token retrieval prompt, the
+largest change is at score index 161, before the first 512-token boundary.
+Transformers alone reproduces it when the prefill shape changes. With the same
+512-token schedule, Nano and HF agree on all 2,743 prefill scores for this
+prompt, including the first generated token. This isolates a sensitivity to
+execution shape. It leaves the source of the rounding difference open. The
+original limit still applies. These runs establish neither invariance across
+chunk sizes nor long-context parity.
+
+Recheck the published files on CPU, then stage fresh runs on a GPU from the
+repository root. The final command deliberately reproduces the failed comparison.
+
+```bash
+python -m pytest -q tests/test_parity.py -k published_qwen
+python tests/parity.py run tiny-qwen3-5 --faults
+python tests/parity.py run qwen3.8-27b
+reports=docs/parity/qwen3.8-27b
+python tests/parity.py compare "$reports/hf-512.json" "$reports/nanosgl-512.json"
+python tests/parity.py compare "$reports/hf.json" "$reports/hf-512.json" "$reports/nanosgl-512.json"
+```
+
+The tiny controls each change one operation. They catch a SiLU full-attention
+gate, a missing Gemma offset, rotating every coordinate and erased convolution
+history. We also ran the tiny model with two ranks on the same GPU. With the
+same 2,774-token prefill budget, PP=2 repeated the single-rank scores and greedy
+tokens exactly. TP=2 passed with a maximum error of 0.016 nats against HF.
+
+To study another chunk size, use `dump --engine hf --hf-prefill-length N`
+and the same `max_extend_tokens` in the Nano dump. Compare manifests before
+interpreting scores. No 27B SGLang, vLLM or multi-GPU result is claimed here.
+
+## Earlier SGLang and Transformers reports
+
 Each directory holds one model's reports from [tests/parity.py](../../tests/parity.py):
 
 - `sglang.json`: the reference. SGLang's prompt IDs, its 32 greedy tokens, a

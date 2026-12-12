@@ -99,8 +99,9 @@ with LLM("Qwen/Qwen3.8-27B", num_page_override=8192, max_seq_len_override=8192) 
 ```
 
 Offline code can also pass PIL images or a list of 2–768 sampled PIL frames
-at 24 fps. For files, use PNG, JPEG, WebP or a short MP4 with a frame count
-and frame rate. Each request can include up to eight items, 32 MiB per file,
+at 24 fps. The processor receives RGB frames. For files, use PNG, JPEG, WebP
+or a short MP4 with fixed dimensions, a frame count and a frame rate.
+Each request can include up to eight items, 32 MiB per file,
 3,600 source frames per MP4 and 64 Mi pixels across decoded images and sampled
 frames. The checkpoint processor shares an 8,192-patch budget across attachments.
 After spatial merging, up to 2,048 visual tokens count toward the context limit,
@@ -194,6 +195,10 @@ For visual chat, start the Qwen3.8 command above without `--shell` or
 `--no-thinking`. Send `messages` with inline data URLs in user turns. HTTP
 accepts `image_url` and `video_url` blocks and rejects local paths and remote
 URLs. In a container, allow space for queued CPU tensors with `--shm-size=1g`.
+The server reserves one eighth of `/dev/shm` for other work. If a visual prompt
+would exceed the remaining space, the server returns HTTP 503 before streaming.
+Retry after the interval in `Retry-After` or reduce the input. Text-only requests
+bypass this check.
 
 ```python
 import base64

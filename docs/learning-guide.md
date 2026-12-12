@@ -234,6 +234,11 @@ correct offset. It encodes each modality once per request. After prefill
 the request releases its visual inputs and features. Each decode step uses
 `cached_len + rope_delta` for rotation and `cached_len` for KV storage.
 
+Qwen groups video frames in pairs. Five sampled frames therefore cost three
+pairs. Before choosing the spatial resolution, we repeat the last RGB frame
+and its timestamp so all six frames count toward the patch budget. The clip
+still ends at the original time.
+
 Try `python -m pytest -q tests/test_media.py tests/test_qwen_model.py`.
 The tiny replay splits an image and a video inside one message, then checks
 every logit against a single Transformers forward. The [27B replay](parity/README.md#image-and-video-replays)
@@ -277,6 +282,14 @@ Tokenizing a long prompt and decoding video can take longer than one generation
 step. `Frontend.tokenize` sends that CPU work to a thread while the event loop
 streams earlier answers. The frontend prepares one chat at a time so an entire
 burst of videos cannot start decoding at once.
+
+The queue can hold many prepared prompts. At 8,192 patches, one float32 pixel
+tensor alone costs `8192 × 1536 × 4 = 48 MiB`. PyTorch normally moves that storage
+into shared memory in the queue's background thread. Two requests could both
+see the same free bytes before the thread runs. Instead, `_prepare_prompt`
+checks free space and calls `share_memory_()` under one lock before submission.
+The queue sends handles to that storage. Linux returns the space when the last
+reference disappears, even if a client disconnected while its message was queued.
 
 For a live walkthrough, stop in these functions in order:
 
@@ -359,14 +372,15 @@ contains slots `[4,5,6,7]`. Admission reserves **whole pages** through the futur
 KV length, not just the count of requested tokens. Otherwise many one-token
 requests can appear to fit while exhausting the actual page pool.
 
-The KV pool's size is decided last. After loading weights and allocating any
-recurrent state, `Engine` runs a prefill at
-least as large as any batch the scheduler can form, then samples from it, on a
-small temporary pool, and measures peak memory. That batch spreads the whole
-prefill budget over every request row: several short prompts can fill the budget
-when one prompt, capped by the context length, cannot, and each row adds a
-vocabulary-sized logit row. Every row gets at least one token, so a full decode
-batch is covered even when the budget is smaller than the row count. KV then gets
+After loading weights and allocating recurrent state, `Engine` measures peak
+memory for prefill and sampling on a temporary KV pool. Several short prompts
+can fill the token budget together, and each request adds a vocabulary-sized
+logit row. The warm-up spreads tokens across the available rows, with at
+least one token per row to cover a full decode batch.
+
+`--num-pages` limits the temporary pool too. With 512 one-token pages and 256
+rows, each row gets two distinct slots even if the prefill budget is 8,192.
+For automatic sizing, KV gets
 `memory_ratio` of free memory minus weights, workspaces, and that peak. Ranks
 sharing one GPU split both that budget and the device-wide usage they measure.
 Reserving whole requests up front means no request is ever preempted.

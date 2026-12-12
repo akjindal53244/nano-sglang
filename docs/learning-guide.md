@@ -78,12 +78,12 @@ and new recurrent blocks need explicit implementation and validation. A config
 whose sliding window is shorter than its context is rejected: both attention
 kernels would silently attend to the whole prefix.
 
-Checkpoint keys follow ordinary module attribute names. Renaming `qkv_proj`,
-`model`, or `layers` changes loading; renaming a local variable does not. A packed
-or sharded parameter carries a `weight_loader` that copies its part of a checkpoint
-tensor into place, so the layer that knows a layout also loads it. Q, K, and V are
-each sharded **before** landing in `qkv_proj`: splitting the packed tensor into
-equal pieces would give ranks the wrong heads. A tied head *is* the embedding
+Checkpoint keys follow ordinary module attribute names. Qwen3.8 uses
+`q_proj`, `k_proj` and `v_proj` directly. The other decoders pack them into
+`qkv_proj` to compute all three with one matrix multiplication. Each parameter's
+`weight_loader` copies its own part of a checkpoint tensor into place. Q, K and V
+are each sharded **before** packing. Splitting the packed tensor into equal
+pieces would give ranks the wrong heads. A tied head shares the embedding
 parameter, loaded once. The loader checks each projection's shape before taking
 the rank's slice, rejects repeated slices, then checks that every parameter was
 filled. The total element count alone can miss an error. If gate and up need
@@ -380,7 +380,12 @@ least one token per row to cover a full decode batch.
 
 `--num-pages` limits the temporary pool too. With 512 one-token pages and 256
 rows, each row gets two distinct slots even if the prefill budget is 8,192.
-For automatic sizing, KV gets
+For automatic sizing, the first pipeline stage also runs an 8,192-patch
+image through the vision tower. The decoder can reuse the encoder's scratch
+space, so we take the larger peak and allow for the prompt embeddings that
+are live during vision. Merged features stay with each request across chunks.
+For 32 slots that adds up to `32 × 2048 × 5120 × 2` bytes, or 640 MiB.
+KV gets
 `memory_ratio` of free memory minus weights, workspaces, and that peak. Ranks
 sharing one GPU split both that budget and the device-wide usage they measure.
 Reserving whole requests up front means no request is ever preempted.
@@ -479,8 +484,10 @@ adjacent ranks replicate a head. Vocabulary projection all-gather returns
 `[rank,token,local_vocab]`; permute to `[token,rank,local_vocab]` before flattening
 and trimming padded vocabulary rows.
 
-`server._receive` uses Gloo to distribute the same ordered request
-packets to all ranks. Running requests live in a list, which keeps one order on
+`server._receive` uses Gloo to distribute requests in order. Every tensor
+parallel rank runs its own vision tower. In a pipeline, only stage zero
+needs pixels. Later stages receive IDs and rotary coordinates and use
+the preceding stage's hidden states. Running requests live in a list, which keeps one order on
 every rank; a Python set's order can differ between processes. Only the last rank
 samples and broadcasts the tokens. Independent samplers on each rank would agree
 only while their random states stayed identical. GPU collectives are ordinary

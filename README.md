@@ -62,12 +62,16 @@ dependency versions; it is a reference environment, not a complete platform lock
 Start with [five tokens through the hybrid decoder](docs/learning-guide.md#follow-five-tokens-through-qwen38).
 The example below uses one GPU and an 8,192-token KV pool. The first launch
 downloads the full checkpoint. Nano loads about 50.1 GiB of BF16 text weights
-and 1.7 GiB of vision weights, including for text chats.
+and 0.86 GiB of vision weights, including for text chats.
 
 ```bash
 python -m nanosgl --model Qwen/Qwen3.8-27B --shell --no-thinking \
     --num-pages 8192 --max-seq-len-override 8192 --disable-overlap --cuda-graph-max-bs 0
 ```
+
+Omit `--num-pages` for automatic sizing. Startup then profiles a full
+8,192-patch vision pass and allows up to 20 MiB of merged features per active
+request. With a fixed page count you choose how much memory to leave free.
 
 Type a question or attach a local file in the shell. Each turn includes the
 conversation so far. Use `/reset` to drop the previous attachments.
@@ -122,7 +126,8 @@ cache. The shell uses one row. Prefix reuse would need a matching snapshot of
 every recurrent layer. The default uses eager PyTorch attention for both
 phases. Try `--attn sdpa,fi --cuda-graph-max-bs 4` to experiment with paged
 FA2 decode. **That variant exceeded the error limit on long continuations.**
-See the [measured results](docs/parity/README.md#qwen38-text-decoder).
+See the [measured results](docs/parity/README.md#qwen38-text-decoder) and
+[independent SGLang decode check](docs/parity/README.md#independent-sglang-decode-check).
 
 Chat follows the checkpoint's thinking default. Use `--no-thinking` in the shell
 or `"enable_thinking": false` in an HTTP chat. With thinking enabled, choose

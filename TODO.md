@@ -1,7 +1,8 @@
 # Follow-up work
 
 - [ ] **Benchmark attention backends on RTX PRO 6000 Blackwell with larger models.**
-  Keep `fi` as the working SM120 default. Compare prefill and decode separately,
+  Keep `fi` for the original decoders on SM120 and eager SDPA for Qwen3.8.
+  Compare prefill and decode separately,
   including `fi,trtllm` (FA2 prefill, XQA decode), longer contexts, and larger
   batches. Investigate SM120-compatible cuDNN/FMHAv2 prefill before changing the
   default. Validate numerical accuracy, paged KV access, prefix reuse, chunked
@@ -16,13 +17,14 @@
   are untested.
 
 - [ ] **Extend [Qwen3.8 text validation](docs/parity/README.md#qwen38-text-decoder).**
-  Isolate the long-decode discrepancy with paged FA2 and check the 4K and
-  8K probes against other engines. Check shape-dependent BF16 drift before
+  [Nano FA2 and SGLang](docs/parity/README.md#independent-sglang-decode-check)
+  both peak at cached step 377 on the 8K probe. Compare per-layer states
+  around that step and replay the same targets in vLLM. Check BF16 drift before
   enabling more kernel fusions.
   Measure long-prefix KV gathers during chunked prefill. Before sharing
   prefixes, include the visual inputs and rotary coordinates in the cache key
   and restore the matching recurrent state.
 
 - [ ] **Extend [visual validation](docs/parity/README.md#image-and-video-replays).**
-  Check mixed batches at the patch budget and long visual continuations.
-  Measure vision memory and latency before sharing encoder outputs between turns.
+  Check long visual continuations and measure vision latency before sharing
+  encoder outputs between turns.

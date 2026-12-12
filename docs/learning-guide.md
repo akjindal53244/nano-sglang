@@ -170,10 +170,18 @@ gate. The two gates are easy to confuse.
 
 Even equivalent formulas can round differently. V0 preserves the reference's
 separate Q, K and V matrix multiplications, BF16 beta and gated norm casts,
-and FP32 log decay and recurrent matrices. It uses PyTorch SDPA for prompt
-chunks and FlashInfer FA2 for paged decode. When a chunk resumes, query zero
-can attend through the first new token, so the causal mask aligns to the
-lower right of the query-by-key rectangle.
+and FP32 log decay and recurrent matrices. Read `SDPABackend` in
+[attention.py](../python/nanosgl/attention.py). A fresh prompt uses a triangular
+mask. When a chunk resumes, query zero can attend through the first new token,
+so the mask aligns to the lower right of the query-by-key rectangle. During
+decode there is just one query. It can see every key. An upper-left triangular
+mask here would hide everything after the very first token.
+
+There is a cost to that clarity. Gathering an entire prefix for one query
+copies more data as the prompt grows. The optional FlashInfer backend can
+read paged KV directly and replay CUDA graphs. It passed the 31-step check
+and exceeded the error limit on a 512-step continuation. Keeping both paths
+lets us change just the attention implementation and repeat the experiment.
 
 For a hands-on check, run `python tests/parity.py run tiny-qwen3-5 --faults`.
 Predict which outputs change when the convolution history is cleared before
@@ -373,11 +381,13 @@ sampling remain outside the captured model forward.
 
 | `--attn` | Implementation in this checkout |
 |---|---|
-| `fi` | FlashInfer FA2, with PyTorch SDPA for Qwen3.8 prefill |
+| `sdpa` | Qwen3.8 default, eager PyTorch attention for both phases |
+| `sdpa,fi` | Qwen3.8 experimental paged FA2 decode, also selected by requesting decode graphs |
+| `fi` | FlashInfer FA2 for the original decoders, shorthand for `sdpa,fi` on Qwen3.8 |
 | `trtllm` | FlashInfer TRTLLM context and decode entry points |
 | `fi,trtllm` | FlashInfer prefill, TRTLLM decode |
 
-Qwen3.8 selects `fi` on every rank. Its memory budget also reserves room to
+Qwen3.8's memory budget reserves room to
 gather and expand a long prefix for SDPA. For the other decoders, auto
 selection checks every GPU assigned to a rank. All ranks must agree on
 the page size, so they use `trtllm` only if every active GPU supports the target

@@ -16,7 +16,8 @@
   are untested.
 
 - [ ] **Extend [Qwen3.8 text validation](docs/parity/README.md#qwen38-text-decoder).**
-  Compare longer fixed continuations and 4K to 8K prompts with independent
-  engines. Check shape-dependent BF16 drift before enabling more kernel fusions.
+  Isolate the long-decode discrepancy with paged FA2 and check the 4K and
+  8K probes against other engines. Check shape-dependent BF16 drift before
+  enabling more kernel fusions.
   Measure long-prefix KV gathers during chunked prefill. Treat recurrent prefix
   snapshots and vision input as separate milestones in the [plan](docs/qwen3.8-27b-plan.md).

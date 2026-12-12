@@ -47,7 +47,7 @@ Try `What is 2+2? /no_think`. Qwen3 otherwise may produce a long thinking trace.
 
 This checkout is tested on **RTX PRO 6000 Blackwell (SM120)**. `--attn auto` selects
 FlashInfer for both phases of the original decoders. The hybrid Qwen path below
-uses SDPA for prefill. Backend performance tuning remains in
+defaults to PyTorch SDPA. Backend performance tuning remains in
 [TODO.md](TODO.md). [constraints.txt](constraints.txt) records the tested direct
 dependency versions; it is a reference environment, not a complete platform lock.
 
@@ -68,9 +68,10 @@ It creates a four-layer model locally. CPU-only readers can run
 
 Qwen3.8 defaults to 32 request rows, a 2,048-token prefill budget and the naive
 cache. The shell uses one row. Prefix reuse would need a matching snapshot of
-every recurrent layer.
-The `fi` adapter uses PyTorch SDPA during prefill and FlashInfer FA2 during
-decode. See the [parity results and chunk-size caveat](docs/parity/README.md#qwen38-text-decoder).
+every recurrent layer. The default uses eager PyTorch attention for both
+phases. Try `--attn sdpa,fi --cuda-graph-max-bs 4` to experiment with paged
+FA2 decode. **That variant exceeded the error limit on long continuations.**
+See the [measured results](docs/parity/README.md#qwen38-text-decoder).
 
 Chat follows the checkpoint's thinking default. Use `--no-thinking` in the shell
 or `"enable_thinking": false` in an HTTP chat. With thinking enabled, choose

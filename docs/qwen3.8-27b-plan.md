@@ -17,10 +17,12 @@ Where they differ, these are the choices in the running engine.
   graph padding.
 - Follow the tested Transformers casts for beta and gated normalization.
   Keep the full-attention Q, K and V weights packed but multiply separately.
-  Use PyTorch SDPA for prefill and FlashInfer FA2 for paged decode.
-- The eager and 2,048-token runs pass the dense limits on one RTX PRO 6000.
-  With 512-token chunks, matching the reference schedule matters. The reports
-  include the failed cross-schedule comparison. Longer contexts, independent
+  Use PyTorch SDPA for both phases by default. Paged FA2 decode and graphs
+  are opt-in experiments.
+- The seven-case checks pass on one RTX PRO 6000. On the longer 4K and 8K
+  prompts, FA2 exceeded the decode error limit. With 512-token prefill chunks,
+  matching the reference schedule also matters. The reports include the
+  failed comparisons. Near-native context lengths, independent
   SGLang and vLLM runs, multi-GPU validation, vision and MTP remain open.
 
 ## Original design
@@ -386,7 +388,7 @@ python tests/parity.py table
 python tests/smoke.py --model "$MODEL" --cache naive --report /tmp/qwen38-cold.json
 # After the prefix-cache milestone
 # python tests/smoke.py --model "$MODEL" --cache radix --compare /tmp/qwen38-cold.json
-python -m nanosgl --model "$MODEL" --attn fi --cache naive --shell \
+python -m nanosgl --model "$MODEL" --attn sdpa --cache naive --shell \
     --max-prefill-length 2048 --max-seq-len-override 16384 \
     --cuda-graph-max-bs 0 --disable-overlap
 ```

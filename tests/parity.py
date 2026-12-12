@@ -79,7 +79,7 @@ QWEN_MODELS = {
     "qwen3.8-27b": {
         "model": "Qwen/Qwen3.8-27B",
         "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
-        "chunk": 512,
+        "chunk": 2048,  # The deployed prefill budget. Smaller chunks need their own HF control.
     },
 }
 
@@ -197,7 +197,7 @@ def score_prompt(head, hidden, targets, scores, tops):
         score_rows(raw_scores(head(hidden[tile])), targets[tile], scores, tops)
 
 
-def qwen_trace(model, prompt, vocab_size, stop_ids, unlikely=False):
+def qwen_trace(model, prompt, vocab_size, stop_ids, unlikely=False, chunk=None):
     """Score one prompt with a fresh cache, followed by one real decode per new input.
 
     The last target of one case is deliberately outside the top five. Substituting
@@ -206,9 +206,14 @@ def qwen_trace(model, prompt, vocab_size, stop_ids, unlikely=False):
     import torch
 
     ids = torch.tensor([prompt], device=model.device)
-    prefill = model.model(ids, use_cache=True)
-    hidden = prefill.last_hidden_state[0]
-    cache = prefill.past_key_values
+    # A different GEMM shape can change BF16 results before the first seam.
+    # Keep single-shot HF as the baseline and allow a matched-chunk diagnostic.
+    parts, cache = [], None
+    for tokens in ids.split(chunk or len(prompt), dim=1):
+        prefill = model.model(tokens, use_cache=True, past_key_values=cache)
+        parts.append(prefill.last_hidden_state[0])
+        cache = prefill.past_key_values
+    hidden = torch.cat(parts)
     scores, tops, greedy, forced = [], [], [], []
     score_prompt(model.lm_head, hidden[:-1], ids[0, 1:], scores, tops)
     logits = model.lm_head(hidden[-1:])
@@ -245,7 +250,7 @@ def qwen_trace(model, prompt, vocab_size, stop_ids, unlikely=False):
     }
 
 
-def dump_qwen_hf(model_path, dtype) -> dict:
+def dump_qwen_hf(model_path, dtype, chunk=None) -> dict:
     """Use the conditional model's text path and score raw logits with cached decode."""
     import torch
     from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
@@ -271,13 +276,13 @@ def dump_qwen_hf(model_path, dtype) -> dict:
     }
     with torch.inference_mode():
         for i, prompt in enumerate(prompts):
-            row = qwen_trace(model, prompt, len(tokenizer), stop_ids, unlikely=i == 0)
+            row = qwen_trace(model, prompt, len(tokenizer), stop_ids, unlikely=i == 0, chunk=chunk)
             for name, values in row.items():
                 report.setdefault(name, []).append(values)
     return report
 
 
-def dump_hf(model_path, dtype) -> dict:
+def dump_hf(model_path, dtype, chunk=None) -> dict:
     """Record a reference report with Transformers, as for the tiny random checkpoints.
 
     Legacy fixtures recompute the whole sequence. Hybrid fixtures also test cached decode.
@@ -286,7 +291,9 @@ def dump_hf(model_path, dtype) -> dict:
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     if AutoConfig.from_pretrained(model_path).model_type == "qwen3_5":
-        return dump_qwen_hf(model_path, dtype)
+        return dump_qwen_hf(model_path, dtype, chunk)
+    if chunk is not None:
+        raise ValueError("HF chunking requires Qwen3.5")
 
     model = AutoModelForCausalLM.from_pretrained(model_path, dtype=getattr(torch, dtype))
     model = model.cuda().eval()
@@ -943,6 +950,11 @@ def run_qwen(name: str, faults: bool) -> int:
     cases = candidates(
         {"variants": {"combined": optimized}, "faults": QWEN_FAULTS if faults else []}
     )
+    # Give the baseline enough room to process the longest prompt in one call.
+    cases["nanosgl"] = [
+        "--options",
+        json.dumps({"max_extend_tokens": max(map(len, expected["prompts"]))}),
+    ]
     nano = [*command, "--engine", "nanosgl", "--reference", hf]
     clean = folder / "nanosgl.json"
     failed = False
@@ -1037,6 +1049,10 @@ def dump(args) -> None:
     if reference and revision != pinned:
         raise ValueError("The checkpoint is not the revision that the reference scored")
     options = json.loads(args.options)
+    if getattr(args, "hf_prefill_length", None) is not None:
+        if args.engine != "hf" or args.hf_prefill_length < 1:
+            raise ValueError("--hf-prefill-length requires a positive HF chunk size")
+        options["chunk"] = args.hf_prefill_length
     if args.engine == "nanosgl":
         settings = {**options, "fault": args.fault}
         if "pp" in settings and "tp" in settings:
@@ -1052,7 +1068,7 @@ def dump(args) -> None:
         )
         measured.update(prompts=reference["prompts"], continuations=reference["continuations"])
     else:
-        measured = {"hf": dump_hf, "sglang": dump_sglang}[args.engine](model_path, dtype)
+        measured = {"hf": dump_hf, "sglang": dump_sglang}[args.engine](model_path, dtype, **options)
         measured["prompts"] = measured["tokenized"]
         measured.setdefault("continuations", measured["greedy"])
     packages = {}
@@ -1111,6 +1127,7 @@ def main() -> int:
     dumper.add_argument("--model", required=True)
     dumper.add_argument("--out", required=True)
     dumper.add_argument("--reference", help="nanosgl: the report whose token IDs to score")
+    dumper.add_argument("--hf-prefill-length", type=int, help="Diagnostic HF prompt chunk size")
     dumper.add_argument("--options", default="{}", help="nanosgl LLM options as JSON")
     dumper.add_argument("--fault", choices=["decode-rope-shift", "no-topk-renorm", *QWEN_FAULTS])
     dumper.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")

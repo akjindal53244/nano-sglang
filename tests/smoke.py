@@ -191,6 +191,11 @@ def main():
         for path in sorted((root / "python/nanosgl").rglob("*")):
             if path.is_file() and "__pycache__" not in path.parts:
                 source.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes())
+        # Transformers 5 can omit _commit_hash for local Hub snapshots.
+        snapshot = Path(llm.scheduler.config.model_path)
+        revision = getattr(llm.scheduler.config.hf_config, "_commit_hash", None)
+        if snapshot.parent.name == "snapshots":
+            revision = snapshot.name
         report = {
             "git_commit": subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=root, text=True
@@ -200,14 +205,20 @@ def main():
             ),
             "source_sha256": source.hexdigest(),
             "model": args.model,
-            "model_commit": getattr(llm.scheduler.config.hf_config, "_commit_hash", None),
+            "model_commit": revision,
             "gpu": torch.cuda.get_device_name(),
             "compute_capability": torch.cuda.get_device_capability(),
             "torch": torch.__version__,
             "cuda": torch.version.cuda,
             "packages": {
                 name: importlib.metadata.version(name)
-                for name in ["transformers", "flashinfer-python", "triton", "apache-tvm-ffi"]
+                for name in [
+                    "transformers",
+                    "flashinfer-python",
+                    "fla-core",
+                    "triton",
+                    "apache-tvm-ffi",
+                ]
             },
             "cache_type": cache,
             "prefill_tokens": prefill_work,

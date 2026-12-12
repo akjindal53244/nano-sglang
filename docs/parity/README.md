@@ -85,7 +85,10 @@ Eager runs also used SDPA for decode. The combined runs used FlashInfer
 this a test of how the pieces fit together. [Independent arithmetic and state
 tests](../../tests/test_gdn.py) check the delta rule separately.
 
-The version 4 files record raw checkpoint log-probabilities. Each standard case scores
+The version 4 files record raw checkpoint log-probabilities to six decimals.
+For free generation both engines mask the five vision control tokens and
+unassigned vocabulary rows. We score the full vocabulary before masking.
+Each standard case scores
 every prompt target and 32 forced tokens, including one deliberately unlikely
 final target in the first case. The first generated token comes from prefill,
 so 31 scores per case exercise cached decode. A separate stop check replays
@@ -140,7 +143,8 @@ tokens exactly. TP=2 passed with a maximum error of 0.016 nats against HF.
 
 To study another chunk size, use `dump --engine hf --hf-prefill-length N`
 and the same `max_extend_tokens` in the Nano dump. Compare manifests before
-interpreting scores. No 27B SGLang, vLLM or multi-GPU result is claimed here.
+interpreting scores. The SGLang comparison below covers forced continuations.
+We have no 27B vLLM or physical multi-GPU results.
 
 ### Why V0 defaults to eager SDPA
 
@@ -162,11 +166,11 @@ one at a time. The first different choices occurred at tokens 280 and 378
 (counting from one). This is why we report both fixed-history scores and
 free generation.
 
-With paged FA2 the first large discrepancy arose during decode. An earlier
-experiment before the MLP projection change also exceeded the limit with
-graphs and overlap disabled. Changing the attention implementation alone
-can affect future recurrent updates. This comparison does not establish a
-defect in the FA2 kernel. We keep that route opt-in while investigating.
+For 8K, cached step 377 predicts continuation token 378. HF gave that token
+a log probability of −0.895 and Nano FA2 gave it −2.958. The absolute gap fell
+to 0.398 at the next step. Only three of 512 cached steps exceeded 0.20 nats
+on this prompt, and two on the 4K prompt. A single large miss still fails the
+gate. Paged decode remains opt-in.
 
 Reproduce the comparison in a fresh output directory. The last comparison
 returns a failing status for the experimental path.
@@ -182,6 +186,43 @@ python tests/parity.py compare "$out/hf.json" "$out/sdpa.json"
 python tests/parity.py dump --engine nanosgl --model "$model" --reference "$out/hf.json" \
     --options '{"max_extend_tokens":2048,"overlap":true,"cuda_graph_bs":[4,8]}' --out "$out/graphs.json"
 python tests/parity.py compare "$out/hf.json" "$out/graphs.json"
+```
+
+### Independent SGLang decode check
+
+[SGLang 0.5.23](qwen3.8-27b/sglang-decode.json) read the exact same prompt IDs
+and forced continuations on the same RTX PRO 6000. The [adapter](../../tests/sglang_decode.py)
+records the raw target log probability **before** forcing that token. Entry zero
+comes from prefill. Entries one onward measure cached decode. We checked the
+continuation scores only. This experiment does not measure free generation,
+all prompt rows, or visual parity with SGLang.
+
+| SGLang vs Transformers | Cached steps | Max gap (nats) | Steps above 0.20 |
+|---|---:|---:|---:|
+| Seven standard prompts | 217 | 0.079 | 0 |
+| 4,096-token prompt | 512 | 0.281 | 2 |
+| 8,192-token prompt | 512 | 16.105 | 3 |
+
+Both SGLang runs peaked at **cached step 377** on the 8K prompt. SGLang
+scored the target at −17.000 there. All 1,026 long continuation scores
+repeated to six decimals. This pinpoints a sensitive token across engines.
+It does not identify the source of the error. SGLang used FlashInfer 0.7.2
+for attention, Triton GDN and FP32 state under PyTorch 2.14.1+cu130. It used
+2,048-token chunks, eager execution and one request at a time. The differences
+from Nano include prefill kernels, recurrent kernels and the PyTorch build.
+
+To repeat, mount a complete local copy of the [pinned checkpoint](../qwen3.8-27b-plan.md#pinned-checkpoint-audit)
+at `/model`. If your cache uses symlinks, mount the cache at its original
+path and pass the snapshot path instead. The container runs the comparison
+offline and leaves the project's Python environment untouched.
+
+```bash
+out=$(mktemp -d)
+docker run --rm --gpus all --network none --shm-size=4g \
+  -v "$PWD:/src:ro" -v "$snapshot:/model:ro" -v "$out:/out" \
+  -e HF_HUB_OFFLINE=1 -e SGLANG_ENABLE_JIT_DEEPGEMM=0 -e OMP_NUM_THREADS=4 \
+  --entrypoint python3 lmsysorg/sglang:v0.5.23 \
+  /src/tests/sglang_decode.py /model /out/sglang-decode.json
 ```
 
 ## Earlier SGLang and Transformers reports

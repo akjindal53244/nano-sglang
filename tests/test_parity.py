@@ -826,12 +826,34 @@ def test_published_qwen_replays(name):
         assert reports["hf-512"]["options"]["chunk"] == 512
         assert reports["nanosgl-512"]["options"]["max_extend_tokens"] == 512
         pairs.append(("hf-512", "nanosgl-512"))
+        check_sglang_decode(reports)
         check_long_replays(reports, reference, spec["chunk"])
     assert set(reports) == {stem for pair in pairs for stem in pair}
     for src, dst in pairs:
         assert reports[dst]["engine"] == "nanosgl" and reports[dst]["fault"] is None
         metrics, errors = parity.verdict(reports[dst], reports[src], "dense")
         assert not errors, (src, dst, metrics, errors)
+
+
+def check_sglang_decode(reports):
+    """SGLang scores the continuation only. Entry zero belongs to prefill."""
+    sglang = reports.pop("sglang-decode")
+    guide = (parity.REPORTS / "README.md").read_text()
+    for name in ("hf", "hf-long"):
+        hf, run = reports[name], sglang[name]
+        assert run["manifest_sha256"] == hf["manifest_sha256"]
+        rows = zip(hf["logprobs"], hf["prompts"], run["continuation_logprobs"], strict=True)
+        errors = []
+        for scores, prompt, actual in rows:
+            expected = scores[len(prompt) - 1 :]
+            assert len(actual) == len(expected) and all(map(math.isfinite, actual))
+            errors.append([abs(a - b) for a, b in zip(actual[1:], expected[1:], strict=True)])
+        if name == "hf":
+            errors = [sum(errors, [])]
+        else:
+            assert errors[-1].index(max(errors[-1])) + 1 == 377
+        for row in errors:
+            assert f"| {len(row)} | {max(row):.3f} | {sum(e > 0.20 for e in row)} |" in guide
 
 
 def check_long_replays(reports, reference, chunk):

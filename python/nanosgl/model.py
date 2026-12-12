@@ -410,15 +410,21 @@ class RotaryAttention(nn.Module):
         self, x: torch.Tensor, batch: Batch, backend: AttentionBackend, rope: RotaryEmbedding
     ) -> torch.Tensor:
         """x [T, H] -> [T, H]: project, rotate Q and K, then attend over each request's prefix."""
-        q, k, v = self.qkv_proj(x).split([self.query_rows, self.kv_rows, self.kv_rows], dim=-1)
+        sizes = [self.query_rows, self.kv_rows, self.kv_rows]
         if self.gated:
+            # Share the packed loader, but keep HF's three GEMM shapes. A wider
+            # GEMM can choose a different reduction order on small BF16 batches.
+            weights = self.qkv_proj.weight.split(sizes)
+            q, k, v = (F.linear(x, weight) for weight in weights)
             # [Q0, gate0, Q1, gate1, ...]. Only Q and K are normalized and rotated.
             q, gate = q.view(len(x), self.num_q_heads, 2, self.head_dim).unbind(2)
             q = self.q_norm(q.contiguous().view(-1, self.head_dim)).view(len(x), -1)
             k = self.k_norm(k.contiguous().view(-1, self.head_dim)).view(len(x), -1)
-        elif self.q_norm is not None:
-            self.q_norm.forward_inplace(q.view(-1, self.num_q_heads, self.head_dim))
-            self.k_norm.forward_inplace(k.view(-1, self.num_kv_heads, self.head_dim))
+        else:
+            q, k, v = self.qkv_proj(x).split(sizes, dim=-1)
+            if self.q_norm is not None:
+                self.q_norm.forward_inplace(q.view(-1, self.num_q_heads, self.head_dim))
+                self.k_norm.forward_inplace(k.view(-1, self.num_kv_heads, self.head_dim))
         q, k = rope.forward(batch.positions, q, k)
         q = q.view(-1, self.num_q_heads, self.head_dim)  # [T, q_heads, head_dim]
         # The backend writes K/V at batch.out_loc, then attends over each prefix.

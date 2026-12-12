@@ -284,19 +284,36 @@ Step 377 predicts continuation token 378. Nano FA2 scored it at −2.958270,
 also outside the limit. The two SGLang runs agreed on all 1,026 long
 continuation scores to six decimals.
 
-**What this isolates.** The gap appears even when comparing SGLang directly
-with HF. HF and Nano SDPA share attention and recurrent kernels, so agreement
-alone cannot establish which implementation is responsible for the gap.
+**Check the scorer.** The adapter repeats the 8K run, forces only the first
+377 tokens, then leaves the next logits untouched. SGLang's own
+`token_ids_logprob=[220]` returned −17.000164 for the space and greedy
+decoding chose 5561. This rules out the forcing hook and a one-token shift
+as explanations for the large gap.
+
 SGLang used FlashInfer 0.7.2
 for attention, Triton GDN and FP32 state under PyTorch 2.14.1+cu130. It used
 2,048-token chunks, eager execution and one request at a time.
+
+**Change just decode attention.** In a separate diagnostic copy of SGLang,
+we gathered the same KV pages in sequence order and replaced the FlashInfer
+decode call with PyTorch SDPA. Prefill, GDN, the model and input IDs stayed
+fixed. These runs are separate from the stock SGLang report above.
+
+| Decode attention in SGLang | Step 377 log probability of the space |
+|---|---:|
+| FlashInfer, unmodified | −17.000164 |
+| Automatic SDPA at step 377 only | −15.812618 |
+| Automatic SDPA throughout decode | −9.063590 |
+| Math SDPA throughout decode | −12.125751 |
+| FP64 math SDPA, rounding its output back to BF16 | −11.813794 |
 
 Related upstream reports cover [batch-dependent Qwen3.8 scores](https://github.com/sgl-project/sglang/issues/43956)
 and [split prefill on an FP8 hybrid model](https://github.com/sgl-project/sglang/issues/46259).
 These experiments use different workloads. The [GDN gate precision report](https://github.com/sgl-project/sglang/issues/38975)
 compares with an FP32 gate. Both [Transformers 5.19.0](https://github.com/huggingface/transformers/blob/v5.19.0/src/transformers/models/qwen3_5/modeling_qwen3_5.py#L607)
 and [SGLang's packed decode kernel](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/kernels/ops/attention/fla/fused_recurrent.py#L248-L260)
-round that gate to the activation dtype. The cause here remains open.
+round that gate to the activation dtype. The attention experiments above
+produce large changes without changing the gate implementation.
 
 To repeat, run the standard 27B command first to cache the [pinned checkpoint](../qwen3.8-27b-plan.md#pinned-checkpoint-audit).
 Mount the Hub cache read-only so snapshot symlinks resolve. Docker needs GPU

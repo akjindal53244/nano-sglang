@@ -18,6 +18,8 @@ class ForceContinuation(CustomLogitProcessor):
     def __call__(self, logits, custom_params):
         (params,) = custom_params  # One request at a time, overlap disabled.
         step = len(params["__req__"].output_ids)
+        if step == len(params["targets"]):
+            return logits  # The native score check leaves its last prediction untouched.
         target = params["targets"][step]
         score = logits[0].float().log_softmax(-1)[target].item()
         # Intermediate prefill chunks may also sample. Keep the final step zero.
@@ -50,6 +52,33 @@ def replay(engine, ref, path):
         scores.append([round(float(v), 6) for _, v in rows])
         path.unlink()
     return {"manifest_sha256": ref["manifest_sha256"], "continuation_logprobs": scores}
+
+
+def check_native_score(engine, ref, replay, path):
+    """Let SGLang score the disputed token itself, without forcing the final choice."""
+    step = 377
+    targets = ref["continuations"][1]  # The 8K prompt in hf-long.json.
+    result = engine.generate(
+        input_ids=ref["prompts"][1],
+        sampling_params={
+            "temperature": 0,
+            "max_new_tokens": step + 1,
+            "ignore_eos": True,
+            "custom_params": {"targets": targets[:step], "path": str(path)},
+        },
+        custom_logit_processor=ForceContinuation.to_str(),
+        return_logprob=True,
+        logprob_start_len=-1,
+        token_ids_logprob=[targets[step]],
+    )
+    score, token, _ = result["meta_info"]["output_token_ids_logprobs"][-1][0]
+    if result["output_ids"][:-1] != targets[:step] or token != targets[step]:
+        raise ValueError("SGLang native check used a different history or token")
+    print(
+        f"Step {step}, token {token}, native score {score:.6f}, top ID {result['output_ids'][-1]}"
+    )
+    if round(score, 6) != replay["continuation_logprobs"][1][step]:
+        raise ValueError("SGLang native score differs from the forced replay")
 
 
 def main():
@@ -90,6 +119,8 @@ def main():
                 if digest != ref["checkpoint_sha256"]:
                     raise ValueError("SGLang and HF checkpoints differ")
                 report[name] = replay(engine, ref, Path(tmp) / "scores")
+                if name == "hf-long":
+                    check_native_score(engine, ref, report[name], Path(tmp) / "prefix")
     finally:
         engine.shutdown()
     args.out.write_text(json.dumps(report, allow_nan=False, separators=(",", ":")) + "\n")

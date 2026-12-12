@@ -163,12 +163,17 @@ Nano and single-request HF first chose different tokens at positions 280 and
 | 8K | 512 | 0.000000 | **16.104782** | **16.104782** |
 <!-- qwen:end -->
 
-The second table shows maximum log-probability gaps in nats on **the same
-cached decode steps** across Nano SDPA, HF and SGLang 0.5.23. Bold gaps
-exceed the 0.20-nat limit. At the worst 8K
-step, Nano and HF both scored token 220 at −0.895382 and SGLang scored it at
-−17.000164. [The five outliers](docs/parity/README.md#independent-sglang-decode-check)
-remain open. The SGLang check covers text continuations only.
+The second table shows maximum gaps in nats on **the same cached decode
+steps** across Nano SDPA, HF and SGLang 0.5.23. Bold gaps exceed the
+0.20-nat limit. The SGLang check covers text continuations only.
+
+**Why the large 8K gap?** At step 377 the target is a single space.
+Nano SDPA and HF scored it at −0.895382 and SGLang at −17.000164. In a
+[Transformers-only experiment](docs/parity/README.md#isolating-step-377-in-transformers),
+changing just the PyTorch attention kernel during decode moved HF's score
+to −16.437651. The prediction is sensitive to kernel choice. The cause of
+[the five SGLang differences](docs/parity/README.md#independent-sglang-decode-check)
+remains open.
 
 ### Reproduce the results
 

@@ -23,6 +23,7 @@ python -m pytest -q tests/test_parity.py tests/test_multimodal_parity.py \
 |---|---|
 | [Tiny or 27B text](#qwen38-text-decoder) | Standard prompts, eager and paged decode, optional deliberate faults |
 | [Long text](#why-v0-defaults-to-eager-sdpa) | 512 cached steps on each of two retrieval prompts |
+| [Transformers only](#isolating-step-377-in-transformers) | Change one setting at a time at the largest 8K discrepancy |
 | [Images and video](#image-and-video-replays) | Tokenization, pixels, positions and scores for seven visual chats |
 | [SGLang](#independent-sglang-decode-check) | Text continuation scores in a separate Docker container |
 
@@ -222,6 +223,37 @@ python tests/parity.py dump --engine nanosgl --model "$model" --reference "$out/
     --options '{"max_extend_tokens":2048,"overlap":true,"cuda_graph_bs":[4,8]}' --out "$out/graphs.json"
 python tests/parity.py compare "$out/hf.json" "$out/graphs.json"
 ```
+
+### Isolating step 377 in Transformers
+
+The 8K replay reaches `31 has code 5321.` before the disputed prediction.
+Token 220 is a single space. Token 5561 is `" Item"`, including a leading
+space. The reference picks 220 and then 5561, producing two spaces.
+Comparing text after normalizing whitespace would hide the difference.
+
+[This standalone experiment](../../tests/hf_decode.py) loads the pinned BF16
+model in Transformers 5.19.0. Each run starts with an empty cache, reads the
+same 8,192 prompt IDs, then feeds back the same 377 continuation IDs one at
+a time. Only the prefill chunk size or the PyTorch SDPA kernel changes.
+
+```bash
+python tests/hf_decode.py
+```
+
+| Prefill chunk | Decode attention in Transformers | Log probability of token 220 | Top ID |
+|---:|---|---:|---:|
+| 2,048 | Automatic kernel selection | -0.895382 | 220 |
+| 8,192 | Automatic kernel selection | -2.416034 | 5561 |
+| 2,048 | Math kernel at step 377 only | -2.277681 | 5561 |
+| 2,048 | Math kernel from step 1 | -16.437651 | 5561 |
+
+Changing attention on the last step alone changes the top prediction.
+Changing it throughout decode moves the score by **15.542269 nats** with
+the same prefill. [PyTorch documents](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.scaled_dot_product_attention.html)
+how fused operations can change the result across SDPA backends. This
+experiment establishes sensitivity at this token. It cannot rank the
+accuracy of the kernels or establish a Transformers bug. The original
+comparison still uses automatic SDPA and the same 0.20-nat limit.
 
 ### Independent SGLang decode check
 

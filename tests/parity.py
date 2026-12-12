@@ -757,6 +757,10 @@ def logprob_errors(report: dict, reference: dict) -> tuple[list[float], list[flo
     """Errors at all positions, at uncertain positions, and at decode positions."""
     validate_report(reference)
     validate_report(report)
+    # Red and blue images of the same size have identical token IDs. Compare
+    # pixel, grid and position fingerprints before interpreting their logits.
+    if report.get("media") != reference.get("media"):
+        raise ValueError("Different media inputs or rotary positions")
     for key in ("model", "model_commit", "dtype", "prompts", "continuations", "manifest_sha256"):
         if report.get(key) != reference.get(key):
             raise ValueError(

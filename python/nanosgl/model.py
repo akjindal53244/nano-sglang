@@ -168,6 +168,18 @@ class RotaryEmbedding:
         return query, key
 
 
+def per_request(op, x, lengths):
+    """Preserve the single-request reduction order on the BF16 reference path.
+
+    Even independent rows can round differently when a larger matrix changes
+    PyTorch's kernel. Split only the affected math. Request slots, attention
+    metadata and the recurrent update still belong to one scheduler batch.
+    """
+    if lengths is None:
+        return op(x)
+    return torch.cat([op(part) for part in x.split(lengths)])
+
+
 class RMSNorm(nn.Module):
     """weight * x / sqrt(mean(x^2) + eps), over the last dimension."""
 
@@ -197,7 +209,7 @@ class ResidualRMSNorm(RMSNorm):
     updates residual += x and overwrites x with RMSNorm(residual).
     """
 
-    def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+    def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None, lengths=None):
         """x [T, H]: a branch output. residual: the running sum, or None before the first layer."""
         from flashinfer import fused_add_rmsnorm
 
@@ -225,10 +237,10 @@ class GemmaRMSNorm(nn.Module):
 class ResidualGemmaRMSNorm(GemmaRMSNorm):
     """Keep the running residual in the model dtype, as in the reference decoder."""
 
-    def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+    def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None, lengths=None):
         """Round the residual addition before normalization, and return both results."""
         residual = x if residual is None else residual + x
-        return super().forward(residual), residual
+        return per_request(super().forward, residual, lengths), residual
 
 
 # ---------------------------------------------------------------------------
@@ -434,18 +446,27 @@ class RotaryAttention(nn.Module):
 
     @torch.cuda.nvtx.range("Attention")
     def forward(
-        self, x: torch.Tensor, batch: Batch, backend: AttentionBackend, rope: RotaryEmbedding
+        self,
+        x: torch.Tensor,
+        batch: Batch,
+        backend: AttentionBackend,
+        rope: RotaryEmbedding,
+        lengths=None,
     ) -> torch.Tensor:
         """x [T, H] -> [T, H]: project, rotate Q and K, then attend over each request's prefix."""
         if self.gated:
-            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+            q, k, v = (
+                per_request(op, x, lengths) for op in (self.q_proj, self.k_proj, self.v_proj)
+            )
             if batch.prefill_padding:
                 # Only real rows have positions and destinations in the KV pool.
                 q, k, v = (t[: -batch.prefill_padding] for t in (q, k, v))
             # [Q0, gate0, Q1, gate1, ...]. Only Q and K are normalized and rotated.
             q, gate = q.view(-1, self.num_q_heads, 2, self.head_dim).unbind(2)
-            q = self.q_norm(q.contiguous().view(-1, self.head_dim)).view(len(q), -1)
-            k = self.k_norm(k.contiguous().view(-1, self.head_dim)).view(len(k), -1)
+            q = per_request(self.q_norm, q.contiguous(), lengths).view(len(q), -1)
+            k = per_request(self.k_norm, k.view(len(k), -1, self.head_dim), lengths).view(
+                len(k), -1
+            )
         else:
             sizes = [self.query_rows, self.kv_rows, self.kv_rows]
             q, k, v = self.qkv_proj(x).split(sizes, dim=-1)
@@ -461,7 +482,7 @@ class RotaryAttention(nn.Module):
             output = output * gate.sigmoid()
             if batch.prefill_padding:
                 output = F.pad(output, (0, 0, 0, 0, 0, batch.prefill_padding))
-        return self.o_proj(output.flatten(1))  # [T, H]
+        return per_request(self.o_proj, output.flatten(1), lengths)  # [T, H]
 
 
 class DecoderLayer(nn.Module):
@@ -498,18 +519,18 @@ class DecoderLayer(nn.Module):
         self.post_attention_layernorm = norm(config.hidden_size, config.rms_norm_eps)
         self.layer_id = layer_id
 
-    def forward(self, x, residual, batch, backend, rope):
+    def forward(self, x, residual, batch, backend, rope, lengths=None):
         """Return (feed-forward output, residual): the next norm adds them, in one kernel."""
         with torch.cuda.nvtx.range(f"Layer_{self.layer_id}"):
             # The residual travels separately so addition + the next RMSNorm
             # share one kernel. ResidualRMSNorm documents the in-place updates.
-            x, residual = self.input_layernorm(x, residual)
+            x, residual = self.input_layernorm(x, residual, lengths)
             if self.linear_attn is not None:
-                x = self.linear_attn(x, batch)
+                x = self.linear_attn(x, batch, lengths)
             else:
-                x = self.self_attn(x, batch, backend, rope)
-            x, residual = self.post_attention_layernorm(x, residual)
-            return self.mlp(x), residual
+                x = self.self_attn(x, batch, backend, rope, lengths)
+            x, residual = self.post_attention_layernorm(x, residual, lengths)
+            return per_request(self.mlp, x, lengths), residual
 
 
 class DecoderModel(nn.Module):
@@ -589,7 +610,9 @@ class DecoderModel(nn.Module):
                     x[start:end].index_copy_(0, rows.to(x.device), features)
             start = end
 
-    def forward(self, batch: Batch, backend: AttentionBackend, rope: RotaryEmbedding | None):
+    def forward(
+        self, batch: Batch, backend: AttentionBackend, rope: RotaryEmbedding | None, lengths=None
+    ):
         """Final hidden states [T, H] on the last stage; None after sending them onward."""
         rank, last = self.pp.rank, self.pp.size - 1
         if rank == 0:
@@ -623,14 +646,14 @@ class DecoderModel(nn.Module):
                 )
                 del params
             else:
-                x, residual = layer(x, residual, batch, backend, rope)
+                x, residual = layer(x, residual, batch, backend, rope, lengths)
         if pad:
             x, residual = x[:-pad], residual[:-pad]
         if rank < last:
             torch.distributed.send(x, rank + 1)
             torch.distributed.send(residual, rank + 1)
             return None
-        return self.norm(x, residual)[0]
+        return self.norm(x, residual, lengths)[0]
 
 
 class DecoderForCausalLM(nn.Module):
@@ -652,14 +675,19 @@ class DecoderForCausalLM(nn.Module):
 
     def forward(self, batch: Batch, backend: AttentionBackend) -> torch.Tensor | None:
         """Logits [requests, vocab] for the next token; None on all but the last pipeline stage."""
-        x = self.model(batch, backend, self.rope)
+        from nanosgl.attention import SDPABackend
+
+        lengths = None
+        if isinstance(backend, SDPABackend) and batch.size > 1 and not self.model.fp32_decoder:
+            lengths = [r.num_new_tokens for r in batch.reqs]
+        x = self.model(batch, backend, self.rope, lengths)
         if x is None:  # A later pipeline stage produces the logits.
             return None
         if batch.is_prefill:
             # Prefill produces T hidden states, but only the last token of each
             # request needs a vocabulary projection. Intermediate chunks discard it.
             x = x[batch.last_token_indices]
-        return self.lm_head(x)
+        return per_request(self.lm_head, x, 1 if lengths else None)
 
 
 # All supported families share the same pre-norm decoder. Keep the actual

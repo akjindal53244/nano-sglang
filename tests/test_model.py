@@ -285,7 +285,7 @@ def test_prefill_projects_only_the_last_token_of_each_request():
     decoder = object.__new__(DecoderForCausalLM)
     torch.nn.Module.__init__(decoder)
     decoder.rope, decoder.lm_head = None, lambda hidden: hidden
-    decoder.model = lambda batch, backend, rope: torch.arange(5.0).unsqueeze(1)  # [T=5, H=1]
+    decoder.model = lambda batch, backend, rope, lengths: torch.arange(5.0).unsqueeze(1)
     prefill = SimpleNamespace(is_prefill=True, last_token_indices=torch.tensor([2, 4]))
     assert decoder.forward(prefill, None).flatten().tolist() == [2, 4]  # Two prompts: 3 + 2.
     assert decoder.forward(SimpleNamespace(is_prefill=False), None).shape == (5, 1)  # Decode.

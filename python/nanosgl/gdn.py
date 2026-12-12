@@ -17,7 +17,13 @@ import triton.language as tl
 from nanosgl.config import ModelConfig
 from nanosgl.core import Batch
 from nanosgl.distributed import get_tp_info
-from nanosgl.model import RowParallelLinear, column_linear, copy_into, load_output_shard
+from nanosgl.model import (
+    RowParallelLinear,
+    column_linear,
+    copy_into,
+    load_output_shard,
+    per_request,
+)
 from nanosgl.utils import div_even
 from torch import nn
 from torch.nn import functional as F
@@ -102,17 +108,17 @@ class GatedDeltaNet(nn.Module):
             copy_into(dst, src, tp) for dst, src in zip(param.data.split(self.widths), parts)
         )
 
-    def forward(self, x: torch.Tensor, batch: Batch) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, batch: Batch, lengths=None) -> torch.Tensor:
         """Update this layer's slots in place and return the projected [T, hidden] branch."""
         history = batch.state_pool.conv[self.layer_id]
         state = batch.state_pool.ssm[self.layer_id]
         # A_log can be BF16 on disk. Keep log decay in FP32.
-        dt = F.softplus(self.in_proj_a(x).float() + self.dt_bias.float())
+        dt = F.softplus(per_request(self.in_proj_a, x, lengths).float() + self.dt_bias.float())
         g = -self.A_log.exp() * dt
         # Match the native checkpoint computation: sigmoid rounds to the model dtype.
-        beta = self.in_proj_b(x).sigmoid()
+        beta = per_request(self.in_proj_b, x, lengths).sigmoid()
         y = gated_delta(
-            self.in_proj_qkv(x),
+            per_request(self.in_proj_qkv, x, lengths),
             self.conv1d.weight,
             g,
             beta,
@@ -124,8 +130,8 @@ class GatedDeltaNet(nn.Module):
         # projection width without ever advancing the state for padding.
         if len(y) < len(x):
             y = F.pad(y, (0, 0, 0, 0, 0, len(x) - len(y)))
-        z = self.in_proj_z(x).view_as(y)
-        return self.out_proj(self.norm(y, z).flatten(1))
+        z = per_request(self.in_proj_z, x, lengths).view_as(y)
+        return per_request(self.out_proj, self.norm(y, z).flatten(1), lengths)
 
 
 def delta_rule(q, k, v, g, beta, state):

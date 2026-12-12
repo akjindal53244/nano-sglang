@@ -316,3 +316,34 @@ def test_tiny_logits_match_transformers_across_chunks_and_decode(
     if stream_weights:
         assert model.model.layers[0].mlp.gate_proj.weight.dtype == torch.bfloat16
     torch.testing.assert_close(torch.cat(logits), expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_bf16_reductions_keep_single_request_shapes():
+    """Replay the arithmetic prompt's prefill and the first seven-way decode.
+
+    A different number of rows can change a projection or the FP32 sum inside
+    RMSNorm. Compare every feature, including differences too small to flip argmax.
+    """
+    from nanosgl.model import per_request
+
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("CUDA BF16 required")
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.manual_seed(1)
+        norm = ResidualGemmaRMSNorm(5120, 1e-6).cuda().bfloat16()
+        norm.weight.zero_()
+        gate = torch.nn.Linear(5120, 48, bias=False, device="cuda", dtype=torch.bfloat16)
+        for lengths in ([62, 60, 59, 62], [1] * 7):
+            x = torch.randn(sum(lengths), 5120, device="cuda", dtype=torch.bfloat16)
+            residual = torch.randn_like(x)
+            before, after = norm(x, residual, lengths)
+            expected = torch.cat(
+                [norm(a, b)[0] for a, b in zip(x.split(lengths), residual.split(lengths))]
+            )
+            assert torch.equal(after, x + residual)
+            assert torch.equal(before, expected)
+            assert torch.equal(
+                per_request(gate, x, lengths), torch.cat([gate(a) for a in x.split(lengths)])
+            )

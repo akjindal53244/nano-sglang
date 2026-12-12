@@ -66,5 +66,8 @@ Changing chunk size alone can move BF16 scores beyond those limits.
 On 4K and 8K prompts SDPA matched the forced scores, though free generation
 diverged. Paged FA2 decode exceeded the error limit and remains opt-in.
 [SGLang's forced decode](parity/README.md#independent-sglang-decode-check)
-also had its largest 8K error at cached step 377. [Follow-up work](../TODO.md)
-includes isolating the cause, physical multi-GPU tests and safe prefix reuse.
+also had its largest 8K error at cached step 377. [Changing one attention
+layer](parity/README.md#isolating-step-377-in-transformers) reproduced the
+prediction change with a fixed history. Use the [FP32 decoder
+check](parity/README.md#checking-the-decoder-in-fp32) to measure how much
+of the difference remains at higher precision.

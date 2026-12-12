@@ -18,8 +18,9 @@
 
 - [ ] **Extend [Qwen3.8 text validation](docs/parity/README.md#qwen38-text-decoder).**
   [Nano FA2 and SGLang](docs/parity/README.md#independent-sglang-decode-check)
-  both peak at cached step 377 on the 8K probe. Compare per-layer states
-  around that step and replay the same targets in vLLM. Check BF16 drift before
+  both peak at cached step 377 on the 8K probe. Compare future kernels with
+  the [FP32 replay](docs/parity/README.md#checking-the-decoder-in-fp32)
+  and replay the same targets in vLLM. Check BF16 drift before
   enabling more kernel fusions.
   Measure long-prefix KV gathers during chunked prefill. Before sharing
   prefixes, include the visual inputs and rotary coordinates in the cache key

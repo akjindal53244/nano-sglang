@@ -10,14 +10,52 @@ import nanosgl.engine as engine
 import parity
 import pytest
 import torch
+from nanosgl.distributed import DistributedInfo
+from nanosgl.media import MediaPrompt
+
+
+def test_hf_text_and_visual_selection_masks_holes_but_scores_raw_logits(monkeypatch):
+    """Every invalid row beats the real EOS, whose ID is above the tokenizer's length."""
+    config = SimpleNamespace(
+        text_config=SimpleNamespace(vocab_size=10),
+        image_token_id=2,
+        video_token_id=3,
+        vision_start_token_id=4,
+        vision_end_token_id=5,
+    )
+    vocab = {"a": 0, "img": 2, "vid": 3, "start": 4, "end": 5, "<|vision_pad|>": 6, "eos": 8}
+    tokenizer = SimpleNamespace(get_vocab=lambda: vocab)
+    logits = torch.tensor([[0.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 9.0]])
+    expected = logits.log_softmax(-1)
+    hidden = SimpleNamespace(last_hidden_state=logits[None], past_key_values=None)
+    model = SimpleNamespace(
+        config=config, device="cpu", model=lambda *a, **kw: hidden, lm_head=torch.nn.Identity()
+    )
+    monkeypatch.setattr(parity, "MAX_NEW_TOKENS", 1)
+    monkeypatch.setattr(multimodal, "STEPS", 1)
+    monkeypatch.setattr(multimodal, "hf_prefill", lambda *a: hidden)
+    excluded = parity.qwen_sampling_mask(model, tokenizer)
+    assert (~excluded).nonzero().flatten().tolist() == [0, 8]
+    text = parity.qwen_trace(model, [0], excluded, [8])
+    scores, tops, generated = multimodal.hf_scores(model, None, excluded, None)
+    assert text["greedy"] == generated == [8]
+    assert text["finish"] == ["stop", 0]
+    assert text["logprobs"] == scores == expected[:, 8].tolist()
+    assert text["top_ids"][0] == tops[0][0] == [9, 1, 2, 3, 4]
+    assert text["top_logprobs"][0] == tops[0][1] == expected.topk(5).values[0].tolist()
+    forced, _, _ = multimodal.hf_scores(model, None, excluded, None, targets=[0])
+    assert forced == expected[:, 0].tolist()
 
 
 @pytest.mark.parametrize("chunks", [[4], [2, 2], [3, 1]])
-def test_multimodal_replay_counts_each_prediction_once(chunks):
+@pytest.mark.parametrize("visual", [True, False])
+@pytest.mark.parametrize("targets,ignore_eos", [([4, 1, 5], True), ([1], False), ([4], False)])
+def test_nano_replay_counts_each_prediction_once(chunks, visual, targets, ignore_eos):
     """Even with one prompt token left, the intermediate sample must be discarded."""
-    prompt = SimpleNamespace(input_ids=[2, 6, 6, 3])
-    targets = [4, 1, 5]
-    ids = prompt.input_ids + targets
+    prompt = [2, 6, 6, 3]
+    ids = prompt + targets
+    if visual:
+        prompt = MediaPrompt(prompt, torch.zeros(3, 4), 0, {})
     logits = torch.randn(len(ids) - 1, 8)
 
     class Decoder(torch.nn.Module):
@@ -31,24 +69,27 @@ def test_multimodal_replay_counts_each_prediction_once(chunks):
         """Run the actual hooks without a GPU model or any checkpoint."""
         out = []
         start = 0
-        for width in chunks + [1, 1]:
+        assert params.max_tokens == len(targets) and params.ignore_eos == ignore_eos
+        for width in chunks + [1] * (len(targets) - 1):
             end = start + width
             req = SimpleNamespace(
                 input_ids=ids, cached_len=start, scheduled_len=end, is_prefill_chunk=end < 4
             )
             batch = SimpleNamespace(is_prefill=start < 4, reqs=[req], rows=logits[start:end])
-            token = engine.sample(
-                decoder(batch)[-1:], SimpleNamespace(excluded=None, temperatures=None)
-            )
-            if not req.is_prefill_chunk:
+            # Captured decode replays logits without running the Python hook.
+            rows = decoder(batch) if batch.is_prefill else batch.rows
+            token = engine.sample(rows[-1:], SimpleNamespace(excluded=None, temperatures=None))
+            if not req.is_prefill_chunk and (params.ignore_eos or token.item() != 1):
                 out.append(token.item())
             start = end
         return [{"token_ids": out}]
 
     model = SimpleNamespace(model=decoder, lm_head=torch.nn.Identity())
-    scheduler = SimpleNamespace(engine=SimpleNamespace(model=model))
+    config = SimpleNamespace(world=DistributedInfo(0, 1))
+    scheduler = SimpleNamespace(engine=SimpleNamespace(model=model, config=config))
     llm = SimpleNamespace(generate=generate, scheduler=scheduler)
-    scores, tops = multimodal.replay(llm, prompt, targets)
+    scores, tops, emitted = parity.replay_nanosgl(llm, prompt, targets, ignore_eos=ignore_eos)
+    assert emitted == ([] if targets == [1] else targets)
     assert len(tops) == len(scores) == len(logits)
     expected = logits.log_softmax(-1)[torch.arange(len(logits)), ids[1:]]
     torch.testing.assert_close(torch.tensor(scores), expected)

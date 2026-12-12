@@ -61,7 +61,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -216,7 +216,17 @@ def score_prompt(head, hidden, targets, scores, tops):
         score_rows(raw_scores(head(hidden[tile])), targets[tile], scores, tops)
 
 
-def qwen_trace(model, prompt, vocab_size, stop_ids, unlikely=False, chunk=None, long=False):
+def qwen_sampling_mask(model, tokenizer):
+    """Select from the same text IDs as Nano, including IDs above holes in the vocabulary."""
+    import torch
+    from nanosgl.scheduler import unsupported_text_ids
+
+    mask = torch.zeros(model.config.text_config.vocab_size, dtype=torch.bool)
+    mask[list(unsupported_text_ids(model.config, tokenizer))] = True
+    return mask.to(model.device)
+
+
+def qwen_trace(model, prompt, excluded, stop_ids, unlikely=False, chunk=None, long=False):
     """Score one prompt with a fresh cache, followed by one real decode per new input.
 
     The last target of one case is deliberately outside the top five. Substituting
@@ -241,15 +251,18 @@ def qwen_trace(model, prompt, vocab_size, stop_ids, unlikely=False, chunk=None, 
     budget = LONG_TARGETS if long else QWEN_STOP_BUDGET
     for index in range(budget):
         logprobs = raw_scores(logits)
-        token = logits[:, :vocab_size].argmax(-1)
+        token = logits.masked_fill(excluded, -torch.inf).argmax(-1)
         greedy.append(token.item())
         if stop is None and greedy[-1] in stop_ids:
             stop = index
         if index < targets:
-            # Choose among ordinary low IDs, away from reserved visual and padding rows.
-            target = (
-                logits[:, 20:128].argmin(-1) + 20 if (unlikely and index == targets - 1) else token
-            )
+            target = token
+            if unlikely and index == targets - 1:
+                # Keep the low-ID control in the text vocabulary too.
+                choices = (~excluded).nonzero().flatten()
+                if len(choices) > 20:
+                    choices = choices[20:128]
+                target = choices[logits[:, choices].argmin(-1)]
             forced.append(target.item())
             score_rows(logprobs, target, scores, tops)
         if (stop is not None and len(greedy) >= targets) or len(greedy) == budget:
@@ -285,6 +298,7 @@ def dump_qwen_hf(model_path, dtype, chunk=None, long=False) -> dict:
         raise ValueError(f"Failed to load Qwen reference weights: {info}")
     model = model.cuda().eval()
     tokenizer = AutoTokenizer.from_pretrained(model_path)
+    excluded = qwen_sampling_mask(model, tokenizer)
     stop_ids = model.generation_config.eos_token_id
     stop_ids = stop_ids if isinstance(stop_ids, list) else [stop_ids]
     texts = long_prompts(tokenizer) if long else prompt_texts(tokenizer)
@@ -297,7 +311,7 @@ def dump_qwen_hf(model_path, dtype, chunk=None, long=False) -> dict:
     with torch.inference_mode():
         for i, prompt in enumerate(prompts):
             row = qwen_trace(
-                model, prompt, len(tokenizer), stop_ids, unlikely=i == 0, chunk=chunk, long=long
+                model, prompt, excluded, stop_ids, unlikely=i == 0, chunk=chunk, long=long
             )
             for name, values in row.items():
                 report.setdefault(name, []).append(values)
@@ -466,14 +480,59 @@ def qwen_fault(engine, fault):
         raise ValueError(f"Fault {fault} never executed")
 
 
-def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
-    """Record nano-sglang's report on the reference's prompt IDs and forced tokens.
+def replay_nanosgl(llm, prompt, targets, *, ignore_eos=True):
+    """Score one text or visual prompt, then feed back the reference tokens in order.
 
-    Three taps are placed on the engine and removed afterwards: forward_batch notes the
-    current batch, a hook scores the prompt positions, and sample scores the logits
-    and returns the forced token. ``fault`` plants a known bug.
+    A prefill chunk's last row predicts the next prompt token. Only the final
+    chunk starts the continuation. Decode graphs skip the hook but still call
+    the sampler, so scoring continues there.
     """
+    from unittest.mock import patch
+
     import nanosgl.engine as engine
+    import torch
+    from nanosgl.core import SamplingParams
+
+    model = llm.scheduler.engine.model
+    world = llm.scheduler.engine.config.world
+    scores, tops = [], []
+    unfinished = False
+    original = engine.sample
+    continuation = iter(targets)
+
+    def score_chunk(_module, inputs, hidden):
+        nonlocal unfinished
+        batch = inputs[0]
+        if hidden is None or not batch.is_prefill:  # Earlier PP stages have no head.
+            return
+        req = batch.reqs[0]
+        unfinished = req.is_prefill_chunk
+        ids = req.input_ids[req.cached_len + 1 : min(req.scheduled_len + 1, len(prompt))]
+        if ids:  # Every TP rank participates in the vocabulary projection.
+            labels = torch.tensor(ids, device=hidden.device)
+            score_prompt(model.lm_head, hidden[: len(ids)], labels, scores, tops)
+
+    def force(logits, args):
+        if unfinished:
+            return original(logits, args)  # The scheduler discards this sample.
+        token = torch.tensor([next(continuation)], device=logits.device)
+        score_rows(raw_scores(logits), token, scores, tops)
+        return token
+
+    params = SamplingParams(max_tokens=len(targets), ignore_eos=ignore_eos)
+    with model.model.register_forward_hook(score_chunk), patch.object(engine, "sample", force):
+        (output,) = llm.generate([prompt], params)
+    if ignore_eos and output["token_ids"] != targets:
+        raise ValueError("The engine did not consume the complete forced continuation")
+    if world.rank == world.size - 1 and len(scores) != len(prompt) - 1 + len(targets):
+        raise ValueError("Incomplete scoring: check the context limit and KV pool")
+    return scores, tops, output["token_ids"]
+
+
+def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
+    """Run freely as a batch, then replay each score and stop history separately."""
+    from unittest.mock import patch
+
     import torch
     from nanosgl.core import SamplingParams
     from nanosgl.llm import LLM
@@ -494,84 +553,49 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
         raise ValueError("Parity needs cache_type='naive' to score every prompt position")
     prompts = reference["prompts"]
     report = {key: [] for key in ("logprobs", "top_ids", "top_logprobs", "finish")}
-    scores, tops = [], []  # One sequence at a time: forced-token scores and top-5 rows.
-    current = prompt = forced = None  # forced is None while the engine samples freely.
-    original_forward, original_sample = engine.Engine.forward_batch, engine.sample
-
-    def forward_batch(self, batch, args):
-        """Note the batch that is about to run, and plant the RoPE fault if asked."""
-        nonlocal current
-        current = batch  # Also runs for decode graphs, outside the captured forward.
-        if fault == "decode-rope-shift" and not batch.is_prefill:
-            batch.positions = batch.positions + 1  # RoPE rotates each new token too far.
-        return original_forward(self, batch, args)
-
-    def score_prefill(_module, inputs, hidden):
-        """Forward hook: score the prompt tokens that a prefill chunk's hidden states predict."""
-        batch = inputs[0]
-        if forced is None or hidden is None or not batch.is_prefill:
-            return
-        request = batch.reqs[0]  # Scoring sends one prompt at a time.
-        end = min(request.scheduled_len, len(prompt) - 1)
-        count = end - request.cached_len
-        if count > 0:
-            # The engine projects only the last row. Project the others here, and stay
-            # on the GPU: a [prompt_len, vocab] matrix is too large to copy.
-            targets = torch.tensor(prompt[request.cached_len + 1 : end + 1], device=hidden.device)
-            score_prompt(model.lm_head, hidden[:count], targets, scores, tops)
-
-    def sample(logits, args):  # logits: [1, V] while scoring, which sends one request.
-        """While scoring, record the logits' scores and return the forced token, not a sample."""
-        if forced is None or current.reqs[0].is_prefill_chunk:
-            return original_sample(logits, args)  # The scheduler discards a chunk's token.
-        token = forced[len(scores) - (len(prompt) - 1)]  # Prompt scores come first.
-        target = torch.tensor([token], device=logits.device)
-        score_rows(raw_scores(logits), target, scores, tops)
-        return logits.new_full((1,), token, dtype=torch.int32)
-
     with (
         LLM(model_path, dtype=getattr(torch, dtype), **options) as llm,
         qwen_fault(llm.scheduler.engine, fault),
+        ExitStack() as controls,
     ):
-        model = llm.scheduler.engine.model
-        world = llm.scheduler.engine.config.world
+        engine = llm.scheduler.engine
         if fault == "no-topk-renorm":
-            for module in model.modules():
+            for module in engine.model.modules():
                 if hasattr(module, "renormalize"):
-                    module.renormalize = False  # Expert weights no longer sum to one.
+                    controls.enter_context(patch.object(module, "renormalize", False))
+        if fault == "decode-rope-shift":
+            forward = engine.forward_batch
+
+            def shift_decode(batch, args):
+                """Shift every decode token one position too far, including graph replays."""
+                if batch.is_decode:
+                    batch.positions = batch.positions + 1
+                return forward(batch, args)
+
+            controls.enter_context(patch.object(engine, "forward_batch", shift_decode))
+
         tokenizer = llm.tokenizer
         texts = long_prompts(tokenizer) if long else prompt_texts(tokenizer)
         report["tokenized"] = [server_tokenize(tokenizer, p) for p in texts]
-        hook = model.model.register_forward_hook(score_prefill)
-        engine.Engine.forward_batch, engine.sample = forward_batch, sample
-        try:
-            params = SamplingParams(temperature=0, max_tokens=targets, ignore_eos=True)
-            report["greedy"] = [result["token_ids"] for result in llm.generate(prompts, params)]
-            if any(len(ids) != targets for ids in report["greedy"]):
-                raise ValueError("Generation was clipped: increase the context limit or KV pool")
-            given = zip(prompts, reference["continuations"], reference["natural"], strict=True)
-            for prompt, forced, natural in given:
-                scores.clear(), tops.clear()
-                llm.generate([prompt], SamplingParams(max_tokens=len(forced), ignore_eos=True))
-                complete = len(scores) == len(prompt) - 1 + len(forced)
-                if world.rank == world.size - 1 and not complete:  # Only the last rank samples.
-                    raise ValueError("Incomplete scoring: check the context limit and KV pool")
-                report["logprobs"].append(list(scores))
-                report["top_ids"].append([tokens for tokens, _ in tops[-TOP_WINDOW:]])
-                report["top_logprobs"].append([values for _, values in tops[-TOP_WINDOW:]])
-                # The reference's free run: prefill all but its last token, then emit that
-                # token with stop tokens active. A token that stops is not returned. An
-                # earlier token that stops only us ends the run there: a different row.
-                stops = llm.scheduler.eos_token_ids
-                end = next((i for i, t in enumerate(natural) if t in stops), len(natural) - 1)
-                prompt, forced = prompt + natural[:end], natural[end : end + 1]
-                scores.clear(), tops.clear()
-                kept = len(llm.generate([prompt], SamplingParams(max_tokens=1))[0]["token_ids"])
-                report["finish"].append(["length" if kept else "stop", end + kept])
-            forced = None
-        finally:
-            engine.Engine.forward_batch, engine.sample = original_forward, original_sample
-            hook.remove()
+        params = SamplingParams(temperature=0, max_tokens=targets, ignore_eos=True)
+        report["greedy"] = [result["token_ids"] for result in llm.generate(prompts, params)]
+        if any(len(ids) != targets for ids in report["greedy"]):
+            raise ValueError("Generation was clipped: increase the context limit or KV pool")
+        given = zip(prompts, reference["continuations"], reference["natural"], strict=True)
+        for prompt, forced, natural in given:
+            scores, tops, _ = replay_nanosgl(llm, prompt, forced)
+            report["logprobs"].append(scores)
+            report["top_ids"].append([tokens for tokens, _ in tops[-TOP_WINDOW:]])
+            report["top_logprobs"].append([values for _, values in tops[-TOP_WINDOW:]])
+
+            # Replay through the first token Nano would stop on, or the last
+            # reference token. A stopping token is consumed but never returned.
+            stops = llm.scheduler.eos_token_ids
+            end = next((i for i, t in enumerate(natural) if t in stops), len(natural) - 1)
+            _, _, emitted = replay_nanosgl(
+                llm, prompt + natural[:end], [natural[end]], ignore_eos=False
+            )
+            report["finish"].append(["length" if emitted else "stop", end + len(emitted)])
     return report
 
 

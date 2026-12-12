@@ -928,7 +928,8 @@ def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):
         monkeypatch.setattr(parity, "MAX_NEW_TOKENS", 3)
         monkeypatch.setattr(parity, "QWEN_STOP_BUDGET", 3)
         prompt = ids[0, :5].tolist()
-        row = parity.qwen_trace(model, prompt, len(tokenizer), [3, 2], unlikely=True)
+        excluded = parity.qwen_sampling_mask(model, tokenizer)
+        row = parity.qwen_trace(model, prompt, excluded, [3, 2], unlikely=True)
         assert row["continuations"][-1] not in row["top_ids"][-1]
         sequence = torch.tensor(prompt + row["continuations"])
         logits = model(sequence[None, :-1], use_cache=False).logits[0]

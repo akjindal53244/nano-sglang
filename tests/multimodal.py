@@ -108,7 +108,7 @@ def hf_prefill(model, inputs, chunk):
         return model.model(**inputs, use_cache=True)
 
 
-def hf_scores(model, inputs, vocab_size, chunk, targets=None):
+def hf_scores(model, inputs, excluded, chunk, targets=None):
     """Free-run or force one continuation. Score even the last row before each seam."""
     outputs = hf_prefill(model, inputs, chunk)
     scores, tops, generated = [], [], []
@@ -121,7 +121,7 @@ def hf_scores(model, inputs, vocab_size, chunk, targets=None):
     logits = model.lm_head(hidden[-1:])
     for step in range(STEPS):
         if targets is None:
-            token = logits[:, :vocab_size].argmax(-1)
+            token = logits.masked_fill(excluded, -torch.inf).argmax(-1)
         else:
             token = torch.tensor([targets[step]], device=logits.device)
         parity.score_rows(parity.raw_scores(logits), token, scores, tops)
@@ -176,6 +176,7 @@ def hf(path, chats, reference, chunk):
         .eval()
         .cuda()
     )
+    excluded = parity.qwen_sampling_mask(model, proc.tokenizer)
     for i, (name, chat) in enumerate(chats.items()):
         inputs = hf_inputs(proc, chat)
         positions, delta = model.model.get_rope_index(**inputs)
@@ -184,12 +185,12 @@ def hf(path, chats, reference, chunk):
         if reference and (features != reference["media"][i] or ids != reference["prompts"][i]):
             raise ValueError("HF input changed between whole and chunked prefill")
         inputs = inputs.to("cuda")
-        scores, tops, greedy = hf_scores(model, inputs, len(proc.tokenizer), chunk)
+        scores, tops, greedy = hf_scores(model, inputs, excluded, chunk)
         # A split can change a greedy choice. Keep that result for the stopping
         # test but compare probabilities on the original, identical history.
         if reference and greedy != reference["continuations"][i]:
             scores, tops, _ = hf_scores(
-                model, inputs, len(proc.tokenizer), chunk, reference["continuations"][i]
+                model, inputs, excluded, chunk, reference["continuations"][i]
             )
         finish = ["length", STEPS]
         for step, token in enumerate(greedy):
@@ -200,49 +201,6 @@ def hf(path, chats, reference, chunk):
             name, features["delta"], len(ids), finish, proc.decode(greedy[: finish[1]]), flush=True
         )
         yield trace(ids, scores, tops, greedy, finish, features)
-
-
-def replay(llm, prompt, targets):
-    """Score each prompt row at its real chunk boundary. Then force the reference's IDs."""
-    import nanosgl.engine as engine
-    from nanosgl.core import SamplingParams
-
-    scores, tops = [], []
-    model = llm.scheduler.engine.model
-    prompt_len = len(prompt.input_ids)
-    unfinished = False
-
-    def score_chunk(_module, inputs, hidden):
-        """The last row of an unfinished chunk predicts the first ID of the next."""
-        nonlocal unfinished
-        batch = inputs[0]
-        unfinished = batch.is_prefill and batch.reqs[0].is_prefill_chunk
-        if batch.is_prefill:
-            req = batch.reqs[0]
-            ids = req.input_ids[req.cached_len + 1 : min(req.scheduled_len + 1, prompt_len)]
-            parity.score_prompt(
-                model.lm_head,
-                hidden[: len(ids)],
-                torch.tensor(ids, device=hidden.device),
-                scores,
-                tops,
-            )
-
-    def force(logits, args):
-        """The scheduler discards samples while a prompt is incomplete."""
-        if unfinished:
-            return original(logits, args)
-        index = len(scores) - (prompt_len - 1)
-        token = torch.tensor([targets[index]], device=logits.device)
-        parity.score_rows(parity.raw_scores(logits), token, scores, tops)
-        return token
-
-    original = engine.sample
-    with model.model.register_forward_hook(score_chunk), patch.object(engine, "sample", force):
-        (output,) = llm.generate([prompt], SamplingParams(max_tokens=STEPS, ignore_eos=True))
-    if output["token_ids"] != targets:
-        raise ValueError("The engine did not consume the complete forced continuation")
-    return scores, tops
 
 
 def nano(path, chats, reference, chunk):
@@ -269,7 +227,7 @@ def nano(path, chats, reference, chunk):
         for p, features_i, result, targets in zip(
             prompts, features, results, reference["continuations"], strict=True
         ):
-            scores, tops = replay(llm, p, targets)
+            scores, tops, _ = parity.replay_nanosgl(llm, p, targets)
             greedy = result["token_ids"]
             finish = ["stop" if len(greedy) < STEPS else "length", len(greedy)]
             yield trace(p.input_ids, scores, tops, greedy, finish, features_i)

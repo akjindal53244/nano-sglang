@@ -70,6 +70,7 @@ with LLM(
     ids = llm.tokenizer.apply_chat_template(
         [{"role": "user", "content": "What is 2+2?"}],
         tokenize=True,
+        return_dict=False,
         add_generation_prompt=True,
         enable_thinking=False,
     )

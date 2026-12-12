@@ -56,6 +56,11 @@ class ModelConfig:
         if config.hidden_act != "silu":  # Dense and expert feed-forwards both compute SwiGLU.
             raise ValueError(f"Unsupported activation: {config.hidden_act}")
 
+        # Transformers 5 groups the base and scaling policy under rope_parameters.
+        rope = getattr(config, "rope_parameters", None) or {}
+        theta = rope.get("rope_theta", getattr(config, "rope_theta", None))
+        if theta is None or theta <= 0:
+            raise ValueError("Expected a positive RoPE base (rope_theta)")
         return cls(
             num_layers=config.num_hidden_layers,
             num_qo_heads=config.num_attention_heads,
@@ -68,8 +73,8 @@ class ModelConfig:
             rms_norm_eps=config.rms_norm_eps,
             tie_word_embeddings=getattr(config, "tie_word_embeddings", False),
             max_position=config.max_position_embeddings,
-            rope_theta=config.rope_theta,
-            rope_scaling=getattr(config, "rope_scaling", None),
+            rope_theta=theta,
+            rope_scaling=rope or getattr(config, "rope_scaling", None),
             num_experts=getattr(config, "num_experts", 0),
             num_experts_per_tok=getattr(config, "num_experts_per_tok", 0),
             moe_intermediate_size=getattr(config, "moe_intermediate_size", 0),

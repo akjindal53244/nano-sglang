@@ -12,7 +12,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
     "torch>=2.9,<2.10",
-    "transformers>=4.56,<=4.57.3",
+    "transformers>=5.19,<6",
     "flashinfer-python>=0.7.2,<0.8",
     "sgl-kernel>=0.3.21,<0.4",
     "triton>=3.5,<3.6",

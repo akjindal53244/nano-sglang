@@ -6,13 +6,25 @@ empty cache and consumes the same IDs, even if its own top prediction changes.
 
 import json
 from contextlib import nullcontext
+from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import Qwen3_5ForConditionalGeneration
 
 STEP = 377  # Prefill predicts token zero. Decode step 377 predicts token 378 (one-based).
+
+
+def probe_layer(model, cache, token, target):
+    """Replay one step from identical cached states. Change only layer 15's attention."""
+    attention = model.model.language_model.layers[15].self_attn
+    math_forward = sdpa_kernel(SDPBackend.MATH)(attention.forward)
+    with patch.object(attention, "forward", math_forward):
+        out = model(token, past_key_values=deepcopy(cache), use_cache=True, logits_to_keep=1)
+    scores = out.logits[0, -1].float().log_softmax(-1)
+    print(f"2048 | {STEP} (layer 15 only) | {scores[target].item():.6f} | {scores.argmax().item()}")
 
 
 @torch.inference_mode()
@@ -25,6 +37,8 @@ def predict(model, prompt, continuation, chunk, math_from=None):
 
     for step in range(1, STEP + 1):
         token = continuation[:, step - 1 : step]
+        if chunk == 2048 and math_from is None and step == STEP:
+            probe_layer(model, cache, token, continuation[0, step])
         math = math_from is not None and step >= math_from
         with sdpa_kernel(SDPBackend.MATH) if math else nullcontext():
             out = model(token, past_key_values=cache, use_cache=True, logits_to_keep=1)

@@ -946,6 +946,20 @@ def cached_scores(hf, nano, sglang):
         yield list(zip(reference[start:], ours[start:], theirs, strict=True))[1:]
 
 
+def precision_gaps(ref, report):
+    """Compare full-sequence HF and cached Nano at the same FP32 target positions."""
+    validate_report(ref)
+    if ref["manifest_sha256"] != report["manifest_sha256"]:
+        raise ValueError("FP32 replay used different targets")
+    rows = zip(ref["prompts"], ref["continuations"], report["hf"], report["nanosgl"], strict=True)
+    for prompt, targets, hf, nano in rows:
+        gaps = [abs(a - b) for a, b in zip(hf, nano, strict=True)]
+        if len(gaps) != len(targets) or not all(map(math.isfinite, gaps)):
+            raise ValueError("Missing or non-finite FP32 scores")
+        # Only Nano uses a cache. Row zero predicts the first continuation token.
+        yield len(prompt), len(targets) - 1, gaps[0], max(gaps[1:])
+
+
 def qwen_summary(sglang_path: Path | None = None) -> str:
     """Recompute the README from published reports without loading a model."""
     folder = REPORTS / "qwen3.8-27b"
@@ -986,6 +1000,13 @@ def qwen_summary(sglang_path: Path | None = None) -> str:
             peak = max(abs(row[i] - row[j]) for row in scores)
             gaps.append(f"**{peak:.6f}**" if peak > DENSE["decode_max"] else f"{peak:.6f}")
         lines.append(f"| {label} | {len(scores)} | " + " | ".join(gaps) + " |")
+    lines += [
+        "",
+        "| FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |",
+        "|---|---:|---:|",
+    ]
+    for length, count, _, peak in precision_gaps(read("hf-long"), read("fp32")):
+        lines.append(f"| {length:,} tokens | {count} | {peak:.6f} |")
     return "\n".join(lines)
 
 

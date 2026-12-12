@@ -135,10 +135,25 @@ apply to chats. Raw prompts bypass the template.
 
 ## Qwen3.8-27B parity
 
-On one RTX PRO 6000 Blackwell (96 GB), Nano's default PyTorch SDPA path and
-Hugging Face Transformers 5.19.0 agreed on **20,139 target log probabilities**
-to six decimals with matching prefill schedules. All 16 stop checks agreed.
-The tests use [the same BF16 checkpoint and inputs](docs/parity/README.md#qwen38-text-decoder).
+**Hugging Face Transformers 5.19.0 is the Qwen3.8 reference.** SGLang 0.5.23
+provides an independent check of cached text scores. On one RTX PRO 6000
+Blackwell (96 GB), Nano's default BF16 SDPA path matched Transformers on
+**20,139 target log probabilities** to six decimals. Both engines used
+[the same checkpoint, inputs and prefill schedules](docs/parity/README.md#qwen38-text-decoder).
+All 16 stop checks agreed.
+
+**Has each pair demonstrated parity on both long prompts?** This checks
+the same next tokens after the same histories, with a maximum allowed
+difference of 0.20 nats over 1,024 cached steps. Nano uses eager SDPA.
+
+| Precision | Nano ↔ Transformers | Nano ↔ SGLang | Transformers ↔ SGLang |
+|---|---|---|---|
+| BF16 | Yes | No | No |
+| FP32 | Yes | No* | No* |
+
+\* SGLang FP32 was untested. Both BF16 “No” entries are measured failures.
+
+### Measured scores
 
 Each engine scores the same next token after the same history. The first table
 covers prefill and decode. **Greedy matches** counts complete outputs that
@@ -161,6 +176,11 @@ Nano and single-request HF first chose different tokens at positions 280 and
 | Standard | 217 | 0.000000 | 0.079406 | 0.079406 |
 | 4K | 512 | 0.000000 | **0.281250** | **0.281250** |
 | 8K | 512 | 0.000000 | **16.104782** | **16.104782** |
+
+| FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |
+|---|---:|---:|
+| 4,096 tokens | 512 | 0.000363 |
+| 8,192 tokens | 512 | 0.001037 |
 <!-- qwen:end -->
 
 The second table shows maximum gaps in nats on **the same cached decode
@@ -168,29 +188,37 @@ steps** across Nano SDPA, HF and SGLang 0.5.23. Bold gaps exceed the
 0.20-nat limit. The SGLang check covers text continuations only.
 
 **Why the large 8K gap?** At step 377 the target is a single space.
-Nano SDPA and HF scored it at −0.895382 and SGLang at −17.000164. In a
-[Transformers-only experiment](docs/parity/README.md#isolating-step-377-in-transformers),
-changing just the PyTorch attention kernel during decode moved HF's score
-to −16.437651. The prediction is sensitive to kernel choice. The cause of
-[the five SGLang differences](docs/parity/README.md#independent-sglang-decode-check)
-remains open.
+Nano SDPA and HF scored it at −0.895382. [SGLang's native scoring
+API](docs/parity/README.md#independent-sglang-decode-check) confirmed
+−17.000164. With the cache held fixed, [changing attention in just one
+Transformers layer](docs/parity/README.md#isolating-step-377-in-transformers)
+moved the score to −8.069941 and flipped the prediction. The decoder can
+amplify small differences in how kernels round BF16 attention results.
+
+**Use BF16 for ordinary inference.** For a higher-precision check, the third
+table compares Nano's opt-in [`--fp32-decoder`](docs/parity/README.md#checking-the-decoder-in-fp32)
+against an independent FP32 Transformers calculation. This slower path fits
+on the same card. The original BF16 failures against SGLang and with paged
+FA2 remain visible above.
 
 ### Reproduce the results
 
-From the repository root, print both tables using just Python and the
+From the repository root, print the tables using just Python and the
 [saved reports](docs/parity/qwen3.8-27b/). CI checks them against this README.
 
 ```bash
 python tests/parity.py summary
 ```
 
-For fresh GPU runs, use the [root environment](#run-it). Start with a tiny
-four-layer model and four deliberate faults, or run the seven standard prompts
-on the pinned 27B checkpoint. Both commands stage new reports under `.parity/`.
+For fresh GPU runs, use the [root environment](#run-it). The first two
+commands stage new reports under `.parity/`. The last two investigate the
+long prompts on the pinned 27B checkpoint.
 
 ```bash
 python tests/parity.py run tiny-qwen3-5 --faults
 python tests/parity.py run qwen3.8-27b
+python tests/hf_decode.py                     # Isolate the 8K discrepancy in HF
+python tests/precision.py --out /tmp/fp32.json # Check cached decode in FP32
 ```
 
 The [parity guide](docs/parity/README.md) has the [long text](docs/parity/README.md#why-v0-defaults-to-eager-sdpa),

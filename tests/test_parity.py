@@ -804,7 +804,7 @@ def test_committed_reports_pass_and_the_published_tables_show_them():
 
 
 def test_published_qwen_summary():
-    """The two reader-facing tables must follow the scores, including failed comparisons."""
+    """The reader-facing tables must follow the scores, including failed comparisons."""
     summary = parity.qwen_summary()
     readme = (parity.ROOT / "README.md").read_text()
     assert f"<!-- qwen:start -->\n{summary}\n<!-- qwen:end -->" in readme
@@ -834,6 +834,10 @@ def test_published_qwen_replays(name):
         assert reports["nanosgl-512"]["options"]["max_extend_tokens"] == 512
         pairs.append(("hf-512", "nanosgl-512"))
         check_sglang_decode(reports)
+        precise = reports.pop("fp32")
+        assert precise["options"]["fp32_decoder"]
+        for _, steps, first, peak in parity.precision_gaps(reports["hf-long"], precise):
+            assert steps == 512 and first < 0.01 and peak < 0.01
         check_long_replays(reports, reference, spec["chunk"])
     assert set(reports) == {stem for pair in pairs for stem in pair}
     for src, dst in pairs:

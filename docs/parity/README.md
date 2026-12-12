@@ -2,7 +2,7 @@
 
 Start with the [Qwen3.8-27B results](../../README.md#qwen38-27b-parity) and
 [the text, pictures, videos and chat messages](inputs/) the scripts read.
-From the repository root, recompute both summary tables with Python 3.10+
+From the repository root, recompute the summary tables with Python 3.10+
 and no model download. The command reads the [saved reports](qwen3.8-27b/).
 It prints the measured failures too.
 
@@ -24,6 +24,7 @@ python -m pytest -q tests/test_parity.py tests/test_multimodal_parity.py \
 | [Tiny or 27B text](#qwen38-text-decoder) | Standard prompts, eager and paged decode, optional deliberate faults |
 | [Long text](#why-v0-defaults-to-eager-sdpa) | 512 cached steps on each of two retrieval prompts |
 | [Transformers only](#isolating-step-377-in-transformers) | Change one setting at a time at the largest 8K discrepancy |
+| [FP32 check](#checking-the-decoder-in-fp32) | Compare Nano's cached decode with a full causal Transformers pass |
 | [Images and video](#image-and-video-replays) | Tokenization, pixels, positions and scores for seven visual chats |
 | [SGLang](#independent-sglang-decode-check) | Text continuation scores in a separate Docker container |
 
@@ -208,6 +209,16 @@ to 0.398 at the next step. Only three of 512 cached steps exceeded 0.20 nats
 on this prompt, and two on the 4K prompt. A single large miss still fails the
 gate. Paged decode remains opt-in.
 
+**Does graph replay explain it?** With one request and no padding, eager
+FA2 and a one-row CUDA graph agreed on all 1,026 continuation scores. Both
+scored the space at −12.188276. Padding the batch to four changed it to
+−2.958270. With that padding, passing `disable_split_kv=True` to the
+tensor-core planner gave −14.250428. Using CUDA cores instead of tensor
+cores with normal planning gave −15.062646. [FlashInfer #5107](https://github.com/flashinfer-ai/flashinfer/issues/5107)
+describes how rounding partial results can affect split attention. Our
+results also depend on batch shape, which changes the projection GEMMs too.
+Disabling the split alone did not recover the HF score.
+
 Reproduce the comparison in a fresh output directory. The last comparison
 returns a failing status for the experimental path.
 
@@ -244,16 +255,71 @@ python tests/hf_decode.py
 |---:|---|---:|---:|
 | 2,048 | Automatic kernel selection | -0.895382 | 220 |
 | 8,192 | Automatic kernel selection | -2.416034 | 5561 |
+| 2,048 | Math kernel at step 377, layer 15 only | -8.069941 | 5561 |
 | 2,048 | Math kernel at step 377 only | -2.277681 | 5561 |
 | 2,048 | Math kernel from step 1 | -16.437651 | 5561 |
 
-Changing attention on the last step alone changes the top prediction.
-Changing it throughout decode moves the score by **15.542269 nats** with
-the same prefill. [PyTorch documents](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.scaled_dot_product_attention.html)
-how fused operations can change the result across SDPA backends. This
-experiment establishes sensitivity at this token. It cannot rank the
-accuracy of the kernels or establish a Transformers bug. The original
-comparison still uses automatic SDPA and the same 0.20-nat limit.
+**How a small rounding change becomes a large score change.** The layer 15
+run copies the cache just before step 377. All previous tokens, K/V and
+recurrent matrices are identical. On the same queries, keys and values at
+this layer, we also computed attention in FP64 and rounded once to BF16.
+Of 6,144 output elements, 374 differed from that reference under automatic
+SDPA and one differed under math SDPA. Changing only this attention output
+flipped the final prediction after the remaining 48 layers. Even replacing
+just head 11 moved the space to −4.886489. Accumulated cache drift is
+unnecessary to produce the flip.
+
+[PyTorch documents](https://docs.pytorch.org/docs/2.9/generated/torch.nn.functional.scaled_dot_product_attention.html)
+how fused kernels and math SDPA round differently. For example, the
+[FlashAttention kernel](https://github.com/Dao-AILab/flash-attention/blob/979702c87a8713a8e0a5e9fee122b90d2ef13be5/csrc/flash_attn/src/flash_fwd_kernel.h#L916-L927)
+casts attention weights before multiplying by V. Math SDPA keeps FP32
+intermediates. Switching throughout decode moved the score by **15.542269
+nats** inside Transformers. Nano with the same math kernel reproduced all
+469 scores tested through step 468 to six decimals. This establishes a
+numerical mechanism for the spike. It does not identify a Transformers defect
+or assign every difference between packages to a single operation.
+
+### Checking the decoder in FP32
+
+Use BF16 for normal inference. To investigate a discrepancy, ask whether
+two independent ways of computing the same scores converge at higher
+precision. [This check](../../tests/precision.py) uses the original BF16
+checkpoint and the same 4K and 8K token histories.
+
+* Transformers computes the whole sequence at once with causal math SDPA
+  and its PyTorch chunkwise delta rule. It has no decode cache.
+* Nano processes 2,048-token chunks, then 512 cached steps per prompt,
+  using eager SDPA and the explicit [delta rule](../../python/nanosgl/gdn.py).
+  The decoder uses FP32 activations, convolution history, KV and logits.
+  Each block's weights expand to FP32 only while it runs. This fits the
+  96 GB card but makes generation slower. The vision encoder stays BF16.
+
+The [saved scores](qwen3.8-27b/fp32.json) cover all 1,024 cached steps,
+including all five BF16 misses. The largest absolute difference between
+the six-decimal scores was **0.001037 nats**. Here are the same five
+positions from the [SGLang comparison](#independent-sglang-decode-check).
+
+| Prompt tokens | Cached step | HF FP32 | Nano FP32 |
+|---:|---:|---:|---:|
+| 4,096 | 204 | -0.134892 | -0.134928 |
+| 4,096 | 512 | -38.566563 | -38.566200 |
+| 8,192 | 377 | -11.780136 | -11.779584 |
+| 8,192 | 378 | -0.373670 | -0.373615 |
+| 8,192 | 468 | -1.242208 | -1.241171 |
+
+At step 377 the higher-precision calculations agree closely with each
+other and sit between the two BF16 scores. Repeating HF with the sequential
+delta rule and math attention computed in query tiles also put the space
+at −11.780075. The reference measures fixed-history text scores. It makes
+no claim about free generation or FP32 SGLang.
+
+```bash
+python tests/precision.py --out "$(mktemp -d)/fp32.json"
+python -m nanosgl --model Qwen/Qwen3.8-27B --shell --no-thinking --fp32-decoder
+```
+
+For the Python API use `LLM("Qwen/Qwen3.8-27B", fp32_decoder=True)`. Leave
+CUDA graphs disabled in this mode.
 
 ### Independent SGLang decode check
 

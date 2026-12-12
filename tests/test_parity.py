@@ -850,10 +850,15 @@ def check_default_replays(reports):
     """The primary comparison uses whole prompts in HF. Score zero belongs to prefill."""
     defaults, sglang = reports.pop("defaults"), reports.pop("sglang-decode")
     assert defaults["dtype"] == "torch.bfloat16" and not defaults.get("nano_options")
+    whole = reports.pop("nano-8192")
+    assert whole["nano_options"] == {"max_extend_tokens": 8192}
     guide = (parity.REPORTS / "README.md").read_text()
     outliers = []
     for key in ("hf", "hf-long"):
         ref = reports[key]
+        # The candidate changes its prefill budget. The reference must stay identical.
+        assert whole[key]["manifest_sha256"] == ref["manifest_sha256"]
+        assert whole[key]["nanosgl"] == whole[key]["hf"] == defaults[key]["hf"]
         rows = parity.continuation_scores(ref, defaults[key], sglang[key])
         for prompt, targets, scores in zip(ref["prompts"], ref["continuations"], rows, strict=True):
             for step, (hf, nano, sg) in enumerate(scores[1:], start=1):

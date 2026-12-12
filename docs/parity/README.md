@@ -51,7 +51,17 @@ column uses the [configured replay](#independent-sglang-decode-check).
 ```bash
 out=$(mktemp -d)
 python tests/defaults.py --out "$out/defaults.json"
+python tests/defaults.py --nano-max-extend-tokens 8192 --out "$out/nano-8192.json"
 ```
+
+**Change only Nano's prefill budget.** With 2,048 tokens, three of the
+512 cached steps on the 8K prompt exceeded 0.20 nats. With 8,192, all
+nine prompts fit in a single prefill apiece. [Nano and HF](qwen3.8-27b/nano-8192.json)
+then agreed to six decimals on all 1,241 cached scores. CI checks that the
+HF scores are identical across both files. The CLI equivalent is
+`--max-prefill-length 8192` and the Python option is `max_extend_tokens=8192`.
+Larger batches require more working memory. Longer prompts and concurrent
+requests can still change how the scheduler splits the work.
 
 The remaining experiments change a setting to isolate its effect. The old
 2,048-token HF long replay and the visual comparisons are **matched-schedule

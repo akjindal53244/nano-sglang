@@ -153,6 +153,11 @@ histories. FP32 is a separate precision experiment.
 
 \* SGLang FP32 was untested. All three BF16 “No” entries are measured failures.
 
+**Changing only Nano.** With `--max-prefill-length 8192`, each prompt fit
+in one prefill. [All 1,241 cached BF16 scores](docs/parity/README.md#default-bf16-reference)
+then matched the same Transformers reference to six decimals. This was
+tested one request at a time on prompts up to 8,192 tokens.
+
 ### Measured scores
 
 The first table compares BF16 cached text scores with **whole-prompt

@@ -552,8 +552,8 @@ def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch, 
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("length", [2048, 17])
-def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length):
+@pytest.mark.parametrize("length,padding", [(2048, 0), (17, 0), (61, 1987), (1, 2047)])
+def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length, padding):
     """Compare a full second chunk to whole-prompt FlashAttention and a short tail to masked SDPA."""
     from nanosgl.attention import SDPABackend
     from torch.nn import functional as F
@@ -576,11 +576,12 @@ def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length):
     req = Request(1, [0] * total, SamplingParams(), table_idx=0, cached_len=2048)
     batch = Batch([req], "prefill")
     batch.positions = batch.out_loc = slots[2048:]
+    batch.prefill_padding = padding
     backend.prepare_metadata(batch)
 
     query, keys, values = (x[None].transpose(1, 2) for x in (q, k, v))
     # On small GPU partitions even one query block per head fills the device.
-    if length == 2048 or shape.num_qo_heads >= backend.min_flash_blocks:
+    if length + padding == 2048 or shape.num_qo_heads >= backend.min_flash_blocks:
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
             expected = F.scaled_dot_product_attention(
                 query, keys, values, is_causal=True, enable_gqa=True

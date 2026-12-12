@@ -168,6 +168,23 @@ def test_chunked_prefill_splits_the_prompt_and_keeps_one_row(scheduler):
     assert_everything_is_released(scheduler)
 
 
+def test_hybrid_prefill_keeps_chunk_boundaries_independent_of_neighbours(scheduler):
+    """Two short prompts share a batch. A long one keeps its own 5 + 1 split."""
+    object.__setattr__(scheduler.config, "attention_backend", "sdpa")
+    object.__setattr__(scheduler.config, "max_extend_tokens", 5)
+    for uid, length in enumerate([2, 1, 6, 2]):
+        scheduler.submit(uid, [uid] * length, SamplingParams(max_tokens=1))
+    for widths, padding in [([2, 1], 0), ([5], 0), ([1], 4), ([2], 0)]:
+        batch = scheduler._prefill_batch()
+        assert [r.num_new_tokens for r in batch.reqs] == widths
+        assert batch.prefill_padding == padding
+        for req in batch.reqs:
+            forward(scheduler, req)
+            if not req.is_prefill_chunk:
+                scheduler._free_request(req)
+    assert_everything_is_released(scheduler)
+
+
 def test_matching_prefix_is_locked_and_mapped_before_the_row_is_used(scheduler):
     """Admission locks a cached prefix and copies its slots into the row: one token is computed."""
     ids = torch.tensor([1, 2, 3, 4], dtype=torch.int32)

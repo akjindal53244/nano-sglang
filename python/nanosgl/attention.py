@@ -102,6 +102,7 @@ class SDPABackend:
         start = 0
         for req, indices in zip(batch.reqs, batch.attn_metadata, strict=True):
             end = start + req.num_new_tokens
+            query = heads(q[start:end])
             mask = None
             expand = q.dtype == torch.float32
             if indices is None:
@@ -113,11 +114,15 @@ class SDPABackend:
                 )
                 # Queries are the last rows of the full causal triangle.
                 # With 2 cached tokens and 2 new ones the rows are 1110, 1111.
-                if req.num_new_tokens > 1:
-                    blocks = q.size(1) * div_ceil(req.num_new_tokens, 64)
+                rows = req.num_new_tokens + batch.prefill_padding
+                if rows > 1:
+                    blocks = q.size(1) * div_ceil(rows, 64)
                     if q.dtype == torch.bfloat16 and blocks >= self.min_flash_blocks:
-                        # Keep the same FlashAttention reduction as a whole prompt.
-                        mask = causal_lower_right(req.num_new_tokens, req.scheduled_len)
+                        # Pad on the left so the real queries stay on the last
+                        # causal rows. No extra keys or values enter attention.
+                        if batch.prefill_padding:
+                            query = F.pad(query, (0, 0, batch.prefill_padding, 0))
+                        mask = causal_lower_right(rows, req.scheduled_len)
                     else:
                         positions = torch.arange(req.scheduled_len, device=q.device)
                         mask = positions <= batch.positions[start:end, None]
@@ -126,14 +131,14 @@ class SDPABackend:
                 keys = keys.repeat_interleave(self.groups, dim=1)
                 values = values.repeat_interleave(self.groups, dim=1)
             output = F.scaled_dot_product_attention(
-                heads(q[start:end]),
+                query,
                 keys,
                 values,
                 attn_mask=mask,
                 is_causal=indices is None,
                 enable_gqa=not expand,
             )
-            outputs.append(output[0].transpose(0, 1))
+            outputs.append(output[0, :, -req.num_new_tokens :].transpose(0, 1))
             start = end
         return torch.cat(outputs)
 

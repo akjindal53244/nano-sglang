@@ -213,21 +213,33 @@ class Scheduler:
         admitted. The budget may cut a prompt: the rest follows as a later chunk.
         """
         budget = self.config.max_extend_tokens
+        hybrid = self.config.attention_backend.startswith("sdpa") and not self.config.fp32_decoder
         reserved = sum(
             self._future_kv_tokens(r.cached_len, r.max_total_len - 1) for r in self.running
         )
         scheduled = []
         for request in self.pending:
+            # Keep a long hybrid prompt's chunk boundaries independent of its
+            # neighbours. Short prompts that fit still share the same batch.
+            if hybrid and scheduled and request.prompt_len > budget:
+                break
             if budget == 0 or (request.table_idx < 0 and not self._admit(request, reserved)):
                 break
             reserved += self._future_kv_tokens(request.cached_len, request.max_total_len - 1)
             request.scheduled_len = min(request.cached_len + budget, request.prompt_len)
             budget -= request.num_new_tokens
             scheduled.append(request)
+            if hybrid and request.cached_len:
+                break
         # An unfinished prompt keeps its place at the front of the queue.
         chunks = [r for r in scheduled if r.is_prefill_chunk]
         self.pending = chunks + self.pending[len(scheduled) :]
-        return Batch(scheduled, "prefill") if scheduled else None
+        if not scheduled:
+            return None
+        batch = Batch(scheduled, "prefill")
+        if hybrid and scheduled[0].cached_len:
+            batch.prefill_padding = budget
+        return batch
 
     def _admit(self, request: Request, reserved: int) -> bool:
         """Give a new request a row and its cached prefix, if its KV budget fits."""

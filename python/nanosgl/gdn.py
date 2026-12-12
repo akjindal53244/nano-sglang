@@ -120,6 +120,10 @@ class GatedDeltaNet(nn.Module):
             state,
             batch.linear_metadata,
         )
+        # The recurrence visits only the real token slices. Restore the
+        # projection width without ever advancing the state for padding.
+        if len(y) < len(x):
+            y = F.pad(y, (0, 0, 0, 0, 0, len(x) - len(y)))
         z = self.in_proj_z(x).view_as(y)
         return self.out_proj(self.norm(y, z).flatten(1))
 

@@ -301,6 +301,10 @@ def test_tiny_logits_match_transformers_across_chunks_and_decode(
         req.scheduled_len = stop
         batch = Batch([req], "prefill" if start < len(prompt_ids) else "decode")
         scheduler._prepare_batch(batch)
+        if batch.is_prefill and start and not stream_weights:
+            # Include a one-token tail. Extra projection rows must never enter
+            # the K/V cache, convolution history or recurrent matrix.
+            batch.prefill_padding = 7
         if batch.is_decode:
             assert req.media is None and not req.visual_features
             batch.input_ids = ids[start:stop]

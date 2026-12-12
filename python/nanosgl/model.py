@@ -439,10 +439,13 @@ class RotaryAttention(nn.Module):
         """x [T, H] -> [T, H]: project, rotate Q and K, then attend over each request's prefix."""
         if self.gated:
             q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+            if batch.prefill_padding:
+                # Only real rows have positions and destinations in the KV pool.
+                q, k, v = (t[: -batch.prefill_padding] for t in (q, k, v))
             # [Q0, gate0, Q1, gate1, ...]. Only Q and K are normalized and rotated.
-            q, gate = q.view(len(x), self.num_q_heads, 2, self.head_dim).unbind(2)
-            q = self.q_norm(q.contiguous().view(-1, self.head_dim)).view(len(x), -1)
-            k = self.k_norm(k.contiguous().view(-1, self.head_dim)).view(len(x), -1)
+            q, gate = q.view(-1, self.num_q_heads, 2, self.head_dim).unbind(2)
+            q = self.q_norm(q.contiguous().view(-1, self.head_dim)).view(len(q), -1)
+            k = self.k_norm(k.contiguous().view(-1, self.head_dim)).view(len(k), -1)
         else:
             sizes = [self.query_rows, self.kv_rows, self.kv_rows]
             q, k, v = self.qkv_proj(x).split(sizes, dim=-1)
@@ -456,6 +459,8 @@ class RotaryAttention(nn.Module):
         output = backend.forward(q, k, v, self.layer_id, batch)  # [T, q_heads, head_dim]
         if self.gated:
             output = output * gate.sigmoid()
+            if batch.prefill_padding:
+                output = F.pad(output, (0, 0, 0, 0, 0, batch.prefill_padding))
         return self.o_proj(output.flatten(1))  # [T, H]
 
 
@@ -601,6 +606,13 @@ class DecoderModel(nn.Module):
             residual = torch.empty_like(x)
             torch.distributed.recv(x, rank - 1)
             torch.distributed.recv(residual, rank - 1)
+        # A shorter matrix can select a different BF16 reduction. Keep the
+        # projection shape fixed, while KV and recurrent state see real rows only.
+        pad = batch.prefill_padding
+        if pad:
+            x = F.pad(x, (0, 0, 0, pad))
+            if residual is not None:
+                residual = F.pad(residual, (0, 0, 0, pad))
         for layer in self.layers:
             if self.fp32_decoder:
                 # A full FP32 copy of 27B weights exceeds 96 GB. Substitute
@@ -612,6 +624,8 @@ class DecoderModel(nn.Module):
                 del params
             else:
                 x, residual = layer(x, residual, batch, backend, rope)
+        if pad:
+            x, residual = x[:-pad], residual[:-pad]
         if rank < last:
             torch.distributed.send(x, rank + 1)
             torch.distributed.send(residual, rank + 1)

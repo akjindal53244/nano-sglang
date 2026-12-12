@@ -125,7 +125,7 @@ class LinearMetadata:
 
 @dataclass
 class Batch:
-    """Ragged tokens flattened across requests, with padding only for decode graphs.
+    """Ragged tokens flattened across requests. Decode graphs can add dummy requests.
 
     input_ids/positions/out_loc have one entry per newly processed token.
     ``positions`` are logical sequence offsets; ``out_loc`` are physical KV
@@ -143,6 +143,8 @@ class Batch:
     positions: torch.Tensor = field(init=False)
     # The KV cache always counts tokens. M-RoPE counts time, rows and columns.
     rotary_positions: torch.Tensor | None = field(init=False, default=None)
+    # Extra rows for BF16 projections on a short final chunk. They own no cache slots.
+    prefill_padding: int = field(init=False, default=0)
     last_token_indices: torch.Tensor = field(init=False)  # Prefill rows selected for logits.
     out_loc: torch.Tensor = field(init=False)
     padded_reqs: list[Request] = field(init=False)

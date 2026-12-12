@@ -18,6 +18,7 @@ from nanosgl.server import (
     ChatCompletionRequest,
     Frontend,
     IncrementalDecoder,
+    PromptEncoder,
     _receive,
     create_app,
     launch_server,
@@ -202,9 +203,64 @@ def test_chat_options_and_assistant_reasoning_reach_the_template(monkeypatch):
     ],
 )
 def test_invalid_chat_options_and_media_never_reach_the_scheduler(monkeypatch, body):
-    """Reject media instead of silently treating a multimodal request as plain text."""
+    """Reject unsupported options and malformed messages before submitting a request."""
     frontend = make_frontend(monkeypatch, (5, "length"))
     assert post(create_app(frontend), **body)[0] in (400, 422)
+    assert not frontend.requests.sent
+
+
+def test_structured_text_uses_the_existing_template(monkeypatch):
+    """Text blocks work on a text-only checkpoint and preserve their exact spacing."""
+    template = Mock(return_value=[42])
+    tokenizer = fake_tokenizer(apply_chat_template=template)
+    frontend = make_frontend(monkeypatch, (5, "length"), tokenizer=tokenizer)
+    parts = [{"type": "text", "text": s} for s in ("describe ", "this")]
+    assert post(create_app(frontend), messages=[{"role": "user", "content": parts}])[0] == 200
+    assert template.call_args.args[0] == [{"role": "user", "content": "describe this"}]
+    assert frontend.requests.sent[0][1] == [42]
+
+
+def test_http_forwards_the_prepared_prompt_for_stream_and_whole_reply(monkeypatch):
+    """Preserve media order and thinking options through both HTTP response modes."""
+    frontend = make_frontend(monkeypatch, (5, "length"))
+    app = create_app(frontend)
+    processor = frontend.encoder.media = Mock()
+    blocks = [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}},
+        {"type": "text", "text": "Does the clip match?"},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,Yg=="}},
+    ]
+    messages = [{"role": "user", "content": blocks}]
+    for stream in (False, True):
+        status, body = post(app, messages=messages, stream=stream, enable_thinking=False)
+        assert status == 200 and b"<5>" in body
+        assert processor.prepare.call_args.args == (messages,)
+        assert processor.prepare.call_args.kwargs["enable_thinking"] is False
+        assert frontend.requests.sent[-1][1] is processor.prepare.return_value
+    # A corrupt video must fail before SSE sends HTTP 200 and starts its first event.
+    processor.prepare.side_effect = ValueError("invalid MP4")
+    assert post(app, messages=messages, stream=True)[0] == 400
+    assert len(frontend.requests.sent) == 2
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "image_url", "image_url": {"url": "file:///tmp/photo.jpg"}},
+        {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
+        {"type": "image_url", "image_url": {"url": "data:video/mp4;base64,YQ=="}},
+        {"type": "image", "image": "photo.jpg"},
+        {"type": "text", "text": "hi", "image": "photo.jpg"},
+        {"type": "video_url", "image_url": {"url": "data:image/png;base64,YQ=="}},
+    ],
+)
+def test_http_never_passes_file_or_network_references_to_the_processor(monkeypatch, block):
+    """HTTP accepts only explicitly typed inline media, unlike the local shell."""
+    frontend = make_frontend(monkeypatch)
+    frontend.encoder.media = Mock()
+    status, _ = post(create_app(frontend), messages=[{"role": "user", "content": [block]}])
+    assert status == 422
+    frontend.encoder.media.prepare.assert_not_called()
     assert not frontend.requests.sent
 
 
@@ -558,6 +614,51 @@ def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch):
     assert history[1] == {"role": "assistant", "content": "answer", "reasoning_content": "note"}
     assert options["reasoning_effort"] == "medium" and options["preserve_thinking"] is False
     assert "enable_thinking" not in options
+
+
+def test_shell_attachments_are_local_and_follow_the_conversation(monkeypatch, capsys):
+    """Failed attachments are forgotten, successful ones stay until /reset."""
+    typed = iter(
+        [
+            "/video",
+            "/image missing.jpg what?",
+            "/video a.mp4 what color?",
+            "again",
+            "/reset",
+            "hi",
+            "/exit",
+        ]
+    )
+    monkeypatch.setattr("builtins.input", lambda prompt: next(typed))
+    monkeypatch.setattr("nanosgl.server.load_tokenizer", lambda path: fake_tokenizer())
+    prepared = SimpleNamespace(input_ids=[42])
+    histories = []
+
+    def prepare(messages, **options):
+        """Record history before the shell appends new messages."""
+        histories.append(list(messages))
+        if len(histories) == 1:
+            raise ValueError("bad image")
+        assert options["enable_thinking"] is False
+        return prepared
+
+    monkeypatch.setattr(PromptEncoder, "media", SimpleNamespace(prepare=prepare))
+    requests = Mock()
+    replies = Mock(recv=lambda: [Output(0, 5, "length")])
+    shell(Config("model", shell=True, enable_thinking=False), requests, replies, workers=[])
+    out = capsys.readouterr().out
+    assert "Usage" in out and "bad image" in out
+    assert histories[1] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "video", "video": "a.mp4"},
+                {"type": "text", "text": "what color?"},
+            ],
+        }
+    ]
+    assert histories[2][0] == histories[1][0] and len(histories[2]) == 3
+    assert [c.args[0][1] for c in requests.put.call_args_list] == [prepared, prepared, [0]]
 
 
 def test_waiting_for_a_reply_ends_when_a_scheduler_has_died(monkeypatch):

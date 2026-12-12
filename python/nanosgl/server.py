@@ -4,11 +4,11 @@ Two kinds of process, joined by a queue and a pipe:
 
     client <-> frontend (tokenize, detokenize) <-> scheduler, rank 0 <-> other ranks
 
-The frontend is this process. It turns chat messages into token IDs, and sampled
-tokens back into text. Each GPU rank runs one Scheduler in its own process. Python
-runs one thread at a time, so text work in the scheduler's process would slow its loop.
+The frontend is this process. It prepares token IDs and any image or video
+patches on the CPU, then turns sampled tokens back into text. Each GPU rank runs
+one Scheduler in its own process.
 
-Down the queue go (uid, input_ids, sampling_params) to start a request,
+Down the queue go (uid, prompt, sampling_params) to start a request,
 (uid, None, None) to abort it, and None to stop the schedulers. Up the pipe come
 lists of core.Output, one list per step. The queue is what keeps the two from
 waiting on each other: its put returns at once, so the frontend goes on reading
@@ -38,42 +38,12 @@ from fastapi.responses import StreamingResponse
 from nanosgl.config import Config, parse_args
 from nanosgl.core import Output, SamplingParams
 from nanosgl.distributed import DistributedInfo
+from nanosgl.media import MediaPrompt, PromptEncoder
+from nanosgl.media import tokenize as tokenize
 from nanosgl.utils import download_hf_weight, init_logger, load_tokenizer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = init_logger(__name__)
-
-
-def tokenize(
-    tokenizer,
-    prompt: str | list[dict[str, str]],
-    *,
-    enable_thinking: bool | None = None,
-    reasoning_effort: str | None = None,
-    preserve_thinking: bool | None = None,
-) -> list[int]:
-    """Encode raw text as given. Let the chat template supply all omitted defaults."""
-    options = {
-        "enable_thinking": enable_thinking,
-        "reasoning_effort": reasoning_effort,
-        "preserve_thinking": preserve_thinking,
-    }
-    # Jinja distinguishes an omitted option from None. Qwen rejects an explicit
-    # reasoning_effort=None, and enable_thinking=False must survive the filter.
-    options = {key: value for key, value in options.items() if value is not None}
-    if isinstance(prompt, str):
-        if options:
-            raise ValueError("Thinking options require chat messages")
-        return tokenizer.encode(prompt)
-    if enable_thinking is False and reasoning_effort is not None:
-        raise ValueError("Cannot set reasoning_effort with thinking disabled")
-    # Chat templates already insert special tokens. Tokenizing the rendered
-    # string again with add_special_tokens=True can duplicate BOS tokens.
-    return list(
-        tokenizer.apply_chat_template(
-            prompt, tokenize=True, add_generation_prompt=True, return_dict=False, **options
-        )
-    )
 
 
 class IncrementalDecoder:
@@ -113,20 +83,16 @@ class Frontend:
         """Keep the queue to the schedulers and the pipe from them, and load the tokenizer."""
         self.config, self.requests, self.replies, self.workers = config, requests, replies, workers
         self.tokenizer = load_tokenizer(config.model_path)
+        self.encoder = PromptEncoder(config.model_path, self.tokenizer)
         self.pending: dict[int, asyncio.Queue[Output]] = {}  # uid -> its client's outputs
         self.uids = itertools.count()
         self.tokenizing = asyncio.Lock()
 
-    async def tokenize(self, prompt: str | list[dict[str, str]], **options) -> list[int]:
-        """Tokenize one prompt per turn of the event loop.
-
-        Tokenizing a long prompt takes milliseconds, and the loop runs nothing else
-        meanwhile. A burst tokenized back to back would hold up every running stream,
-        and its own requests would reach the scheduler only after the last one.
-        """
+    async def tokenize(self, prompt: str | list[dict], **options) -> list[int] | MediaPrompt:
+        """Prepare one prompt at a time while the event loop keeps serving other streams."""
         async with self.tokenizing:
-            await asyncio.sleep(0)  # The loop now runs what became ready meanwhile.
-            return tokenize(self.tokenizer, prompt, **options)
+            await asyncio.sleep(0)  # Submit the previous request before preparing the next.
+            return await asyncio.to_thread(self.encoder.encode, prompt, **options)
 
     def receive(self) -> None:
         """Called by the event loop whenever the scheduler has sent a step's outputs."""
@@ -139,10 +105,10 @@ class Frontend:
             if output.uid in self.pending:  # Otherwise its client has left.
                 self.pending[output.uid].put_nowait(output)
 
-    async def generate(self, uid: int, input_ids: list[int], params: SamplingParams):
+    async def generate(self, uid: int, prompt: list[int] | MediaPrompt, params: SamplingParams):
         """Yield (text delta, finish reason) until the request ends. Abort it if the caller leaves."""
         self.pending[uid] = outputs = asyncio.Queue()
-        self.requests.put((uid, input_ids, params))
+        self.requests.put((uid, prompt, params))
         decoder, ended = IncrementalDecoder(self.tokenizer), False
         try:
             while not ended:
@@ -166,17 +132,41 @@ class Frontend:
         os._exit(1)
 
 
+class ContentPart(BaseModel):
+    """HTTP accepts inline data only. Local paths belong to trusted offline clients."""
+
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["text", "image_url", "video_url"]
+    text: str | None = None
+    image_url: dict[str, str] | None = None
+    video_url: dict[str, str] | None = None
+
+    @model_validator(mode="after")
+    def check_payload(self):
+        """Each block has exactly one payload, named by its type."""
+        content = getattr(self, self.type)
+        if self.model_fields_set != {"type", self.type} or content is None:
+            raise ValueError("Content block must contain only type and its matching payload")
+        if self.type != "text":
+            kind = self.type.removesuffix("_url")
+            if set(content) != {"url"} or not content["url"].startswith(f"data:{kind}/"):
+                raise ValueError(f"Use an inline {kind} data URI in {self.type}.url")
+        return self
+
+
 class ChatMessage(BaseModel):
-    """A text-only turn. Assistant history can carry its reasoning separately."""
+    """A chat turn. Only user turns may attach media or provide structured content."""
 
     model_config = ConfigDict(extra="forbid")
     role: Literal["system", "user", "assistant"]
-    content: str
+    content: str | list[ContentPart]
     reasoning_content: str | None = None
 
     @model_validator(mode="after")
-    def check_reasoning(self):
-        """Qwen only reads reasoning_content on previous assistant turns."""
+    def check_content(self):
+        """Validate the role before handing the conversation to the template."""
+        if isinstance(self.content, list) and (self.role != "user" or not self.content):
+            raise ValueError("Content blocks require a nonempty user turn")
         if self.role != "assistant" and self.reasoning_content is not None:
             raise ValueError("Only assistant messages can include reasoning_content")
         return self
@@ -308,7 +298,7 @@ def create_app(frontend: Frontend) -> FastAPI:
         if request.messages:
             prompt = [msg.model_dump(exclude_none=True) for msg in request.messages]
         try:
-            input_ids = await frontend.tokenize(
+            prepared = await frontend.tokenize(
                 prompt,
                 enable_thinking=request.enable_thinking,
                 reasoning_effort=request.reasoning_effort,
@@ -324,7 +314,7 @@ def create_app(frontend: Frontend) -> FastAPI:
             request.max_tokens,
         )
         uid = next(frontend.uids)
-        stream = frontend.generate(uid, input_ids, params)
+        stream = frontend.generate(uid, prepared, params)
         if request.stream:
             return StreamingResponse(_sse(stream, uid, model), media_type="text/event-stream")
         try:
@@ -357,10 +347,11 @@ def next_reply(replies, workers: list):
 
 
 def shell(config: Config, requests, replies, workers: list) -> None:
-    """One conversation in the terminal. /reset clears it; /exit or Ctrl-D leaves."""
+    """Attach a file with /image PATH QUESTION or /video PATH QUESTION. /reset clears history."""
     import readline  # noqa: F401  Line editing and history for input().
 
     tokenizer = load_tokenizer(config.model_path)
+    encoder = PromptEncoder(config.model_path, tokenizer)
     # The temperature that Qwen3 and Llama 3.2 suggest; one conversation can afford long replies.
     params = SamplingParams(temperature=0.6, max_tokens=2048)
     history = []
@@ -376,15 +367,30 @@ def shell(config: Config, requests, replies, workers: list) -> None:
             continue
         if not text:
             continue
-        history.append({"role": "user", "content": text})
-        input_ids = tokenize(
-            tokenizer,
-            history,
-            enable_thinking=config.enable_thinking,
-            reasoning_effort=config.reasoning_effort,
-            preserve_thinking=config.preserve_thinking,
-        )
-        requests.put((uid, input_ids, params))
+        command, *args = text.split(maxsplit=2)
+        content = text
+        if command in ("/image", "/video"):
+            if len(args) != 2:
+                print(f"Usage: {command} PATH QUESTION")
+                continue
+            kind = command[1:]
+            content = [
+                {"type": kind, kind: os.path.expanduser(args[0])},
+                {"type": "text", "text": args[1]},
+            ]
+        history.append({"role": "user", "content": content})
+        try:
+            prepared = encoder.encode(
+                history,
+                enable_thinking=config.enable_thinking,
+                reasoning_effort=config.reasoning_effort,
+                preserve_thinking=config.preserve_thinking,
+            )
+        except (OSError, ValueError) as error:
+            print(f"Error: {error}")
+            history.pop()
+            continue
+        requests.put((uid, prepared, params))
         decoder, reply, output = IncrementalDecoder(tokenizer), "", None
         while output is None or not (output.finish_reason or output.error):
             (output,) = next_reply(replies, workers)  # One request: one output a step.
@@ -399,7 +405,8 @@ def shell(config: Config, requests, replies, workers: list) -> None:
             print()
             # Qwen prefilled the opening marker. Keep the two fields separate so
             # its template can preserve or discard past reasoning on the next turn.
-            if tokenizer.decode(input_ids[-2:]) == "<think>\n":
+            ids = prepared if isinstance(prepared, list) else prepared.input_ids
+            if tokenizer.decode(ids[-2:]) == "<think>\n":
                 reasoning, _, answer = reply.partition("</think>")
                 history.append(
                     {"role": "assistant", "content": answer, "reasoning_content": reasoning}
@@ -459,11 +466,11 @@ def run_scheduler(config: Config, requests, replies) -> None:
             if message is None:  # Every rank reads this at the same step, and stops.
                 scheduler.shutdown()
                 return
-            uid, input_ids, params = message
-            if input_ids is None:
+            uid, prompt, params = message
+            if prompt is None:
                 scheduler.abort(uid)
             else:
-                scheduler.submit(uid, input_ids, params)
+                scheduler.submit(uid, prompt, params)
         outputs = scheduler.step()
         if replies is not None and outputs:
             with suppress(BrokenPipeError):  # The frontend reads no more. Its stop comes next.

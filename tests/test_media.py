@@ -7,7 +7,9 @@ import av
 import pytest
 import torch
 from make_tiny_checkpoints import make_qwen3_5
-from nanosgl.media import MediaProcessor
+from nanosgl.core import SamplingParams
+from nanosgl.llm import LLM
+from nanosgl.media import MediaProcessor, MediaPrompt, PromptEncoder
 from PIL import Image
 
 
@@ -48,6 +50,28 @@ def test_grid_and_decode_offset(media):
     ]
     assert prompt.delta == -3
     assert prompt.positions[:, -1].tolist() == [len(prompt) - 4] * 3
+
+
+def test_offline_chat_prepares_the_whole_batch_before_submission(media):
+    """Keep media paired with its IDs, including when a text request shares the batch."""
+    from unittest.mock import Mock
+
+    llm = object.__new__(LLM)
+    llm.tokenizer = media.processor.tokenizer
+    llm.encoder = PromptEncoder("unused", llm.tokenizer)
+    llm.encoder.media = media
+    llm.scheduler = Mock(idle=True)
+    text = [{"role": "user", "content": "Hello"}]
+    image = chat({"type": "image", "image": Image.new("RGB", (96, 64), "red")})
+    params = SamplingParams(max_tokens=2)
+    with pytest.raises(ValueError):
+        llm.chat([text, chat({"type": "video", "video": []})], params)
+    llm.scheduler.submit.assert_not_called()
+    llm.chat([text, image], params, enable_thinking=False)
+    first, second = llm.scheduler.submit.call_args_list
+    assert isinstance(first.args[1], list)
+    assert isinstance(second.args[1], MediaPrompt)
+    assert second.args[1].delta == -3
 
 
 def test_multiple_images_and_video_match_hf(media):

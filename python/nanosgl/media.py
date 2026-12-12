@@ -1,4 +1,4 @@
-"""Prepare one visual chat on CPU. The scheduler moves only admitted media to the GPU.
+"""Encode text and visual chats on CPU. The scheduler moves only admitted media to the GPU.
 
 One image placeholder in a conversation expands to many token IDs. Its pixels
 are patches for the vision encoder. Its positions are coordinates for the
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from functools import cached_property
 from io import BytesIO
 from pathlib import Path
 
@@ -307,3 +308,63 @@ class MediaProcessor:
         from transformers import Qwen3_5Model
 
         return Qwen3_5Model.get_vision_position_ids(self, *args, **kwargs)
+
+
+def tokenize(
+    tokenizer,
+    prompt: str | list[dict[str, str]],
+    *,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool | None = None,
+) -> list[int]:
+    """Encode raw text as given. Let the chat template supply all omitted defaults."""
+    options = {
+        "enable_thinking": enable_thinking,
+        "reasoning_effort": reasoning_effort,
+        "preserve_thinking": preserve_thinking,
+    }
+    # Jinja distinguishes an omitted option from None. Qwen rejects an explicit
+    # reasoning_effort=None, and enable_thinking=False must survive the filter.
+    options = {key: value for key, value in options.items() if value is not None}
+    if isinstance(prompt, str):
+        if options:
+            raise ValueError("Thinking options require chat messages")
+        return tokenizer.encode(prompt)
+    if enable_thinking is False and reasoning_effort is not None:
+        raise ValueError("Cannot set reasoning_effort with thinking disabled")
+    # Chat templates already insert special tokens. Tokenizing the rendered
+    # string again with add_special_tokens=True can duplicate BOS tokens.
+    return list(
+        tokenizer.apply_chat_template(
+            prompt, tokenize=True, add_generation_prompt=True, return_dict=False, **options
+        )
+    )
+
+
+class PromptEncoder:
+    """Prepare one conversation the same way for offline generation, HTTP and the shell."""
+
+    def __init__(self, model_path: str, tokenizer):
+        """Use the same local snapshot for the tokenizer and its optional processor."""
+        self.model_path, self.tokenizer = model_path, tokenizer
+
+    @cached_property
+    def media(self):
+        """Text-only conversations never need to load the image and video processors."""
+        return MediaProcessor(self.model_path)
+
+    def encode(self, prompt: str | list[dict], **options) -> list[int] | MediaPrompt:
+        """Only the processor can expand a media block into the right number of tokens."""
+        if isinstance(prompt, str):
+            return tokenize(self.tokenizer, prompt, **options)
+        messages = []
+        for message in prompt:
+            content = message["content"]
+            if isinstance(content, list):
+                if any(part["type"] != "text" for part in content):
+                    return self.media.prepare(prompt, **options)
+                # A list of text blocks is also valid on a plain text checkpoint.
+                message = {**message, "content": "".join(part["text"] for part in content)}
+            messages.append(message)
+        return tokenize(self.tokenizer, messages, **options)

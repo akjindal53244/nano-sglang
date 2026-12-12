@@ -15,7 +15,8 @@
   ranks sharing it over loopback TCP. Real interconnects and memory limits per GPU
   are untested.
 
-- [ ] **Design Qwen3.8-27B support.** Its hybrid linear/full-attention decoder
-  needs recurrent state, new layer and weight mappings, output gates, partial
-  RoPE, and compatible configuration/tokenizer handling. Treat multimodal input
-  and prefix caching of recurrent state as explicit design work.
+- [ ] **Extend [Qwen3.8 text validation](docs/parity/README.md#qwen38-text-decoder).**
+  Compare longer fixed continuations and 4K to 8K prompts with independent
+  engines. Check shape-dependent BF16 drift before enabling more kernel fusions.
+  Measure long-prefix KV gathers during chunked prefill. Treat recurrent prefix
+  snapshots and vision input as separate milestones in the [plan](docs/qwen3.8-27b-plan.md).

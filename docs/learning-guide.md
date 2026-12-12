@@ -6,7 +6,7 @@ The [README](../README.md) contains installation and runnable examples.
 
 ## Reading order
 
-The package is flat: all 13 Python files live in `python/nanosgl/`. There are no
+All 14 Python files live in `python/nanosgl/`. There are no
 model registries, custom module frameworks, global batch contexts, message
 classes, or scheduler manager hierarchies. Each file owns one mechanism or a small
 group used together.
@@ -25,7 +25,8 @@ group used together.
 | 10 | [moe.py](../python/nanosgl/moe.py) | Routing, expert weights, the Triton grouped expert matmul, and the weighted sum |
 | 11 | [config.py](../python/nanosgl/config.py) | One runtime Config, normalized ModelConfig, CLI |
 | 12 | [utils.py](../python/nanosgl/utils.py) | Shape arithmetic, Hub loading, logging |
-| 13 | [__main__.py](../python/nanosgl/__main__.py) | CLI entry point |
+| 13 | [gdn.py](../python/nanosgl/gdn.py) | Gated DeltaNet, recurrent matrices, convolution history and slot ownership |
+| 14 | [__main__.py](../python/nanosgl/__main__.py) | CLI entry point |
 
 There is no native code. GPU collectives are `torch.distributed` calls on NCCL,
 embedding lookup is `F.embedding`, prefix comparison is numpy, and the KV write
@@ -39,9 +40,10 @@ versus about 4 µs for PyTorch indexing.
 of pre-norm decoder blocks, a final RMSNorm, and an LM head. `create_model` selects
 architecture options, sets eval mode, and disables gradients. Parameters are
 allocated on the GPU, then overwritten from the checkpoint. One FP32 RoPE table
-is shared by all layers.
+is shared by the full-attention layers.
 
-For T newly processed tokens and H hidden features:
+For T newly processed tokens and H hidden features, the baseline decoder runs
+the following steps.
 
 ```
 input_ids [T] -> embedding [T,H]
@@ -64,6 +66,7 @@ rewriting the block as separate additions and normalizations.
 | `LlamaForCausalLM` | Baseline: bias-free QKV, gated feed-forward |
 | `Qwen2ForCausalLM` | QKV biases |
 | `Qwen3ForCausalLM` | Per-head Q/K RMSNorm before RoPE |
+| `Qwen3_5ForConditionalGeneration` | Qwen3.8 text path with GDN and gated partial-rotary attention |
 | `Qwen3MoeForCausalLM` | Q/K norm plus routed experts |
 | `MistralForCausalLM` | Dense text decoder |
 | `Mistral3ForConditionalGeneration` | Text decoder under a multimodal checkpoint wrapper |
@@ -85,6 +88,98 @@ the rank's slice, rejects repeated slices, then checks that every parameter was
 filled. The total element count alone can miss an error. If gate and up need
 eight rows each, nine gate rows and seven up rows would still add up to sixteen.
 The ninth gate row would overlap the first up row and leave the last row unwritten.
+
+## Follow five tokens through Qwen3.8
+
+Start with a puzzle. Two clients send the same prompt. Can the second request
+skip the prompt if we saved every key and value from the first one?
+
+Look at `DecoderModel` in [model.py](../python/nanosgl/model.py). The checkpoint
+calls its decoder `qwen3_5_text`. In the 27B model each group of four blocks has
+three Gated DeltaNet (GDN) layers followed by one full-attention layer. All four
+have a dense feed-forward network. They differ in **what they remember**.
+
+| Global block | Operation | Address on one GPU | What grows with the prompt? |
+|---|---|---|---|
+| 0, 1, 2 | GDN | Recurrent layers 0, 1, 2 | Neither the matrix nor the three-token history grows |
+| 3 | Full attention | KV layer 0 | One key and value per token per KV head |
+| 4 | GDN | Recurrent layer 3 | The same fixed amount of storage per request |
+| 63 | Full attention | KV layer 15 | One more set of KV pages |
+
+A pipeline stage restarts each storage counter at zero. Try the four-layer
+fixture with two stages. The first stage owns blocks 0 and 1 and needs no KV
+storage. See [the stage test](../tests/test_qwen_model.py).
+
+### What does the matrix store?
+
+Read `delta_rule` in [gdn.py](../python/nanosgl/gdn.py) from the CPU loop up.
+Think of one value head. Its matrix has a row per key coordinate and a column
+per value coordinate. Shrink the previous matrix by the decay. Multiplying the
+key into it predicts a value. The update writes a fraction of the prediction
+error back along the key. The query reads the **updated** matrix.
+
+For example, use a two-coordinate key, one value coordinate and no decay.
+With a zero matrix, key `[1, 0]`, value `6` and beta `0.5`, the prediction is
+zero. The correction is three, so the matrix becomes a column containing
+`[3, 0]`. Repeat the same token. The prediction is now three, so the correction
+is only 1.5. A key `[0, 1]` still predicts zero. In the real model each key
+head supplies three consecutive value heads, each with its own matrix.
+
+On GPU, Flash Linear Attention (FLA) computes that update in chunks for prompts
+and one step at a time for cached decode. PyTorch handles the depthwise
+convolution. Only the indexed state copy needs a custom GDN kernel here.
+[The independent scalar test](../tests/test_gdn.py) uses unequal key and value
+widths so that a transposed matrix cannot accidentally pass.
+
+### When can the row be reused?
+
+Suppose `Scheduler._admit` assigns row 2 to prompt `A B C D E`, and the prefill
+budget is three. Follow `prepare_linear_metadata` in
+[engine.py](../python/nanosgl/engine.py). Each letter below stands for the
+current layer's raw projection of a token. The width-four convolution needs
+the three most recent projections before the current one.
+
+| Forward | Position IDs | KV after the call | Convolution history in row 2 | Matrix in row 2 | Sample |
+|---|---|---|---|---|---|
+| Prefill `A B C` | 0, 1, 2 | A through C | A B C | after C | Discard |
+| Prefill `D E` | 3, 4 | A through E | C D E | after E | Return F |
+| Decode `F` | 5 | A through F | D E F | after F | Return G |
+
+F has already been returned before it has a key, a value or a matrix update.
+The scheduler's `cached_len` counts processed inputs. Look for the distinction
+between scheduled and delivered tokens in the next sections.
+
+Graph replay can pad that last row to four requests. Slot IDs `[2, -1, -1, -1]`
+make three rows read zeros and write nothing. When a new owner gets row 2,
+its first prefill ignores both old states. The engine stream orders its writes
+after the previous owner's last update, even if that request was cancelled.
+
+Now return to the puzzle. Reusing KV through E would also require the exact
+history and matrix **after E** for every GDN layer. A matrix after F has
+already incorporated another token. V0 uses the naive cache and recomputes a
+shared prompt. At BF16, the 16 full layers need 64 KiB per token. The other
+48 layers together need about 146.8 MiB per active row, mostly FP32 matrices.
+
+### Where can the numbers diverge?
+
+Compare `RotaryAttention` and `GatedDeltaNet`. In full attention, each query
+head sits beside its sigmoid gate. Only the first 64 of 256 coordinates
+rotate. Text positions coincide on all three M-RoPE axes. The zero-centered
+norm adds one to its weight in FP32. GDN uses a plain scale and a SiLU output
+gate. The two gates are easy to confuse.
+
+Even equivalent formulas can round differently. V0 preserves the reference's
+separate Q, K and V matrix multiplications, BF16 beta and gated norm casts,
+and FP32 log decay and recurrent matrices. It uses PyTorch SDPA for prompt
+chunks and FlashInfer FA2 for paged decode. When a chunk resumes, query zero
+can attend through the first new token, so the causal mask aligns to the
+lower right of the query-by-key rectangle.
+
+For a hands-on check, run `python tests/parity.py run tiny-qwen3-5 --faults`.
+Predict which outputs change when the convolution history is cleared before
+decode. Prompt scores should survive. The next decode sees three missing
+inputs, and its changed matrix can affect every later step. See
+[the measured results](parity/README.md#qwen38-text-decoder).
 
 ## Trace one message to a response
 
@@ -165,7 +260,7 @@ process is alive; an idle one wakes once a second to do so.
 | Request field | Meaning |
 |---|---|
 | `prompt_len` | Full prompt length for the final prefill request |
-| `cached_len` | Logical prefix whose KV writes have been submitted |
+| `cached_len` | Logical prefix whose KV writes and any recurrent updates have been submitted |
 | `scheduled_len` | Logical input length at the next forward |
 | `num_new_tokens` | `scheduled_len - cached_len` |
 | `num_output_tokens` | Output IDs already appended to CPU history |
@@ -196,6 +291,7 @@ elaborate fairness policy or mixed prefill/decode batches.
 | `next_tokens` | Request row | Latest sampled token ID, the next decode's input |
 | `page_table` | Request row, logical position | Physical KV token slot |
 | KV pool | K/V, layer, page, token, local KV head, feature | K or V vector |
+| GDN pool | Linear layer, request row | Last three raw projections and one matrix per local value head |
 | `free_pages` | Free-page entry | Page-aligned physical token offset |
 | Radix tree | CPU token prefix | Reusable physical KV token slots |
 
@@ -204,7 +300,8 @@ contains slots `[4,5,6,7]`. Admission reserves **whole pages** through the futur
 KV length, not just the count of requested tokens. Otherwise many one-token
 requests can appear to fit while exhausting the actual page pool.
 
-The pool's size is decided last. After loading weights, `Engine` runs a prefill at
+The KV pool's size is decided last. After loading weights and allocating any
+recurrent state, `Engine` runs a prefill at
 least as large as any batch the scheduler can form, then samples from it, on a
 small temporary pool, and measures peak memory. That batch spreads the whole
 prefill budget over every request row: several short prompts can fill the budget
@@ -218,7 +315,7 @@ Reserving whole requests up front means no request is ever preempted.
 KV bytes per token on one rank are:
 
 ```
-2 * num_layers * local_kv_heads * head_dim * dtype.itemsize
+2 * local_full_attention_layers * local_kv_heads * head_dim * dtype.itemsize
 ```
 
 The factor two is K plus V. KV-head replication means increasing TP eventually
@@ -270,16 +367,19 @@ without a Python exception.
 
 Graphs reduce decode launch overhead. Capture uses fixed input, position, KV
 location, and logit addresses. Replay copies new values into those addresses.
-A batch of three can run a graph captured for four; a dummy row/page absorbs the
-extra work. Prefill and sampling remain outside the captured model forward.
+A batch of three can run a graph captured for four. A dummy row and page absorb
+the extra KV writes. A negative slot ID skips recurrent updates. Prefill and
+sampling remain outside the captured model forward.
 
 | `--attn` | Implementation in this checkout |
 |---|---|
-| `fi` | FlashInfer wrappers, explicit `fa2` kernel backend, both phases |
+| `fi` | FlashInfer FA2, with PyTorch SDPA for Qwen3.8 prefill |
 | `trtllm` | FlashInfer TRTLLM context and decode entry points |
 | `fi,trtllm` | FlashInfer prefill, TRTLLM decode |
 
-Auto selection checks every GPU assigned to a rank. All ranks must agree on
+Qwen3.8 selects `fi` on every rank. Its memory budget also reserves room to
+gather and expand a long prefix for SDPA. For the other decoders, auto
+selection checks every GPU assigned to a rank. All ranks must agree on
 the page size, so they use `trtllm` only if every active GPU supports the target
 architecture. Otherwise they use `fi`. RTX PRO 6000 Blackwell is SM120. The SM10x TRTLLM
 prefill path does not work there, but `fi,trtllm` does. TRTLLM requires allocator
@@ -387,8 +487,10 @@ benchmarking. A local snapshot path freezes weights/tokenizer/config together;
 a mutable model name alone does not.
 
 Matching a reference engine requires identical checkpoint files, input IDs, dtype,
-and sampling settings. [tests/parity.py](../tests/parity.py) compares this engine
-with SGLang. It freezes the Hub snapshot and records its revision, the package
+and sampling settings. [tests/parity.py](../tests/parity.py) uses
+[cached Transformers decode](parity/README.md#qwen38-text-decoder) for Qwen3.8.
+The following example uses SGLang for Qwen3. It freezes the Hub snapshot and
+records its revision, the package
 versions, GPU, dtype, prompts, and continuations. One command records a model's
 reports and rewrites the tables in the README and in [docs/parity](parity/README.md):
 

@@ -6,7 +6,7 @@ to GPU execution and back. This educational revamp builds on
 readability goals of [nanoGPT](https://github.com/karpathy/nanoGPT) and
 [nanochat](https://github.com/karpathy/nanochat).
 
-The package is **13 Python files, about 3,400 lines, and no native code**. The
+The package is **14 Python files with no native extensions of its own**. The
 transformer is an ordinary PyTorch `nn.Module`. One scheduler handles both offline
 and online inference. The optimizations remain visible: continuous batching,
 chunked prefill, paged KV storage, radix prefix reuse, CUDA graphs, CPU/GPU
@@ -18,6 +18,7 @@ overlap, tensor and pipeline parallelism, and routed experts.
 | [scheduler.py](python/nanosgl/scheduler.py) | Which requests run next: admission, prefill and decode batches, overlap |
 | [engine.py](python/nanosgl/engine.py) | One GPU: weights, KV sizing, CUDA graphs, the forward pass, sampling |
 | [model.py](python/nanosgl/model.py) | The transformer, RoPE, tensor-parallel layers, checkpoint loading |
+| [gdn.py](python/nanosgl/gdn.py) | How a recurrent matrix and convolution history summarize the prefix |
 | [attention.py](python/nanosgl/attention.py) | Attention kernels over paged KV |
 | [kvcache.py](python/nanosgl/kvcache.py) | KV storage, page allocation, the radix prefix cache |
 | [moe.py](python/nanosgl/moe.py) | Routed experts (Qwen3-MoE) |
@@ -45,9 +46,38 @@ Try `What is 2+2? /no_think`. Qwen3 otherwise may produce a long thinking trace.
 `/reset` clears the conversation; `/exit` closes the workers.
 
 This checkout is tested on **RTX PRO 6000 Blackwell (SM120)**. `--attn auto` selects
-FlashInfer for both phases there. Backend performance tuning remains in
+FlashInfer for both phases of the original decoders. The hybrid Qwen path below
+uses SDPA for prefill. Backend performance tuning remains in
 [TODO.md](TODO.md). [constraints.txt](constraints.txt) records the tested direct
 dependency versions; it is a reference environment, not a complete platform lock.
+
+## Qwen3.8-27B text inference
+
+Start with [five tokens through the hybrid decoder](docs/learning-guide.md#follow-five-tokens-through-qwen38).
+The example below uses one GPU and an 8,192-token KV pool. The BF16 text weights
+alone take about 50.1 GiB. The first launch downloads the full checkpoint.
+
+```bash
+python -m nanosgl --model Qwen/Qwen3.8-27B --shell --no-thinking \
+    --num-pages 8192 --max-seq-len-override 8192 --disable-overlap --cuda-graph-max-bs 0
+```
+
+For a smaller exercise, run `python tests/parity.py run tiny-qwen3-5 --faults`.
+It creates a four-layer model locally. CPU-only readers can run
+`python -m pytest tests/test_qwen_model.py tests/test_gdn.py`.
+
+Qwen3.8 defaults to 32 request rows, a 2,048-token prefill budget and the naive
+cache. The shell uses one row. Prefix reuse would need a matching snapshot of
+every recurrent layer.
+The `fi` adapter uses PyTorch SDPA during prefill and FlashInfer FA2 during
+decode. See the [parity results and chunk-size caveat](docs/parity/README.md#qwen38-text-decoder).
+
+Chat follows the checkpoint's thinking default. Use `--no-thinking` in the shell
+or `"enable_thinking": false` in an HTTP chat. With thinking enabled, choose
+`reasoning_effort` from `low`, `medium` or `xhigh`. Assistant history accepts
+`reasoning_content` and the template option `preserve_thinking`. Responses keep
+the model's generated text, including any reasoning markers. These options
+apply to chats. Raw prompts bypass the template.
 
 ## Follow a single request
 
@@ -174,7 +204,7 @@ the limits must reject. [docs/parity](docs/parity/README.md) has every run and t
 limits. To measure again, or to add a model (one entry in `MODELS`):
 
 ```bash
-python tests/parity.py run              # Every model; rewrites the tables.
+python tests/parity.py run              # Models in the earlier tables.
 python tests/parity.py run qwen3-0.6b   # One model.
 ```
 
@@ -188,11 +218,10 @@ Run `python -m nanosgl --help` for the CLI. Useful switches are `--attn`,
 `--page-size`, `--cache naive`, `--disable-overlap`, `--cuda-graph-max-bs 0`,
 `--max-prefill-length`, `--tp`, and `--pp`.
 
-The implemented decoder families are Llama, Qwen2/2.5, Qwen3, Qwen3-MoE, and the
-Mistral text decoder. The exact architecture table lives in `model.py`.
-Hybrid/recurrent attention, sliding-window attention, vision input, quantization,
-and speculative decoding are outside this implementation; a checkpoint with an
-active sliding window is rejected at load. Qwen3.8-27B support is follow-up work.
+The implemented decoder families are Llama, Qwen2/2.5, Qwen3, Qwen3-MoE,
+the Qwen3.5 architecture used by Qwen3.8-27B, and Mistral text decoders.
+See `model.py` for the architecture table. Active short sliding windows,
+vision input, quantization and speculative decoding remain unsupported.
 
 `--tp N` splits each layer across N ranks; `--pp N` splits the decoder into N stages
 of layers. They are alternatives, not a grid. With fewer GPUs than ranks, ranks
@@ -209,7 +238,7 @@ See [benchmark/README.md](benchmark/README.md) for workloads and timing definiti
 
 ## Todo
 
-1. **Model support.** Qwen3.8-27B (dense, multimodal) and Inkling-2-mini (MoE,
+1. **Model support.** Qwen3.8-27B vision input and Inkling-2-mini (MoE,
    multimodal, looped architecture).
 2. **A conceptual walkthrough of the code.** Short chapters in the style of a blog
    post. Each one teaches a concept, checks it with calculations, and connects it to

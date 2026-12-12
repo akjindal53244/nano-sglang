@@ -2,6 +2,29 @@
 
 Implementation and parity plan · 11 December 2026
 
+## What V0 implements
+
+Start with the [five-token walkthrough](learning-guide.md#follow-five-tokens-through-qwen38)
+and the [measured comparisons](parity/README.md#qwen38-text-decoder). The
+remaining sections preserve the original design and future experiments.
+Where they differ, these are the choices in the running engine.
+
+- Keep the existing model families. Load the BF16 text tower and give each
+  request its own FP32 recurrent matrices and BF16 convolution history. Use
+  the naive cache until exact-prefix snapshots are available.
+- Read the delta rule as a short CPU loop. Reuse PyTorch depthwise convolution
+  and FLA on GPU. The only new Triton kernel copies live rows while skipping
+  graph padding.
+- Follow the tested Transformers casts for beta and gated normalization.
+  Keep the full-attention Q, K and V weights packed but multiply separately.
+  Use PyTorch SDPA for prefill and FlashInfer FA2 for paged decode.
+- The eager and 2,048-token runs pass the dense limits on one RTX PRO 6000.
+  With 512-token chunks, matching the reference schedule matters. The reports
+  include the failed cross-schedule comparison. Longer contexts, independent
+  SGLang and vLLM runs, multi-GPU validation, vision and MTP remain open.
+
+## Original design
+
 Reviewed against [Nano-SGLang main at a59d2ea](https://github.com/akjindal53244/nano-sglang/tree/a59d2ea4ba46c5f2d0252afd1215ef471c0d6286) after PRs #1 and #2. Target hardware is one RTX PRO 6000 Blackwell, SM120, with 96 GB of nominal VRAM.
 
 **First release goal.** Serve the BF16 text decoder of [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) through `LLM.generate`, the shell and the HTTP endpoint. Prove the same next-token distributions and state transitions within documented tolerances for eager execution, chunked prefill, batched decode, CUDA graphs and scheduling overlap. Keep the reference calculations small enough to read and run in tests. Treat full-model parity as **unverified** until the reports below exist.
@@ -166,11 +189,11 @@ def gdn_step(q, k, v, z, a, b, A_log, dt_bias, weight, state, eps=1e-6):
     k = k * torch.rsqrt(k.square().sum() + 1e-6)
     g = -A_log.exp() * F.softplus(a + dt_bias)
     beta = b.sigmoid()
-    decayed = g.exp() * state              # [Dk, Dv]
-    prediction = k @ decayed               # [Dv]
+    decayed = g.exp() * state  # [Dk, Dv]
+    prediction = k @ decayed  # [Dv]
     correction = beta * (v - prediction)
     state = decayed + torch.outer(k, correction)
-    o = q @ state                          # read after updating
+    o = q @ state  # read after updating
     y = o * torch.rsqrt(o.square().mean() + eps) * weight * F.silu(z)
     return y, state
 ```
@@ -344,7 +367,9 @@ Use test-side injections in isolated processes. Confirm the fault executed, the 
 
 Keep `dump`, `compare`, `run` and `table`. Add explicit model source (`hub` or `tiny`), manifest, reference adapter, options, variants, planned faults and limits to each entry of `MODELS`. Change validation and [test_parity.py](../tests/test_parity.py) together. Use a new report version with the manifest hash, per-track coverage, score domain, kernel versions and options, exact counts and unrounded precision for gates. Retain a v3 reader for the archived reports. Never interpret an old native continuation as a new fixed-history run. Check in compact, reproducible numerical evidence, excluding model weights.
 
-The following commands define the **proposed interface after implementation**. They do not currently enable the model. The runner should create fixtures and manifests in a staging directory, invoke each isolated environment sequentially, and return nonzero for a failed gate or missing required track.
+The following commands cover both V0 and the proposed prefix-cache milestone.
+V0 stages hybrid runs under `.parity` and leaves the published tables untouched.
+The `radix` comparison requires a future implementation of recurrent snapshots.
 
 ```bash
 source .venv/bin/activate
@@ -352,14 +377,15 @@ python -m pytest -q
 ruff check .
 ruff format --check .
 
-# Register these two model names and the new adapters first.
+# Stage new Qwen reports, then regenerate the earlier models' tables.
 python tests/parity.py run tiny-qwen3-5
 python tests/parity.py run qwen3.8-27b
 python tests/parity.py table
 
 # Point MODEL at the pinned local snapshot. Run cold mode before radix.
 python tests/smoke.py --model "$MODEL" --cache naive --report /tmp/qwen38-cold.json
-python tests/smoke.py --model "$MODEL" --cache radix --compare /tmp/qwen38-cold.json
+# After the prefix-cache milestone
+# python tests/smoke.py --model "$MODEL" --cache radix --compare /tmp/qwen38-cold.json
 python -m nanosgl --model "$MODEL" --attn fi --cache naive --shell \
     --max-prefill-length 2048 --max-seq-len-override 16384 \
     --cuda-graph-max-bs 0 --disable-overlap
@@ -378,4 +404,7 @@ python -m nanosgl --model "$MODEL" --attn fi --cache naive --shell \
 - [ ] After replacement coverage lands, retire the old architecture registry entries, `moe.py`, `sgl-kernel`, obsolete tokenizer and checkpoint branches, unused RoPE variants and unneeded TRT-LLM paths together with their dependent flags and fixtures. Keep strict rejection for unsupported models. Archive old results at a named Git revision and repair any documentation that consumes their negative controls before removing live files. Keep the last working release recoverable.
 - [ ] Measure time to first token, inter-token latency (p50/p95/p99), prompt and decode throughput, peak allocated/reserved memory, remaining free bytes and cache hit cost at fixed prompts, output lengths and concurrency 1/4/16/32. Separate cold compilation from warm runs. Compare 512/2048/8192-token chunks under concurrent decoding. Change one factor at a time. Promote fusion, alternate GDN, reduced state precision, MTP or quantization only with passing numerical evidence and a measured benefit for the target workload.
 
-The first useful implementation change is the checkpoint and tokenizer fixture plus the replay protocol. This makes the subsequent loader and kernel work testable before any existing model support is removed.
+For a small exercise, use the fixture to compare one changed operation at a
+time. The [V0 results](parity/README.md#qwen38-text-decoder) show how to
+separate the effect of a changed operation from the effect of a changed
+prefill shape.

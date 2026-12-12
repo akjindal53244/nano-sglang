@@ -1,4 +1,4 @@
-r"""Measure how closely nano-sglang reproduces SGLang, and keep the README table current.
+r"""Compare scores on the same token history in Nano-SGLang and a reference engine.
 
     python tests/parity.py run                # Every model in MODELS; rewrites the tables.
     python tests/parity.py run qwen3-0.6b     # One model.
@@ -8,7 +8,12 @@ r"""Measure how closely nano-sglang reproduces SGLang, and keep the README table
     python tests/parity.py compare docs/parity/qwen3-0.6b/sglang.json \
         docs/parity/qwen3-0.6b/nanosgl.json
 
-To add a model, add an entry to MODELS and run it. Commit its reports and the tables.
+QWEN_MODELS uses cached Transformers decode. Stage each run separately so an
+experiment never overwrites the published data. The last scored token of one
+case is deliberately unlikely. This checks that we can score a given token
+even when it falls outside the top five. See docs/parity/README.md.
+
+MODELS feeds the earlier tables. To add a row, run it and commit its reports.
 
 SGLang needs its own environment. Without it, `run` reuses the committed reference:
 
@@ -947,14 +952,14 @@ def run_qwen(name: str, faults: bool) -> int:
     if expected["format_version"] != QWEN_FORMAT:
         raise ValueError("Expected a cached Qwen reference")
     optimized = {"max_extend_tokens": spec["chunk"], "cuda_graph_bs": [4, 8], "overlap": True}
-    cases = candidates(
-        {"variants": {"combined": optimized}, "faults": QWEN_FAULTS if faults else []}
-    )
-    # Give the baseline enough room to process the longest prompt in one call.
-    cases["nanosgl"] = [
-        "--options",
-        json.dumps({"max_extend_tokens": max(map(len, expected["prompts"]))}),
-    ]
+    # Change one thing at a time. A shorter chunk alone can move BF16 scores,
+    # so every deliberate fault uses the same single-shot schedule as the control.
+    eager = {"max_extend_tokens": max(map(len, expected["prompts"]))}
+    cases = candidates({"variants": {"combined": optimized}})
+    cases["nanosgl"] = ["--options", json.dumps(eager)]
+    if faults:
+        for fault in QWEN_FAULTS:
+            cases[f"broken-{fault}"] = [*cases["nanosgl"], "--fault", fault]
     nano = [*command, "--engine", "nanosgl", "--reference", hf]
     clean = folder / "nanosgl.json"
     failed = False

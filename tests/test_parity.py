@@ -1004,6 +1004,11 @@ def test_qwen_run_stages_pinned_and_local_inputs_and_requires_numeric_faults(
     assert parity.run(["tiny-qwen3-5"], faults=True) == 0
     assert commands[0][-1] == "--qwen3-5"
     assert sum("--fault" in command for command in commands) == len(parity.QWEN_FAULTS)
+    for args in commands:
+        if "--fault" in args:
+            assert json.loads(args[args.index("--options") + 1]) == {
+                "max_extend_tokens": max(map(len, reference["prompts"]))
+            }
     perturb = False
     commands.clear()
     assert parity.run(["qwen3.8-27b"], faults=True) == 1

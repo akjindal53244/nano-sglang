@@ -56,22 +56,20 @@ text tensors. This checks metadata only.
 
 ## Verification and next steps
 
-Run `python -m pytest -q` from the repo root. The [parity reports](parity/README.md)
-show how to replay the [published inputs](parity/inputs/) against Transformers
-5.19.0. Score the same tokens with each engine’s own prefill schedule
-first. Use matched chunks only to isolate rounding effects. The seven
-standard text cases pass the decode limit in eager mode.
-The seven visual cases match the reference scores at the tested schedules.
-Changing chunk size alone can move BF16 scores beyond those limits.
+Run `python tests/parity.py summary --defaults` for the saved BF16 comparison
+or `python tests/defaults.py --out /tmp/defaults.json` for a fresh GPU run.
+The [parity guide](parity/README.md) links the [inputs](parity/inputs/),
+explains how to reproduce each experiment and distinguishes these checks.
 
-Against [default Transformers](parity/README.md#default-bf16-reference),
-Nano matches all 1,024 cached scores on the 4K and 8K prompts to six
-decimals. [Preserving the causal attention kernel](parity/README.md#why-the-2048-token-budget-works)
-lets Nano keep its 2,048-token budget while HF reads whole prompts.
-Paged FA2 decode exceeded the error limit and remains opt-in.
-[SGLang's forced decode](parity/README.md#independent-sglang-decode-check)
-had its largest 8K error at cached step 377. [Changing one attention
-layer](parity/README.md#isolating-step-377-in-transformers) reproduced the
-prediction change with a fixed history. Use the [FP32 decoder
-check](parity/README.md#checking-the-decoder-in-fp32) to measure how much
-of the difference remains at higher precision.
+- [Default Nano and Transformers](parity/README.md#default-bf16-reference)
+  compare raw log-probabilities on identical histories, then generate with
+  EOS enabled. Nano preserves the [causal kernel](parity/README.md#why-the-2048-token-budget-works)
+  and [per-request reduction shapes](parity/README.md#batch-composition).
+- [Stock SGLang](parity/README.md#independent-sglang-decode-check) generates
+  independently. Its largest 8K decode gap occurs at cached step 425. The
+  step-377 experiment uses a different target and a configured adapter.
+- The [visual runs](parity/README.md#image-and-video-replays) use whole-prompt
+  Transformers. The 17-token stress run and [paged FA2](parity/README.md#why-v0-defaults-to-eager-sdpa)
+  show why each execution mode needs its own measurements.
+- The [FP32 experiment](parity/README.md#checking-the-decoder-in-fp32)
+  compares two ways to evaluate the decoder at higher precision.

@@ -191,18 +191,32 @@ FlashAttention for the structured bias, just as it does for the whole
 prompt. On a full 2,048-token chunk, the dense matrix switched kernels
 and changed BF16 rounding at the first resumed token.
 
-Short chunks need a second consideration. When there are too few queries
-to keep the GPU busy, FlashAttention can split the keys among workers and
-combine partial answers. That changes the order of additions. Nano keeps
-the explicit mask for these tails and for FP32. The [parity guide](parity/README.md#why-the-2048-token-budget-works)
-shows how we checked both paths. During one-token decode, F can see every
-key. It needs no mask.
+A short final chunk adds another wrinkle. A 2,109-token video prompt
+has 61 rows left after the first 2,048. With few queries, FlashAttention
+can divide the keys among workers. Combining the partial answers changes
+the order of additions. Nano pads the projections on the right and the
+attention queries on the left so the 61 real queries still line up with
+the last 61 keys. Only real tokens write KV or recurrent state. For small
+budgets that can still split the keys, Nano keeps an explicit mask.
+During one-token decode, every key is visible.
 
-There is a cost to that clarity. Gathering an entire prefix for one query
-copies more data as the prompt grows. The optional FlashInfer backend can
-read paged KV directly and replay CUDA graphs. It passed the 31-step check
-and exceeded the error limit on a 512-step continuation. Keeping both paths
-lets us change just the attention implementation and repeat the experiment.
+### Why can a neighbor change my answer?
+
+Try running a 62-token prompt alone and then with prompts of length 60,
+59 and 62. The first gate projection multiplies the same weights by either
+62 or 243 rows. Mathematically the other rows cannot affect the first 62.
+On the GPU, the shape can select a different reduction order. The same
+thing can happen inside RMSNorm, even though it normalizes each row
+independently.
+
+On the eager BF16 path, [per_request](../python/nanosgl/model.py) splits
+the rows for projections and normalization and concatenates the results in
+the original order. During decode the split is one row per request.
+The scheduler still advances the requests together, and GDN still updates
+all active state slots in one call. This costs extra kernel launches and
+weight reads. The experimental FA2 path keeps packed projections and
+CUDA graphs. See the [batch experiment](parity/README.md#batch-composition)
+for the actual inputs and measurements.
 
 For a hands-on check, run `python tests/parity.py run tiny-qwen3-5 --faults`.
 Predict which outputs change when the convolution history is cleared before
@@ -590,10 +604,15 @@ a mutable model name alone does not.
 Matching a reference engine requires identical checkpoint files, input IDs, dtype,
 and sampling settings. [tests/parity.py](../tests/parity.py) uses
 [cached Transformers decode](parity/README.md#qwen38-text-decoder) for Qwen3.8.
-The following example uses SGLang for Qwen3. It freezes the Hub snapshot and
-records its revision, the package
-versions, GPU, dtype, prompts, and continuations. One command records a model's
-reports and rewrites the tables in the README and in [docs/parity](parity/README.md):
+The [Qwen3.8 regression](parity/README.md#default-bf16-reference) checks
+exact agreement on the pinned workload. It scores fixed targets and also
+lets each engine choose its own tokens with EOS enabled.
+
+### Earlier models and their error limits
+
+The following example uses SGLang for Qwen3. It freezes the Hub snapshot,
+records the hardware and package versions, then updates the earlier-model
+tables in both READMEs. The limits below apply to those historical tests.
 
 ```bash
 python tests/parity.py run qwen3-0.6b

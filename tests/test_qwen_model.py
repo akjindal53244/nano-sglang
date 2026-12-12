@@ -1,0 +1,245 @@
+"""The hybrid text decoder, including a CPU comparison to the conditional model."""
+
+import inspect
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+import torch
+from make_tiny_checkpoints import make_qwen3_5
+from nanosgl.config import Config
+from nanosgl.distributed import DistributedInfo
+from nanosgl.gdn import RecurrentStatePool
+from nanosgl.model import (
+    ResidualGemmaRMSNorm,
+    RotaryAttention,
+    RotaryEmbedding,
+    create_model,
+    load_weights,
+)
+from nanosgl.utils import torch_dtype
+from safetensors.torch import load_file, save_file
+from torch.nn import functional as F
+from transformers import Qwen3_5ForConditionalGeneration
+from transformers.models.qwen3_5 import modeling_qwen3_5
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5RMSNorm,
+    Qwen3_5TextRotaryEmbedding,
+)
+
+ONE = DistributedInfo(0, 1)
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    """A real HF text and vision checkpoint with small dimensions, generated offline."""
+    path = tmp_path_factory.mktemp("tiny-qwen")
+    with torch.random.fork_rng(devices=[]):
+        make_qwen3_5(path)
+    return Config(str(path))
+
+
+@pytest.fixture(autouse=True)
+def single_rank(monkeypatch):
+    """Select an unsharded model unless a test explicitly chooses a TP rank."""
+    monkeypatch.setattr("nanosgl.distributed._TP_INFO", ONE)
+
+
+@torch.no_grad()
+def test_gemma_residual_rounds_before_normalization():
+    """An offset smaller than a BF16 ULP near one still affects normalized features."""
+    ours = ResidualGemmaRMSNorm(256, 1e-6).bfloat16()
+    hf = Qwen3_5RMSNorm(256).bfloat16()
+    ours.weight.fill_(0.001)
+    hf.weight.copy_(ours.weight)
+    x = torch.linspace(-1, 1, 256, dtype=torch.bfloat16).unsqueeze(0)
+    y, residual = ours(x, torch.full_like(x, 0.1))
+    expected = x + torch.full_like(x, 0.1)
+    assert torch.equal(residual, expected)
+    assert torch.equal(y, hf(expected))
+    hf.weight.zero_()
+    assert not torch.equal(y, hf(expected))
+
+
+def test_partial_rope_matches_text_mrope_at_high_positions(checkpoint):
+    """Identical positions for all three axes give one pair of 1D cos/sin tables."""
+    config = replace(checkpoint.model_config, head_dim=256, max_position=262144)
+    text = checkpoint.hf_config.text_config
+    text = type(text).from_dict(text.to_dict())
+    text.head_dim = 256
+    text.rope_parameters["mrope_section"] = [11, 11, 10]
+    positions = torch.tensor([0, 1, 4095, 131073, 262143])
+    cos, sin = Qwen3_5TextRotaryEmbedding(text)(torch.empty(1), positions[None, :])
+    expected = torch.cat([cos[0, :, :32], sin[0, :, :32]], -1)
+    table = RotaryEmbedding(config).cos_sin_cache
+    assert table.shape == (262144, 64)
+    torch.testing.assert_close(table[positions], expected)
+
+
+def test_stage_local_indices_and_hf_key_mapping(checkpoint):
+    """A stage can own no full layers. Only stages with full attention need a table."""
+    config = checkpoint.model_config
+    weights = load_file(checkpoint.model_path + "/model.safetensors")
+    for rank in range(2):
+        pp = DistributedInfo(rank, 2)
+        with torch_dtype(torch.bfloat16):
+            model = create_model(config, pp, max_seq_len=37)
+        load_weights(model, checkpoint.model_path, config, pp)
+        stage = model.model
+        assert (stage.num_linear_layers, stage.num_full_layers) == (2 - rank, rank)
+        assert [block.layer_id for block in stage.layers] == [2 * rank, 2 * rank + 1]
+        assert stage.layers[0].linear_attn.layer_id == 0
+        prefix = f"model.language_model.layers.{2 * rank}.linear_attn."
+        linear = stage.layers[0].linear_attn
+        assert linear.A_log.dtype == torch.float32
+        assert torch.equal(linear.A_log, weights[prefix + "A_log"].float())
+        assert linear.norm.weight.dtype == torch.bfloat16
+        assert torch.equal(linear.norm.weight, weights[prefix + "norm.weight"])
+        if rank == 0:
+            assert model.rope is None
+            assert stage.layers[1].linear_attn.layer_id == 1
+        else:
+            assert model.rope.cos_sin_cache.shape == (37, 16)
+            assert stage.layers[1].self_attn.layer_id == 0
+            assert torch.equal(model.lm_head.weight, weights["lm_head.weight"])
+
+
+@pytest.mark.parametrize("size", [2, 4])
+def test_query_gate_pairs_survive_tp(checkpoint, monkeypatch, size):
+    """Each rank owns whole [query, gate] pairs, even when KV heads are replicated."""
+    config = replace(checkpoint.model_config, num_qo_heads=8)
+    q = torch.arange(8 * 2 * 64).view(-1, 1).expand(-1, config.hidden_size)
+    k = -torch.arange(2 * 64).view(-1, 1).expand(-1, config.hidden_size)
+    for rank in range(size):
+        monkeypatch.setattr("nanosgl.distributed._TP_INFO", DistributedInfo(rank, size))
+        attention = RotaryAttention(config, 0, attention_bias=False, qk_norm=True)
+        weight = attention.qkv_proj.weight
+        weight.weight_loader(weight, q, "q")
+        weight.weight_loader(weight, k, "k")
+        expected = torch.cat([q.chunk(size)[rank], k.chunk(2)[2 * rank // size]])
+        assert torch.equal(weight[: len(expected)], expected)
+        assert attention.o_proj.in_features == 8 * 64 // size
+
+
+def test_checkpoint_index_covers_exact_shard_membership(checkpoint, tmp_path):
+    """Check both the index and the headers, including tensors skipped during loading."""
+    tensors = load_file(checkpoint.model_path + "/model.safetensors")
+    tensors["mtp.extra.weight"] = torch.ones(3)
+    key = "model.language_model.layers.0.linear_attn.A_log"
+    save_file({key: tensors.pop(key)}, tmp_path / "a.safetensors")
+    save_file(tensors, tmp_path / "b.safetensors")
+    config = checkpoint.model_config
+    model = create_model(config)
+
+    def load():
+        """Reread the current index in the test directory."""
+        load_weights(model, str(tmp_path), config, ONE)
+
+    with pytest.raises(ValueError, match="checkpoint index"):
+        load()
+    index = tmp_path / "model.safetensors.index.json"
+    mapping = dict.fromkeys(tensors, "b.safetensors")
+    mapping[key] = "a.safetensors"
+    index.write_text(json.dumps({"weight_map": mapping}))
+    load()
+    mapping["mtp.extra.weight"] = "a.safetensors"
+    index.write_text(json.dumps({"weight_map": mapping}))
+    with pytest.raises(ValueError, match="disagrees with index"):
+        load()
+    index.write_text('{"weight_map":{"x":"a.safetensors","x":"b.safetensors"}}')
+    with pytest.raises(ValueError, match="Duplicate key"):
+        load()
+
+
+def test_bad_text_tensors_are_rejected(checkpoint, tmp_path):
+    """Refuse unknown towers, missing layers, wrong shapes and unintended dtype casts."""
+    tensors = load_file(checkpoint.model_path + "/model.safetensors")
+    config = checkpoint.model_config
+    model = create_model(config)
+    key = "model.language_model.layers.0.linear_attn.A_log"
+    weight = tensors.pop(key)
+    for replacement, error, match in [
+        ({"other.weight": weight}, KeyError, "Unexpected Qwen"),
+        ({key.replace("layers.0", "layers.4"): weight}, ValueError, "outside the decoder"),
+        ({}, ValueError, "did not fill"),
+        ({key: weight[:-1]}, ValueError, "checkpoint shape"),
+        ({key: weight.float()}, ValueError, "BF16"),
+    ]:
+        save_file({**tensors, **replacement}, tmp_path / "model.safetensors")
+        with pytest.raises(error, match=match):
+            load_weights(model, str(tmp_path), config, ONE)
+
+
+class CPUAttention:
+    """A single request's dense causal attention using ordinary PyTorch operations."""
+
+    def __init__(self):
+        """Retain past keys and values across calls for the tiny model's one full layer."""
+        self.keys, self.values = [], []
+
+    def forward(self, q, k, v, layer_id, batch):
+        """Cache the new segment and attend to all earlier tokens, including past segments."""
+        assert layer_id == 0
+        self.keys.append(k.view(len(q), 2, 64))
+        self.values.append(v.view(len(q), 2, 64))
+        keys, values = torch.cat(self.keys), torch.cat(self.values)
+        mask = torch.arange(len(keys)) <= batch.positions[:, None]
+        return F.scaled_dot_product_attention(
+            q.transpose(0, 1),
+            keys.transpose(0, 1),
+            values.transpose(0, 1),
+            attn_mask=mask,
+            enable_gqa=True,
+        ).transpose(0, 1)
+
+
+@torch.inference_mode()
+def test_tiny_logits_match_transformers_across_chunks_and_decode(checkpoint, monkeypatch):
+    """Replay the same BF16 weights in FP32 against an independent full-sequence HF forward."""
+
+    def rotate(self, positions, q, k):
+        """CPU substitute for FlashInfer's NeoX rotation over the table's width."""
+        cos, sin = self.cos_sin_cache[positions, None].chunk(2, dim=-1)
+        for x in (q, k):
+            pair = x.view(len(x), -1, self.head_dim)[..., : 2 * cos.size(-1)]
+            left, right = pair.chunk(2, -1)
+            pair.copy_(torch.cat([left * cos - right * sin, right * cos + left * sin], -1))
+        return q, k
+
+    def silu_and_mul(x):
+        """CPU substitute for FlashInfer's packed activation."""
+        gate, up = x.chunk(2, -1)
+        return F.silu(gate) * up
+
+    monkeypatch.setattr(RotaryEmbedding, "forward", rotate)
+    monkeypatch.setattr("nanosgl.model.silu_and_mul", silu_and_mul)
+    # Bypass Transformers' optional CUDA dispatch and run its own PyTorch functions.
+    for name in ("causal_conv1d_fn", "torch_chunk_gated_delta_rule"):
+        monkeypatch.setattr(modeling_qwen3_5, name, inspect.unwrap(getattr(modeling_qwen3_5, name)))
+    config = checkpoint.model_config
+    model = create_model(config)
+    load_weights(model, checkpoint.model_path, config, ONE)
+    hf = Qwen3_5ForConditionalGeneration(checkpoint.hf_config).eval()
+    hf.load_state_dict(load_file(checkpoint.model_path + "/model.safetensors"))
+    ids = torch.tensor([2, 56, 234, 128, 41, 43, 32, 66, 4, 7, 11])
+    expected = hf(ids[None, :], use_cache=False).logits[0]
+    attention = CPUAttention()
+    pool = RecurrentStatePool(config, 3, 1, "cpu", torch.float32)
+    logits = []
+    for start, stop in [(0, 5), (5, 6), (6, 9), (9, 10), (10, 11)]:
+        prefill = start < 9
+        batch = SimpleNamespace(
+            input_ids=ids[start:stop],
+            positions=torch.arange(start, stop),
+            state_pool=pool,
+            is_prefill=prefill,
+            last_token_indices=torch.arange(stop - start),
+            linear_metadata=SimpleNamespace(
+                slots=torch.tensor([0]),
+                has_initial_state=torch.tensor([start > 0]),
+                cu_seqlens=torch.tensor([0, stop - start]) if prefill else None,
+            ),
+        )
+        logits.append(model(batch, attention))
+    torch.testing.assert_close(torch.cat(logits), expected, atol=1e-5, rtol=1e-5)

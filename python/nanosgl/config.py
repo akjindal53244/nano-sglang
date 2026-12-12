@@ -176,16 +176,16 @@ def _qwen_fields(text: PretrainedConfig, rope: dict) -> dict:
         len(sections) != 3 or min(sections) <= 0 or 2 * sum(sections) != width
     ):
         raise ValueError("M-RoPE sections must cover all rotated pairs")
-    return dict(
-        layer_types=tuple(layers),
-        partial_rotary_factor=factor,
-        attn_output_gate=True,
-        linear_conv_kernel_dim=text.linear_conv_kernel_dim,
-        linear_num_key_heads=text.linear_num_key_heads,
-        linear_num_value_heads=text.linear_num_value_heads,
-        linear_key_head_dim=text.linear_key_head_dim,
-        linear_value_head_dim=text.linear_value_head_dim,
-    )
+    return {
+        "layer_types": tuple(layers),
+        "partial_rotary_factor": factor,
+        "attn_output_gate": True,
+        "linear_conv_kernel_dim": text.linear_conv_kernel_dim,
+        "linear_num_key_heads": text.linear_num_key_heads,
+        "linear_num_value_heads": text.linear_num_value_heads,
+        "linear_key_head_dim": text.linear_key_head_dim,
+        "linear_value_head_dim": text.linear_value_head_dim,
+    }
 
 
 @dataclass(frozen=True)

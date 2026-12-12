@@ -15,35 +15,35 @@ def qwen():
     """Relevant fields from snapshot 37561816, including nested RoPE and EOS."""
     return Qwen3_5Config(
         architectures=["Qwen3_5ForConditionalGeneration"],
-        text_config=dict(
-            hidden_size=5120,
-            intermediate_size=17408,
-            vocab_size=248320,
-            num_hidden_layers=64,
-            full_attention_interval=4,
-            layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 16,
-            num_attention_heads=24,
-            num_key_value_heads=4,
-            head_dim=256,
-            attn_output_gate=True,
-            attention_bias=False,
-            mamba_ssm_dtype="float32",
-            linear_num_key_heads=16,
-            linear_num_value_heads=48,
-            linear_key_head_dim=128,
-            linear_value_head_dim=128,
-            linear_conv_kernel_dim=4,
-            max_position_embeddings=262144,
-            partial_rotary_factor=0.25,
-            rope_parameters=dict(
-                rope_theta=10_000_000,
-                rope_type="default",
-                partial_rotary_factor=0.25,
-                mrope_section=[11, 11, 10],
-            ),
-            eos_token_id=248044,
-            dtype="bfloat16",
-        ),
+        text_config={
+            "hidden_size": 5120,
+            "intermediate_size": 17408,
+            "vocab_size": 248320,
+            "num_hidden_layers": 64,
+            "full_attention_interval": 4,
+            "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 16,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "attn_output_gate": True,
+            "attention_bias": False,
+            "mamba_ssm_dtype": "float32",
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 48,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "max_position_embeddings": 262144,
+            "partial_rotary_factor": 0.25,
+            "rope_parameters": {
+                "rope_theta": 10_000_000,
+                "rope_type": "default",
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [11, 11, 10],
+            },
+            "eos_token_id": 248044,
+            "dtype": "bfloat16",
+        },
     )
 
 
@@ -110,9 +110,9 @@ def test_architecture_and_runtime_options(qwen, tmp_path):
         [],
     )
     for options in (
-        dict(cache_type="radix"),
-        dict(attention_backend="trtllm"),
-        dict(dtype=torch.float16),
+        {"cache_type": "radix"},
+        {"attention_backend": "trtllm"},
+        {"dtype": torch.float16},
     ):
         with pytest.raises(ValueError):
             replace(config, **options).resolve_model_defaults()

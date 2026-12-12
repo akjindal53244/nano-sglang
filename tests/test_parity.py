@@ -852,3 +852,55 @@ def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):
             cache = output.past_key_values
             chunks.append(output.logits)
         torch.testing.assert_close(torch.cat(chunks, dim=1), expected, atol=1e-5, rtol=1e-5)
+
+        # A five-token prompt and three fixed targets exercise four input
+        # scores, one final prefill score and exactly two cached decode scores.
+        monkeypatch.setattr(parity, "SCORE_TILE", 2)
+        monkeypatch.setattr(parity, "MAX_NEW_TOKENS", 3)
+        monkeypatch.setattr(parity, "QWEN_STOP_BUDGET", 3)
+        prompt = ids[0, :5].tolist()
+        row = parity.qwen_trace(model, prompt, len(tokenizer), [3, 2], unlikely=True)
+        assert row["continuations"][-1] not in row["top_ids"][-1]
+        sequence = torch.tensor(prompt + row["continuations"])
+        logits = model(sequence[None, :-1], use_cache=False).logits[0]
+        expected = logits.log_softmax(-1).gather(1, sequence[1:, None])[:, 0]
+        torch.testing.assert_close(torch.tensor(row["logprobs"]), expected, atol=1e-5, rtol=1e-5)
+
+    report = {key: [value] for key, value in row.items()}
+    report.update(
+        format_version=parity.QWEN_FORMAT,
+        engine="hf",
+        model="tiny",
+        model_commit=None,
+        dtype="bfloat16",
+        prompts=[prompt],
+        tokenized=[prompt],
+        score_domain="raw_checkpoint",
+        checkpoint_sha256=parity.checkpoint_digest(tmp_path),
+        stop_histories=[row["natural"]],
+        stop_budget=parity.QWEN_STOP_BUDGET,
+    )
+    report["manifest_sha256"] = parity.replay_digest(report)
+    parity.validate_report(report)
+    changed = copy.deepcopy(report)
+    changed["prompts"][0][0] += 1
+    with pytest.raises(ValueError, match="replay manifest"):
+        parity.validate_report(changed)
+    changed = copy.deepcopy(report)
+    changed["greedy"][0].pop()
+    with pytest.raises(ValueError, match="Incomplete cached continuation"):
+        parity.validate_report(changed)
+    changed = copy.deepcopy(report)
+    changed["checkpoint_sha256"] = "another-checkpoint"
+    changed["manifest_sha256"] = parity.replay_digest(changed)
+    with pytest.raises(ValueError, match="Different manifest"):
+        parity.metrics(changed, report)
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_qwen_rejects_invalid_logits_outside_the_scored_tokens(bad):
+    """A hidden nonfinite tail token fails even if its own target was never requested."""
+    import torch
+
+    with pytest.raises(ValueError, match="Nonfinite raw logits"):
+        parity.raw_scores(torch.tensor([[2.0, 0.0, -3.0, -5.0, -10.0, bad]]))

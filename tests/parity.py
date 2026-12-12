@@ -36,6 +36,7 @@ Keep imports independent of nanosgl so this script also runs in the reference ve
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import math
@@ -61,9 +62,12 @@ MAX_NEW_TOKENS = 32
 STOP_BUDGET = 512  # Tokens the reference may generate while it looks for a stop token.
 TOP_K = 5
 TOP_WINDOW = 288  # Top-5 is kept for a sequence's last 288 positions: prompt tail + 32 new.
+SCORE_TILE = 64  # Keep the FP32 vocabulary projection bounded, even for 248k rows.
+QWEN_STOP_BUDGET = 64  # Bound the first hybrid runs even when chats keep thinking.
 CERTAIN_LOGPROB = -0.05
 LIKELY = math.log(0.01)  # Top-5 differences skip tokens under 1% of the top token's chance.
 FORMAT_VERSION = 3
+QWEN_FORMAT = 4  # Explicit cached history, raw scores, and an unlikely-token control.
 
 # 128-token prefill chunks, every decode batch padded into a captured graph, overlap.
 CHUNKED = {
@@ -156,13 +160,119 @@ def tokenize(tokenizer, prompt) -> list[int]:
     )
 
 
+def raw_scores(logits):
+    """Compute log-probabilities before any policy mask and reject invalid raw rows."""
+    import torch
+
+    if not torch.isfinite(logits).all():
+        raise ValueError("Nonfinite raw logits in the parity run")
+    return logits.float().log_softmax(-1)
+
+
+def score_rows(logprobs, targets, scores, tops):
+    """Append unmodified target scores and independent top-five rows to this sequence."""
+    scores.extend(logprobs.gather(1, targets[:, None])[:, 0].tolist())
+    values, tokens = logprobs.topk(TOP_K)
+    tops.extend(zip(tokens.tolist(), values.tolist(), strict=True))
+
+
+def score_prompt(head, hidden, targets, scores, tops):
+    """Project prompt rows in tiles, including a chunk's last row if it predicts more input."""
+    for start in range(0, len(targets), SCORE_TILE):
+        tile = slice(start, start + SCORE_TILE)
+        score_rows(raw_scores(head(hidden[tile])), targets[tile], scores, tops)
+
+
+def qwen_trace(model, prompt, vocab_size, stop_ids, unlikely=False):
+    """Score one prompt with a fresh cache, followed by one real decode per new input.
+
+    The last target of one case is deliberately outside the top five. Substituting
+    it only at the last score keeps the greedy and scored histories identical.
+    """
+    import torch
+
+    ids = torch.tensor([prompt], device=model.device)
+    prefill = model.model(ids, use_cache=True)
+    hidden = prefill.last_hidden_state[0]
+    cache = prefill.past_key_values
+    scores, tops, greedy, forced = [], [], [], []
+    score_prompt(model.lm_head, hidden[:-1], ids[0, 1:], scores, tops)
+    logits = model.lm_head(hidden[-1:])
+    stop = None
+    for index in range(QWEN_STOP_BUDGET):
+        logprobs = raw_scores(logits)
+        token = logits[:, :vocab_size].argmax(-1)
+        greedy.append(token.item())
+        if stop is None and greedy[-1] in stop_ids:
+            stop = index
+        if index < MAX_NEW_TOKENS:
+            # Choose among ordinary low IDs, away from reserved visual and padding rows.
+            target = (
+                logits[:, 20:128].argmin(-1) + 20
+                if (unlikely and index == MAX_NEW_TOKENS - 1)
+                else token
+            )
+            forced.append(target.item())
+            score_rows(logprobs, target, scores, tops)
+        if (stop is not None and len(greedy) >= MAX_NEW_TOKENS) or len(greedy) == QWEN_STOP_BUDGET:
+            break
+        step = model(token[:, None], past_key_values=cache, use_cache=True, logits_to_keep=1)
+        cache, logits = step.past_key_values, step.logits[0]
+    if unlikely and forced[-1] in tops[-1][0]:
+        raise ValueError("The unlikely-token control must be outside the top five")
+    return {
+        "logprobs": scores,
+        "top_ids": [tokens for tokens, _ in tops[-TOP_WINDOW:]],
+        "top_logprobs": [values for _, values in tops[-TOP_WINDOW:]],
+        "greedy": greedy[:MAX_NEW_TOKENS],
+        "continuations": forced,
+        "natural": greedy if stop is None else greedy[: stop + 1],
+        "finish": ["length", len(greedy)] if stop is None else ["stop", stop],
+    }
+
+
+def dump_qwen_hf(model_path, dtype) -> dict:
+    """Use the conditional model's text path and score raw logits with cached decode."""
+    import torch
+    from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+
+    model, info = Qwen3_5ForConditionalGeneration.from_pretrained(
+        model_path,
+        dtype=getattr(torch, dtype),
+        attn_implementation="sdpa",
+        output_loading_info=True,
+    )
+    unexpected = [key for key in info["unexpected_keys"] if not key.startswith("mtp.")]
+    if unexpected or info["missing_keys"] or info["mismatched_keys"] or info["error_msgs"]:
+        raise ValueError(f"Failed to load Qwen reference weights: {info}")
+    model = model.cuda().eval()
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    stop_ids = model.generation_config.eos_token_id
+    stop_ids = stop_ids if isinstance(stop_ids, list) else [stop_ids]
+    prompts = [tokenize(tokenizer, prompt) for prompt in prompt_texts(tokenizer)]
+    report = {
+        "format_version": QWEN_FORMAT,
+        "tokenized": prompts,
+        "attention": model.config.text_config._attn_implementation,
+    }
+    with torch.inference_mode():
+        for i, prompt in enumerate(prompts):
+            row = qwen_trace(model, prompt, len(tokenizer), stop_ids, unlikely=i == 0)
+            for name, values in row.items():
+                report.setdefault(name, []).append(values)
+    return report
+
+
 def dump_hf(model_path, dtype) -> dict:
     """Record a reference report with Transformers, as for the tiny random checkpoints.
 
-    Every step recomputes the whole sequence, so no KV cache is involved.
+    Legacy fixtures recompute the whole sequence. Hybrid fixtures also test cached decode.
     """
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    if AutoConfig.from_pretrained(model_path).model_type == "qwen3_5":
+        return dump_qwen_hf(model_path, dtype)
 
     model = AutoModelForCausalLM.from_pretrained(model_path, dtype=getattr(torch, dtype))
     model = model.cuda().eval()
@@ -280,12 +390,6 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
             batch.positions = batch.positions + 1  # RoPE rotates each new token too far.
         return original_forward(self, batch, args)
 
-    def keep(logprobs, targets):  # logprobs: [N, V]. targets: [N] token IDs.
-        """Record each target's score, and each row's top five."""
-        scores.extend(logprobs.gather(1, targets[:, None])[:, 0].tolist())
-        values, tokens = logprobs.topk(TOP_K)
-        tops.extend(zip(tokens.tolist(), values.tolist()))
-
     def score_prefill(_module, inputs, hidden):
         """Forward hook: score the prompt tokens that a prefill chunk's hidden states predict."""
         batch = inputs[0]
@@ -298,14 +402,15 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
             # The engine projects only the last row. Project the others here, and stay
             # on the GPU: a [prompt_len, vocab] matrix is too large to copy.
             targets = torch.tensor(prompt[request.cached_len + 1 : end + 1], device=hidden.device)
-            keep(model.lm_head(hidden[:count]).float().log_softmax(-1), targets)
+            score_prompt(model.lm_head, hidden[:count], targets, scores, tops)
 
     def sample(logits, args):  # logits: [1, V] while scoring, which sends one request.
         """While scoring, record the logits' scores and return the forced token, not a sample."""
         if forced is None or current.reqs[0].is_prefill_chunk:
             return original_sample(logits, args)  # The scheduler discards a chunk's token.
         token = forced[len(scores) - (len(prompt) - 1)]  # Prompt scores come first.
-        keep(logits.float().log_softmax(-1), torch.tensor([token], device=logits.device))
+        target = torch.tensor([token], device=logits.device)
+        score_rows(raw_scores(logits), target, scores, tops)
         return logits.new_full((1,), token, dtype=torch.int32)
 
     with LLM(model_path, dtype=getattr(torch, dtype), **options) as llm:
@@ -414,9 +519,50 @@ def dump_nanosgl_ranks(model_path, dtype, reference, kind, size, **settings) -> 
         results.join_thread()
 
 
+def checkpoint_digest(model_path) -> str:
+    """Fingerprint tokenizer, config and index, or the tiny fixture's whole weight file."""
+    folder = Path(model_path)
+    files = [
+        "config.json",
+        "generation_config.json",
+        "tokenizer_config.json",
+        "tokenizer.json",
+        "chat_template.jinja",
+    ]
+    index = "model.safetensors.index.json"
+    files.append(index if (folder / index).exists() else "model.safetensors")
+    digest = hashlib.sha256()
+    for name in files:
+        digest.update(name.encode())
+        with (folder / name).open("rb") as fp:
+            for chunk in iter(lambda: fp.read(1 << 20), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def replay_digest(report: dict) -> str:
+    """The two engines must use the same weights, prompt IDs, targets and stop histories."""
+    keys = (
+        "model",
+        "model_commit",
+        "checkpoint_sha256",
+        "dtype",
+        "prompts",
+        "continuations",
+        "stop_histories",
+        "score_domain",
+        "stop_budget",
+    )
+    manifest = {key: report[key] for key in keys}
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+
+
 def validate_report(report: dict) -> None:
     """Raise ValueError unless the report is complete, well formed, and consistent with itself."""
-    if not isinstance(report, dict) or report.get("format_version") != FORMAT_VERSION:
+    if not isinstance(report, dict) or report.get("format_version") not in (
+        FORMAT_VERSION,
+        QWEN_FORMAT,
+    ):
         raise ValueError("Unsupported report format: record it again with this tool")
     if report.get("dtype") not in ("bfloat16", "float16") or not report.get("model"):
         raise ValueError("Report must identify its model and dtype")
@@ -457,13 +603,29 @@ def validate_report(report: dict) -> None:
             off = score - min(values) if listed is None else abs(score - listed)
             if off > 2e-5:  # Unlisted tokens score at or below the fifth; listed ones match.
                 raise ValueError("Top-5 rows do not line up with the forced-token scores")
+    if report["format_version"] == QWEN_FORMAT:
+        if report["manifest_sha256"] != replay_digest(report):
+            raise ValueError("Qwen replay manifest does not match the scored history")
+        if report["score_domain"] != "raw_checkpoint" or report["stop_budget"] != QWEN_STOP_BUDGET:
+            raise ValueError("Wrong score domain or stop budget")
+        if report["engine"] == "hf" and report["stop_histories"] != report["natural"]:
+            raise ValueError("Stop replay differs from the reference's natural run")
+        for greedy, forced, natural in zip(
+            report["greedy"], report["continuations"], report["stop_histories"], strict=True
+        ):
+            if len(greedy) != MAX_NEW_TOKENS or len(forced) != MAX_NEW_TOKENS:
+                raise ValueError("Incomplete cached continuation")
+            if not 0 < len(natural) <= QWEN_STOP_BUDGET:
+                raise ValueError("Missing or excessive stop history")
+        if report["continuations"][0][-1] in report["top_ids"][0][-1]:
+            raise ValueError("Expected a scored target outside the top five")
 
 
 def logprob_errors(report: dict, reference: dict) -> tuple[list[float], list[float], list[float]]:
     """Errors at all positions, at uncertain positions, and at decode positions."""
     validate_report(reference)
     validate_report(report)
-    for key in ("model", "model_commit", "dtype", "prompts", "continuations"):
+    for key in ("model", "model_commit", "dtype", "prompts", "continuations", "manifest_sha256"):
         if report.get(key) != reference.get(key):
             raise ValueError(
                 f"Different {key}: reports must score the same checkpoint, dtype, and IDs"
@@ -750,9 +912,10 @@ def dump(args) -> None:
         measured.update(prompts=reference["prompts"], continuations=reference["continuations"])
     else:
         measured = {"hf": dump_hf, "sglang": dump_sglang}[args.engine](model_path, dtype)
-        measured.update(prompts=measured["tokenized"], continuations=measured["greedy"])
+        measured["prompts"] = measured["tokenized"]
+        measured.setdefault("continuations", measured["greedy"])
     packages = {}
-    for name in ("torch", "transformers", "flashinfer-python", "sglang"):
+    for name in ("torch", "transformers", "flashinfer-python", "sglang", "fla-core", "triton"):
         try:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -769,9 +932,21 @@ def dump(args) -> None:
         "fault": args.fault,
         **measured,
     }
-    for key in ("logprobs", "top_logprobs"):  # Five decimals keep the files small.
-        text = json.dumps(report[key], allow_nan=False)
-        report[key] = json.loads(text, parse_float=lambda number: round(float(number), 5))
+    if (reference or report)["format_version"] == QWEN_FORMAT:
+        report.update(
+            format_version=QWEN_FORMAT,
+            score_domain="raw_checkpoint",
+            stop_budget=QWEN_STOP_BUDGET,
+            stop_histories=(reference or report)["natural"],
+            checkpoint_sha256=checkpoint_digest(model_path),
+        )
+        report["manifest_sha256"] = replay_digest(report)
+        if reference and reference["manifest_sha256"] != report["manifest_sha256"]:
+            raise ValueError("The reference scored a different checkpoint or replay manifest")
+    else:
+        for key in ("logprobs", "top_logprobs"):  # Legacy reports keep five decimals.
+            text = json.dumps(report[key], allow_nan=False)
+            report[key] = json.loads(text, parse_float=lambda number: round(float(number), 5))
     validate_report(report)
     Path(args.out).write_text(json.dumps(report, allow_nan=False) + "\n")
     print(f"{args.engine}: wrote {args.out}")

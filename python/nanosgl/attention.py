@@ -66,13 +66,20 @@ class SDPABackend:
     """
 
     def __init__(self, config: ModelConfig, kv_cache: MHAKVCache, page_table: torch.Tensor):
-        """Keep only the KV pool, its address table and the head geometry."""
+        """Keep the KV pool, address table and per-device attention geometry."""
         self.kvcache, self.page_table = kv_cache, page_table
         self.head_dim = config.head_dim
         tp = get_tp_info().size
         self.groups = div_even(config.num_qo_heads, tp) // div_even(
             config.num_kv_heads, tp, allow_replicate=True
         )
+        # PyTorch 2.9 FlashAttention skips splitting KV once 64-row query
+        # blocks fill 80% of two blocks per SM. Below that, split reductions
+        # can change BF16 rounding again. Keep the explicit mask for small tails.
+        self.min_flash_blocks = float("inf")
+        if page_table.is_cuda:
+            sms = torch.cuda.get_device_properties(page_table.device).multi_processor_count
+            self.min_flash_blocks = 0.8 * 2 * sms
 
     def prepare_metadata(self, batch: Batch) -> None:
         """Snapshot slot IDs before the scheduler can reuse a row on another stream."""
@@ -96,6 +103,7 @@ class SDPABackend:
         for req, indices in zip(batch.reqs, batch.attn_metadata, strict=True):
             end = start + req.num_new_tokens
             mask = None
+            expand = q.dtype == torch.float32
             if indices is None:
                 keys, values = heads(k[start:end]), heads(v[start:end])
             else:
@@ -105,12 +113,15 @@ class SDPABackend:
                 )
                 # Queries are the last rows of the full causal triangle.
                 # With 2 cached tokens and 2 new ones the rows are 1110, 1111.
-                # A dense mask can switch BF16 away from the whole-prompt
-                # FlashAttention kernel and change scores at every chunk boundary.
                 if req.num_new_tokens > 1:
-                    mask = causal_lower_right(req.num_new_tokens, req.scheduled_len)
-            # FP32 needs equal head counts for memory-efficient SDPA.
-            expand = q.dtype == torch.float32
+                    blocks = q.size(1) * div_ceil(req.num_new_tokens, 64)
+                    if q.dtype == torch.bfloat16 and blocks >= self.min_flash_blocks:
+                        # Keep the same FlashAttention reduction as a whole prompt.
+                        mask = causal_lower_right(req.num_new_tokens, req.scheduled_len)
+                    else:
+                        positions = torch.arange(req.scheduled_len, device=q.device)
+                        mask = positions <= batch.positions[start:end, None]
+                        expand = True  # Memory-efficient SDPA needs equal head counts.
             if expand:
                 keys = keys.repeat_interleave(self.groups, dim=1)
                 values = values.repeat_interleave(self.groups, dim=1)

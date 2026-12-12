@@ -552,9 +552,11 @@ def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch, 
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_resumed_bf16_sdpa_matches_whole_prompt_with_flash_attention(monkeypatch):
-    """Qwen's second chunk must use the same causal rows and BF16 kernel as a full prompt."""
+@pytest.mark.parametrize("length", [2048, 17])
+def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length):
+    """Compare a full second chunk to whole-prompt FlashAttention and a short tail to masked SDPA."""
     from nanosgl.attention import SDPABackend
+    from torch.nn import functional as F
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
     if (
@@ -564,20 +566,36 @@ def test_resumed_bf16_sdpa_matches_whole_prompt_with_flash_attention(monkeypatch
         pytest.skip("BF16 FlashAttention required")
     monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, 1))
     shape = SimpleNamespace(head_dim=256, num_qo_heads=24, num_kv_heads=4)
-    q = torch.randn(512, 24, 256, device="cuda", dtype=torch.bfloat16)
-    k, v = torch.randn(2, 512, 4, 256, device="cuda", dtype=torch.bfloat16)
-    # The cache already contains the 256-token prefix and the 256 current KV rows.
+    total = 2048 + length
+    q = torch.randn(total, 24, 256, device="cuda", dtype=torch.bfloat16)
+    k, v = torch.randn(2, total, 4, 256, device="cuda", dtype=torch.bfloat16)
+    # The cache already contains the prefix and the current KV rows.
     cache = SimpleNamespace(k=k[None, :, None], v=v[None, :, None], store_kv=Mock())
-    slots = torch.arange(512, device="cuda")
+    slots = torch.arange(total, device="cuda")
     backend = SDPABackend(shape, cache, slots[None])
-    req = Request(1, [0] * 512, SamplingParams(), table_idx=0, cached_len=256)
+    req = Request(1, [0] * total, SamplingParams(), table_idx=0, cached_len=2048)
     batch = Batch([req], "prefill")
-    batch.positions = batch.out_loc = slots[256:]
+    batch.positions = batch.out_loc = slots[2048:]
     backend.prepare_metadata(batch)
-    # A materialized mask silently changes the kernel under automatic dispatch.
-    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-        whole = torch.nn.functional.scaled_dot_product_attention(
-            *(x[None].transpose(1, 2) for x in (q, k, v)), is_causal=True, enable_gqa=True
+
+    def resume():
+        return backend.forward(q[2048:], k[2048:].flatten(1), v[2048:].flatten(1), 0, batch)
+
+    query, keys, values = (x[None].transpose(1, 2) for x in (q, k, v))
+    if length == 2048:
+        # A dense mask would switch kernels under automatic dispatch.
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            expected = F.scaled_dot_product_attention(
+                query, keys, values, is_causal=True, enable_gqa=True
+            )[:, :, 2048:]
+            actual = resume()
+    else:
+        # A short query can split KV across blocks, changing BF16 reduction order.
+        expected = F.scaled_dot_product_attention(
+            query[:, :, 2048:],
+            keys.repeat_interleave(6, 1),
+            values.repeat_interleave(6, 1),
+            attn_mask=slots <= slots[2048:, None],
         )
-        resumed = backend.forward(q[256:], k[256:].flatten(1), v[256:].flatten(1), 0, batch)
-    torch.testing.assert_close(resumed, whole[0, :, 256:].transpose(0, 1), atol=0, rtol=0)
+        actual = resume()
+    torch.testing.assert_close(actual, expected[0].transpose(0, 1), atol=0, rtol=0)

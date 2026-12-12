@@ -188,9 +188,15 @@ PyTorch's [`causal_lower_right(2, 5)`](https://docs.pytorch.org/docs/2.9/generat
 describes those rows without building a Boolean matrix. Both representations
 allow the same tokens. The distinction matters because PyTorch can use
 FlashAttention for the structured bias, just as it does for the whole
-prompt. The dense matrix switched kernels on our GPU and changed BF16
-rounding at the first resumed token. During one-token decode, F can see
-every key. It needs no mask.
+prompt. On a full 2,048-token chunk, the dense matrix switched kernels
+and changed BF16 rounding at the first resumed token.
+
+Short chunks need a second consideration. When there are too few queries
+to keep the GPU busy, FlashAttention can split the keys among workers and
+combine partial answers. That changes the order of additions. Nano keeps
+the explicit mask for these tails and for FP32. The [parity guide](parity/README.md#why-the-2048-token-budget-works)
+shows how we checked both paths. During one-token decode, F can see every
+key. It needs no mask.
 
 There is a cost to that clarity. Gathering an entire prefix for one query
 copies more data as the prompt grows. The optional FlashInfer backend can

@@ -84,6 +84,7 @@ class SDPABackend:
     def forward(self, q, k, v, layer_id, batch):
         """Fresh prompts use projected KV directly. Continuations read the whole prefix."""
         from torch.nn import functional as F
+        from torch.nn.attention.bias import causal_lower_right
 
         def heads(x):
             """[tokens, heads * dim] to [batch=1, heads, tokens, dim]."""
@@ -102,14 +103,14 @@ class SDPABackend:
                     heads(cache[layer_id].flatten(0, 1).index_select(0, indices))
                     for cache in (self.kvcache.k, self.kvcache.v)
                 )
-                # A single query can see every key. In a resumed chunk the
-                # first query sees the old prefix plus its own token.
+                # Queries are the last rows of the full causal triangle.
+                # With 2 cached tokens and 2 new ones the rows are 1110, 1111.
+                # A dense mask can switch BF16 away from the whole-prompt
+                # FlashAttention kernel and change scores at every chunk boundary.
                 if req.num_new_tokens > 1:
-                    positions = torch.arange(req.scheduled_len, device=q.device)
-                    mask = positions <= batch.positions[start:end, None]
-            # Match HF for masked chunks. Explicit expansion also lets FP32
-            # use memory-efficient SDPA instead of allocating all attention scores.
-            expand = mask is not None or q.dtype == torch.float32
+                    mask = causal_lower_right(req.num_new_tokens, req.scheduled_len)
+            # FP32 needs equal head counts for memory-efficient SDPA.
+            expand = q.dtype == torch.float32
             if expand:
                 keys = keys.repeat_interleave(self.groups, dim=1)
                 values = values.repeat_interleave(self.groups, dim=1)

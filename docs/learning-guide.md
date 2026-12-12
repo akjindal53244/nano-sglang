@@ -174,10 +174,23 @@ separate matrix multiplications. It does the same for the MLP gate and up
 projections. It follows the reference's BF16 beta and gated norm casts and
 keeps log decay and recurrent matrices in FP32. Read `SDPABackend` in
 [attention.py](../python/nanosgl/attention.py). A fresh prompt uses a triangular
-mask. When a chunk resumes, query zero can attend through the first new token,
-so the mask aligns to the lower right of the query-by-key rectangle. During
-decode there is just one query. It can see every key. An upper-left triangular
-mask here would hide everything after the very first token.
+mask. When the second chunk `D E` arrives, only D and E have new queries.
+Their keys still include the entire prefix. Take the **last two rows** of the
+five-token causal triangle.
+
+```text
+    A B C D E
+D   ✓ ✓ ✓ ✓ ·
+E   ✓ ✓ ✓ ✓ ✓
+```
+
+PyTorch's [`causal_lower_right(2, 5)`](https://docs.pytorch.org/docs/2.9/generated/torch.nn.attention.bias.causal_lower_right.html)
+describes those rows without building a Boolean matrix. Both representations
+allow the same tokens. The distinction matters because PyTorch can use
+FlashAttention for the structured bias, just as it does for the whole
+prompt. The dense matrix switched kernels on our GPU and changed BF16
+rounding at the first resumed token. During one-token decode, F can see
+every key. It needs no mask.
 
 There is a cost to that clarity. Gathering an entire prefix for one query
 copies more data as the prompt grows. The optional FlashInfer backend can

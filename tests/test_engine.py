@@ -1,4 +1,4 @@
-"""Engine decisions on a CPU: memory sizing, graph sizes, sampling, and the attention glue."""
+"""Engine decisions, memory sizing, graph sizes, sampling, and the attention glue."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -516,14 +516,15 @@ def test_chunk_and_decode_capture_freeze_slot_ownership():
     assert decode.positions[0] == 10  # KV still counts all visual tokens.
 
 
-def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch, dtype):
     """After two cached tokens, query 2 sees tokens 0..2. A second prompt starts at zero."""
     from nanosgl.attention import SDPABackend
 
     monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, 1))
     shape = SimpleNamespace(head_dim=2, num_qo_heads=2, num_kv_heads=1)
     # Zero keys make attention a uniform mean. Physical slots hold values in reverse order.
-    values = torch.tensor([4.0, 3.0, 2.0, 1.0]).view(1, 2, 2, 1, 1).expand(-1, -1, -1, -1, 2)
+    values = torch.tensor([4, 3, 2, 1], dtype=dtype).view(1, 2, 2, 1, 1).expand(-1, -1, -1, -1, 2)
     cache = SimpleNamespace(k=torch.zeros_like(values), v=values, store_kv=Mock())
     table = torch.tensor([[3, 2, 1, 0], [4, 5, -1, -1]])
     backend = SDPABackend(shape, cache, table)
@@ -533,10 +534,10 @@ def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch):
     batch.out_loc = torch.tensor([1, 0, 4, 5])
     backend.prepare_metadata(batch)
     batch.positions = torch.tensor([2, 3, 0, 1])
-    q, k = torch.zeros(4, 2, 2), torch.zeros(4, 2)
-    v = torch.tensor([3.0, 4.0, 8.0, 6.0])[:, None].expand(4, 2)
+    q, k = torch.zeros(4, 2, 2, dtype=dtype), torch.zeros(4, 2, dtype=dtype)
+    v = torch.tensor([3, 4, 8, 6], dtype=dtype)[:, None].expand(4, 2)
     result = backend.forward(q, k, v, 0, batch)
-    expected = torch.tensor([2.0, 2.5, 8.0, 7.0])[:, None, None].expand_as(result)
+    expected = torch.tensor([2.0, 2.5, 8.0, 7.0], dtype=dtype)[:, None, None].expand_as(result)
     torch.testing.assert_close(result, expected)
 
     # A one-token continuation sees every key, even if the table row has
@@ -548,3 +549,35 @@ def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch):
     table.fill_(-1)
     result = backend.forward(q[:1], k[:1], v[1:2], 0, decode)
     torch.testing.assert_close(result, torch.full_like(result, 2.5))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_resumed_bf16_sdpa_matches_whole_prompt_with_flash_attention(monkeypatch):
+    """Qwen's second chunk must use the same causal rows and BF16 kernel as a full prompt."""
+    from nanosgl.attention import SDPABackend
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    if (
+        not torch.backends.cuda.is_flash_attention_available()
+        or torch.cuda.get_device_capability()[0] < 8
+    ):
+        pytest.skip("BF16 FlashAttention required")
+    monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, 1))
+    shape = SimpleNamespace(head_dim=256, num_qo_heads=24, num_kv_heads=4)
+    q = torch.randn(512, 24, 256, device="cuda", dtype=torch.bfloat16)
+    k, v = torch.randn(2, 512, 4, 256, device="cuda", dtype=torch.bfloat16)
+    # The cache already contains the 256-token prefix and the 256 current KV rows.
+    cache = SimpleNamespace(k=k[None, :, None], v=v[None, :, None], store_kv=Mock())
+    slots = torch.arange(512, device="cuda")
+    backend = SDPABackend(shape, cache, slots[None])
+    req = Request(1, [0] * 512, SamplingParams(), table_idx=0, cached_len=256)
+    batch = Batch([req], "prefill")
+    batch.positions = batch.out_loc = slots[256:]
+    backend.prepare_metadata(batch)
+    # A materialized mask silently changes the kernel under automatic dispatch.
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+        whole = torch.nn.functional.scaled_dot_product_attention(
+            *(x[None].transpose(1, 2) for x in (q, k, v)), is_causal=True, enable_gqa=True
+        )
+        resumed = backend.forward(q[256:], k[256:].flatten(1), v[256:].flatten(1), 0, batch)
+    torch.testing.assert_close(resumed, whole[0, :, 256:].transpose(0, 1), atol=0, rtol=0)

@@ -816,7 +816,8 @@ def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):
     import torch
     from make_tiny_checkpoints import make_qwen3_5
     from safetensors import safe_open
-    from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+    from safetensors.torch import load_file
+    from transformers import AutoTokenizer, GenerationConfig, Qwen3_5ForConditionalGeneration
     from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
 
     # Use HF's CPU reference even in environments that also have FLA installed.
@@ -841,8 +842,14 @@ def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):
         ids = parity.tokenize(tokenizer, prompt)
         assert 0 < len(ids) <= 4096 - parity.STOP_BUDGET
         assert all(0 <= token <= 500 for token in ids)
-    model = Qwen3_5ForConditionalGeneration.from_pretrained(tmp_path, dtype=torch.float32)
-    assert model.generation_config.eos_token_id == [3, 2]
+    # Loading via the meta device while conftest replaces torch.tensor can leave
+    # non-persistent RoPE buffers uninitialized. Build directly on the CPU here.
+    config = hf.Qwen3_5Config.from_pretrained(tmp_path)
+    model = Qwen3_5ForConditionalGeneration(config).eval()
+    model.load_state_dict(load_file(tmp_path / "model.safetensors"))
+    expected_freq = 1.0 / 10_000_000 ** (torch.arange(0, 16, 2).float() / 16)
+    torch.testing.assert_close(model.model.language_model.rotary_emb.inv_freq, expected_freq)
+    assert GenerationConfig.from_pretrained(tmp_path).eos_token_id == [3, 2]
     with torch.inference_mode():
         ids = torch.arange(20, 62)[None]
         expected = model(ids, use_cache=False).logits

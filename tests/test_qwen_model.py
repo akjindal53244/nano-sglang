@@ -198,22 +198,6 @@ class CPUAttention:
 def test_tiny_logits_match_transformers_across_chunks_and_decode(checkpoint, monkeypatch):
     """Replay the same BF16 weights in FP32 against an independent full-sequence HF forward."""
 
-    def rotate(self, positions, q, k):
-        """CPU substitute for FlashInfer's NeoX rotation over the table's width."""
-        cos, sin = self.cos_sin_cache[positions, None].chunk(2, dim=-1)
-        for x in (q, k):
-            pair = x.view(len(x), -1, self.head_dim)[..., : 2 * cos.size(-1)]
-            left, right = pair.chunk(2, -1)
-            pair.copy_(torch.cat([left * cos - right * sin, right * cos + left * sin], -1))
-        return q, k
-
-    def silu_and_mul(x):
-        """CPU substitute for FlashInfer's packed activation."""
-        gate, up = x.chunk(2, -1)
-        return F.silu(gate) * up
-
-    monkeypatch.setattr(RotaryEmbedding, "forward", rotate)
-    monkeypatch.setattr("nanosgl.model.silu_and_mul", silu_and_mul)
     # Bypass Transformers' optional CUDA dispatch and run its own PyTorch functions.
     for name in ("causal_conv1d_fn", "torch_chunk_gated_delta_rule"):
         monkeypatch.setattr(modeling_qwen3_5, name, inspect.unwrap(getattr(modeling_qwen3_5, name)))
@@ -237,8 +221,7 @@ def test_tiny_logits_match_transformers_across_chunks_and_decode(checkpoint, mon
             last_token_indices=torch.arange(stop - start),
             linear_metadata=SimpleNamespace(
                 slots=torch.tensor([0]),
-                has_initial_state=torch.tensor([start > 0]),
-                cu_seqlens=torch.tensor([0, stop - start]) if prefill else None,
+                prefill=[(0, slice(0, stop - start), start > 0)] if prefill else None,
             ),
         )
         logits.append(model(batch, attention))

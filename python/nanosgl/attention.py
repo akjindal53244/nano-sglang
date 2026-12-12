@@ -209,11 +209,49 @@ class FlashInferBackend:
 
         metadata = batch.attn_metadata
         assert isinstance(metadata, FIMetadata)
-        self._initialize_metadata_once(metadata)
         self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
+        if batch.is_prefill and self.config.is_qwen3_5:
+            return self._prefill(q, k, v, layer_id, batch)
+        self._initialize_metadata_once(metadata)
         kv_cache = (self.kvcache.k[layer_id], self.kvcache.v[layer_id])
         kv_cache = (_flatten_cache(kv_cache[0]), _flatten_cache(kv_cache[1]))
         return metadata.wrapper.run(q=q, paged_kv_cache=kv_cache)  # [T, q_heads, head_dim]
+
+    def _prefill(self, q, k, v, layer_id, batch):
+        """Use PyTorch SDPA for Qwen prompt parity, keeping paged FA2 for decode."""
+        from torch.nn import functional as F
+        from torch.nn.attention.bias import causal_lower_right
+
+        def heads(x):
+            """[tokens, heads * dim] to [batch=1, heads, tokens, dim]."""
+            return x.view(1, len(x), -1, self.config.head_dim).transpose(1, 2)
+
+        outputs = []
+        start = offset = 0
+        for req in batch.reqs:
+            end = start + req.num_new_tokens
+            if req.cached_len:
+                # Each query can see the old prefix and its own chunk up to itself.
+                indices = batch.attn_metadata.indices[offset : offset + req.scheduled_len]
+                keys, values = (
+                    cache[layer_id].flatten(0, 1).index_select(0, indices)
+                    for cache in (self.kvcache.k, self.kvcache.v)
+                )
+                mask = causal_lower_right(req.num_new_tokens, req.scheduled_len)
+            else:
+                keys, values, mask = k[start:end], v[start:end], None
+            output = F.scaled_dot_product_attention(
+                heads(q[start:end]),
+                heads(keys),
+                heads(values),
+                attn_mask=mask,
+                is_causal=mask is None,
+                enable_gqa=True,
+            )
+            outputs.append(output[0].transpose(0, 1))
+            start = end
+            offset += req.scheduled_len
+        return torch.cat(outputs)
 
     def prepare_metadata(self, batch: Batch) -> None:
         """Describe the batch to FlashInfer: per-request query and key lengths, and KV slots."""

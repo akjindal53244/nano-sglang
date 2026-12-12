@@ -116,6 +116,7 @@ class RotaryEmbedding:
         """Cache only the positions the engine serves and the coordinates it rotates."""
         assert config.head_dim in (64, 128, 256, 512), "FlashInfer RoPE head sizes"
         self.head_dim = config.head_dim
+        self.partial = getattr(config, "is_qwen3_5", False)
         inv_freq, amplitude = rope_frequencies(config)
         positions = torch.arange(max_seq_len or config.max_position, dtype=torch.float)
         freqs = torch.outer(positions, inv_freq)  # [max_seq_len, rotary_dim // 2]
@@ -127,6 +128,21 @@ class RotaryEmbedding:
         self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Rotate query and key [T, heads * head_dim] in place by positions [T]; return both."""
+        if self.partial:
+            # HF rounds both trigonometric factors and each product to BF16.
+            cos, sin = self.cos_sin_cache[positions].to(query.dtype).chunk(2, dim=-1)
+            width = cos.size(-1) * 2
+            for tensor in (query, key):
+                prefix = tensor.view(len(positions), -1, self.head_dim)[..., :width]
+                a, b = prefix.chunk(2, -1)
+                prefix.copy_(
+                    torch.cat(
+                        [a * cos[:, None] - b * sin[:, None], b * cos[:, None] + a * sin[:, None]],
+                        -1,
+                    )
+                )
+            return query, key
+
         from flashinfer import apply_rope_with_cos_sin_cache_inplace
 
         # For text the three M-RoPE axes have identical positions. The cache
@@ -192,10 +208,6 @@ class GemmaRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Normalize each row, retaining the input dtype."""
-        if x.is_cuda:
-            from flashinfer import gemma_rmsnorm
-
-            return gemma_rmsnorm(x, self.weight, self.eps)
         normalized = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.eps)
         return (normalized * (1.0 + self.weight.float())).to(x.dtype)
 
@@ -339,11 +351,16 @@ class GatedFeedForward(nn.Module):
         self.gate_up_proj = nn.Linear(config.hidden_size, 2 * local_size, bias=False)
         self.gate_up_proj.weight.weight_loader = partial(load_column_shard, local_size=local_size)
         self.down_proj = RowParallelLinear(config.intermediate_size, config.hidden_size)
+        self.round_silu = config.is_qwen3_5
 
     @torch.cuda.nvtx.range("MLP")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """[T, H] -> [T, H]."""
-        return self.down_proj(silu_and_mul(self.gate_up_proj(x)))
+        packed = self.gate_up_proj(x)
+        if self.round_silu:
+            gate, up = packed.chunk(2, dim=-1)
+            return self.down_proj(F.silu(gate) * up)
+        return self.down_proj(silu_and_mul(packed))
 
 
 class RotaryAttention(nn.Module):

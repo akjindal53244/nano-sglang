@@ -212,7 +212,7 @@ def test_packed_loaders_place_each_rank_shard(tp):
     """The fused QKV and gate_up loaders put a rank's slice at its offset in the packed weight."""
     config = SimpleNamespace(
         num_qo_heads=8, num_kv_heads=4, head_dim=2, hidden_size=4, intermediate_size=4,
-        rms_norm_eps=1e-6, attn_output_gate=False,
+        rms_norm_eps=1e-6, attn_output_gate=False, is_qwen3_5=False,
     )  # fmt: skip
     k_proj = torch.arange(32.0).view(8, 4)  # Four KV heads of two rows each.
     gate, up = torch.arange(16.0).view(4, 4), -torch.arange(16.0).view(4, 4)

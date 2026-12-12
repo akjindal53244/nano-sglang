@@ -122,6 +122,9 @@ def test_architecture_and_runtime_options(qwen, tmp_path, caplog):
     )
     shell = parse_args(["--model", path, "--shell"]).resolve_model_defaults()
     assert (shell.attention_backend, shell.cuda_graph_bs) == ("sdpa", [])
+    precise = parse_args(["--model", path, "--fp32-decoder"]).resolve_model_defaults()
+    assert precise.dtype == torch.bfloat16 and precise.decoder_dtype == torch.float32
+    assert precise.attention_backend == "sdpa" and precise.cuda_graph_bs == []
     for kwargs in (
         {"cuda_graph_bs": [4]},
         {"attention_backend": "sdpa,fi"},
@@ -142,6 +145,8 @@ def test_architecture_and_runtime_options(qwen, tmp_path, caplog):
         {"cache_type": "radix"},
         {"attention_backend": "trtllm"},
         {"attention_backend": "sdpa", "cuda_graph_bs": [1]},
+        {"fp32_decoder": True, "cuda_graph_bs": [1]},
+        {"fp32_decoder": True, "attention_backend": "sdpa,fi"},
         {"dtype": torch.float16},
     ):
         with pytest.raises(ValueError):

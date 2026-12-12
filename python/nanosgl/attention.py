@@ -102,21 +102,24 @@ class SDPABackend:
                     heads(cache[layer_id].flatten(0, 1).index_select(0, indices))
                     for cache in (self.kvcache.k, self.kvcache.v)
                 )
-                # A single query can see every key. For a resumed chunk the
-                # first query sees the old prefix plus its own token. Match
-                # Transformers' masked SDPA path by expanding the KV groups.
+                # A single query can see every key. In a resumed chunk the
+                # first query sees the old prefix plus its own token.
                 if req.num_new_tokens > 1:
-                    keys = keys.repeat_interleave(self.groups, dim=1)
-                    values = values.repeat_interleave(self.groups, dim=1)
                     positions = torch.arange(req.scheduled_len, device=q.device)
                     mask = positions <= batch.positions[start:end, None]
+            # Match HF for masked chunks. Explicit expansion also lets FP32
+            # use memory-efficient SDPA instead of allocating all attention scores.
+            expand = mask is not None or q.dtype == torch.float32
+            if expand:
+                keys = keys.repeat_interleave(self.groups, dim=1)
+                values = values.repeat_interleave(self.groups, dim=1)
             output = F.scaled_dot_product_attention(
                 heads(q[start:end]),
                 keys,
                 values,
                 attn_mask=mask,
                 is_causal=indices is None,
-                enable_gqa=mask is None,
+                enable_gqa=not expand,
             )
             outputs.append(output[0].transpose(0, 1))
             start = end

@@ -235,18 +235,26 @@ class CPUAttention:
 
 
 @pytest.mark.parametrize("visual", [False, True])
+@pytest.mark.parametrize("stream_weights", [False, True])
 @torch.inference_mode()
-def test_tiny_logits_match_transformers_across_chunks_and_decode(checkpoint, monkeypatch, visual):
+def test_tiny_logits_match_transformers_across_chunks_and_decode(
+    checkpoint, monkeypatch, visual, stream_weights
+):
     """Replay the same BF16 weights in FP32 against an independent full-sequence HF forward."""
 
     # Bypass Transformers' optional CUDA dispatch and run its own PyTorch functions.
     for name in ("causal_conv1d_fn", "torch_chunk_gated_delta_rule"):
         monkeypatch.setattr(modeling_qwen3_5, name, inspect.unwrap(getattr(modeling_qwen3_5, name)))
     config = checkpoint.model_config
-    model = create_model(config)
+    with torch_dtype(torch.bfloat16 if stream_weights else torch.float32):
+        model = create_model(config, fp32_decoder=stream_weights)
     load_weights(model, checkpoint.model_path, config, ONE)
     hf = Qwen3_5ForConditionalGeneration(checkpoint.hf_config).eval()
     hf.load_state_dict(load_file(checkpoint.model_path + "/model.safetensors"))
+    if visual and stream_weights:
+        # Keep the same FP32 vision RoPE buffer as a model loaded in BF16.
+        for weight in hf.model.visual.parameters():
+            weight.data = weight.bfloat16()
     media, inputs = None, {}
     prompt_ids = [2, 56, 234, 128, 41, 43, 32, 66, 4]
     cuts = [5, 6]
@@ -301,4 +309,6 @@ def test_tiny_logits_match_transformers_across_chunks_and_decode(checkpoint, mon
         logits.append(model(batch, attention))
         req.advance_after_forward()
     assert len(calls) == (2 if visual else 0)
+    if stream_weights:
+        assert model.model.layers[0].mlp.gate_proj.weight.dtype == torch.bfloat16
     torch.testing.assert_close(torch.cat(logits), expected, atol=1e-5, rtol=1e-5)

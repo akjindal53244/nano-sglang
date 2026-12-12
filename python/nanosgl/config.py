@@ -205,6 +205,7 @@ class Config:
     # GPU execution. A page is the allocator's unit; attention may expose a
     # different page layout over the same physical K/V storage.
     attention_backend: str = "auto"
+    fp32_decoder: bool = False  # Expand one block at a time from BF16 storage.
     page_size: int = 1
     memory_ratio: float = 0.9  # Share of free GPU memory for weights, activations, and KV.
     max_running_req: int | None = None
@@ -251,11 +252,18 @@ class Config:
         if self.tp_info.size > 1 and self.pp_info.size > 1:
             raise ValueError("TP and PP are alternatives here: use --tp or --pp, not both")
 
+    @property
+    def decoder_dtype(self) -> torch.dtype:
+        """Precision of the residual stream, convolution history and KV cache."""
+        return torch.float32 if self.fp32_decoder else self.dtype
+
     def resolve_model_defaults(self) -> Config:
         """Choose capacity and cache policy once the checkpoint architecture is known."""
         model = self.model_config
         hybrid = model.is_qwen3_5
         backend, graphs = self.attention_backend, self.cuda_graph_bs
+        if self.fp32_decoder and (not hybrid or graphs or backend not in ("auto", "sdpa")):
+            raise ValueError("FP32 decoder requires Qwen3.5 with eager SDPA")
         if hybrid:
             if self.dtype != torch.bfloat16:
                 raise ValueError("Qwen3.5 requires bfloat16 weights")
@@ -340,6 +348,11 @@ def parse_args(args: list[str]) -> Config:
     parser = argparse.ArgumentParser(description="Nano-SGLang inference", allow_abbrev=False)
     parser.add_argument("--model", dest="model_path", required=True)
     parser.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    parser.add_argument(
+        "--fp32-decoder",
+        action="store_true",
+        help="Slow Qwen precision check with FP32 activations",
+    )
     parser.add_argument("--tp", type=int, default=1, help="Tensor-parallel ranks")
     parser.add_argument("--pp", type=int, default=1, help="Pipeline-parallel stages")
     parser.add_argument("--host", dest="server_host", default=Config.server_host)

@@ -348,7 +348,7 @@ class ParallelLMHead(nn.Linear):
     @torch.cuda.nvtx.range("LMHead")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Hidden states [N, H] -> logits [N, vocab], gathered from every rank."""
-        logits = F.linear(x, self.weight)  # [token, H] -> [token, local_vocab]
+        logits = F.linear(x, self.weight.to(x.dtype))  # [token, H] -> [token, local_vocab]
         if self.tp_size == 1:
             return logits
         # all_gather stacks [rank, token, local_vocab]. Sampling needs
@@ -514,10 +514,11 @@ class DecoderModel(nn.Module):
     stages, hidden states travel over NCCL. A single stage holds everything.
     """
 
-    def __init__(self, config: ModelConfig, pp: DistributedInfo, **options):
+    def __init__(self, config: ModelConfig, pp: DistributedInfo, *, fp32_decoder=False, **options):
         """Build only what this stage owns. ``options`` are DecoderLayer's family switches."""
         super().__init__()
         self.pp = pp
+        self.fp32_decoder = fp32_decoder
         first, last = pp.rank == 0, pp.rank == pp.size - 1
         self.embed_tokens = (
             VocabParallelEmbedding(config.vocab_size, config.hidden_size) if first else None
@@ -590,15 +591,27 @@ class DecoderModel(nn.Module):
             x, residual = self.embed_tokens(batch.input_ids), None
             if self.visual is not None and batch.is_prefill and batch.rotary_positions is not None:
                 self._insert_visual_features(x, batch)
+            if self.fp32_decoder:
+                x = x.float()
         else:
             # Every rank runs the same scheduler, so T needs no shape exchange.
             weight = self.layers[0].input_layernorm.weight
-            x = weight.new_empty(len(batch.positions), len(weight))  # [T, H]
-            residual = weight.new_empty(len(batch.positions), len(weight))  # [T, H]
+            dtype = torch.float32 if self.fp32_decoder else weight.dtype
+            x = weight.new_empty((len(batch.positions), len(weight)), dtype=dtype)
+            residual = torch.empty_like(x)
             torch.distributed.recv(x, rank - 1)
             torch.distributed.recv(residual, rank - 1)
         for layer in self.layers:
-            x, residual = layer(x, residual, batch, backend, rope)
+            if self.fp32_decoder:
+                # A full FP32 copy of 27B weights exceeds 96 GB. Substitute
+                # just this block's weights for the duration of this call.
+                params = {name: p.float() for name, p in layer.named_parameters()}
+                x, residual = torch.func.functional_call(
+                    layer, params, (x, residual, batch, backend, rope)
+                )
+                del params
+            else:
+                x, residual = layer(x, residual, batch, backend, rope)
         if rank < last:
             torch.distributed.send(x, rank + 1)
             torch.distributed.send(residual, rank + 1)
@@ -653,13 +666,16 @@ def create_model(
     pp_info: DistributedInfo = DistributedInfo(0, 1),
     *,
     max_seq_len: int | None = None,
+    fp32_decoder: bool = False,
 ) -> DecoderForCausalLM:
     """An unloaded decoder for the checkpoint's architecture: eval mode, no gradients."""
     architecture = model_config.architecture
     if architecture not in _ARCHITECTURES:
         raise ValueError(f"Unsupported model architecture: {architecture}")
     options = _ARCHITECTURES[architecture]
-    model = DecoderForCausalLM(model_config, pp=pp_info, max_seq_len=max_seq_len, **options)
+    model = DecoderForCausalLM(
+        model_config, pp=pp_info, max_seq_len=max_seq_len, fp32_decoder=fp32_decoder, **options
+    )
     return model.eval().requires_grad_(False)
 
 

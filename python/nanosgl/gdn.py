@@ -125,7 +125,7 @@ class GatedDeltaNet(nn.Module):
 
 
 def delta_rule(q, k, v, g, beta, state):
-    """Read the update one token at a time on CPU. FLA parallelizes it on GPU.
+    """Use FLA for BF16 on CUDA and the explicit recurrence for FP32 or CPU.
 
     Each matrix [Dk, Dv] maps a key to a prediction. A rank-one correction
     writes the error along that key. Query the matrix *after* the write.

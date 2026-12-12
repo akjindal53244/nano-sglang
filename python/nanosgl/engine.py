@@ -330,7 +330,10 @@ class Engine:
         # Allocate parameters on the GPU, then copy each checkpoint shard into place.
         with torch.device(self.device), torch_dtype(config.dtype):
             self.model = create_model(
-                config.model_config, pp_info=config.pp_info, max_seq_len=config.max_seq_len
+                config.model_config,
+                pp_info=config.pp_info,
+                max_seq_len=config.max_seq_len,
+                fp32_decoder=config.fp32_decoder,
             )
         load_weights(self.model, config.model_path, config.model_config, config.pp_info)
         self.state_pool = None
@@ -340,7 +343,7 @@ class Engine:
                 self.model.model.num_linear_layers,
                 config.max_running_req,
                 self.device,
-                config.dtype,
+                config.decoder_dtype,
             )
             pool = self.state_pool
             logger.info(f"Recurrent state uses {format_memory(pool.conv.nbytes + pool.ssm.nbytes)}")
@@ -363,7 +366,7 @@ class Engine:
             num_pages=div_ceil(slots[-1] + 1, config.page_size),
             page_size=config.page_size,
             device=self.device,
-            dtype=config.dtype,
+            dtype=config.decoder_dtype,
         )
         self.attn_backend = create_attention_backend(
             config.attention_backend,
@@ -516,7 +519,7 @@ class Engine:
             * config.model_config.head_dim
             * div_even(config.model_config.num_kv_heads, config.tp_info.size, allow_replicate=True)
             * config.page_size
-            * config.dtype.itemsize
+            * config.decoder_dtype.itemsize
             * layers
         )
         num_pages = config.num_page_override
@@ -534,8 +537,8 @@ class Engine:
                 # chunk needs expanded K and V, one gather and a causal mask.
                 tp = config.tp_info.size
                 heads = 2 * (model.num_qo_heads // tp) + max(1, model.num_kv_heads // tp)
-                scratch = heads * model.head_dim * config.dtype.itemsize
-                scratch += (1 + config.dtype.itemsize) * config.max_extend_tokens
+                scratch = heads * model.head_dim * config.decoder_dtype.itemsize
+                scratch += (1 + config.decoder_dtype.itemsize) * config.max_extend_tokens
                 # Temporary storage grows with the longest single prefix, then
                 # stops growing once that request reaches the context limit.
                 num_pages = max(

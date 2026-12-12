@@ -452,10 +452,15 @@ def test_graph_page_table_keeps_a_partial_final_page():
     assert backend.capture.page_table.shape == (4, 1)
 
 
-def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage():
+@pytest.mark.parametrize("precise", [False, True])
+def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage(precise):
     """Two full layers on stage one determine page capacity even for a linear-only stage."""
     config = Config(
-        "unused", pp_info=DistributedInfo(0, 2), memory_ratio=1.0, max_extend_tokens=512
+        "unused",
+        pp_info=DistributedInfo(0, 2),
+        memory_ratio=1.0,
+        max_extend_tokens=512,
+        fp32_decoder=precise,
     )
     layers = ("linear_attention",) * 4 + ("full_attention",) * 2
     model = SimpleNamespace(
@@ -470,9 +475,10 @@ def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage():
     engine = object.__new__(Engine)
     engine.ranks_per_gpu = 1
     engine._sync_get_memory = lambda: 1 << 30
-    scratch = 2048 * ((2 * 24 + 4) * 256 * 2 + 512 * 3)
+    width = 4 if precise else 2
+    scratch = 2048 * ((2 * 24 + 4) * 256 * width + 512 * (1 + width))
     assert engine._determine_num_pages(2 << 30, 0, config) == ((1 << 30) - scratch) // (
-        2 * 2 * 4 * 256 * 2
+        2 * 2 * 4 * 256 * width
     )
 
 

@@ -149,7 +149,8 @@ def _video(source, processor, remaining):
             raise ValueError("A video needs 2 to 768 PIL frames")
         if sum(f.width * f.height for f in source) > remaining:
             raise ValueError("Too many video pixels")
-        return source, {"total_num_frames": count, "fps": 24, "frames_indices": list(range(count))}
+        frames = [f if f.mode == "RGB" else f.convert("RGB") for f in source]
+        return frames, {"total_num_frames": count, "fps": 24, "frames_indices": list(range(count))}
 
     # Inspect the stream before allocating RGB frames. Opening an in-memory
     # MP4 explicitly prevents a playlist from resolving arbitrary URLs.
@@ -159,11 +160,14 @@ def _video(source, processor, remaining):
             raise ValueError("Expected a short MP4 with frame count and frame rate")
         info = VideoMetadata(total_num_frames=stream.frames, fps=float(stream.average_rate))
         indices = processor.sample_frames(metadata=info).tolist()
-        if len(indices) * stream.height * stream.width > remaining:
+        # PyAV updates the stream's dimensions as it decodes. Every frame
+        # must match the dimensions used to reserve this clip's pixel budget.
+        width, height = stream.width, stream.height
+        if len(indices) * height * width > remaining:
             raise ValueError("Too many video pixels. Use a shorter or smaller clip.")
         frames = []
         for i, frame in enumerate(container.decode(stream)):
-            if frame.width != stream.width or frame.height != stream.height:
+            if (frame.width, frame.height) != (width, height):
                 raise ValueError("Video dimensions changed")
             if i in indices:
                 frames.append(frame.to_image())
@@ -247,8 +251,16 @@ class MediaProcessor:
                         raise ValueError("Too many image pixels")
                     images.append(ImageOps.exif_transpose(image).convert("RGB"))
                 else:
-                    data, info = _video(source, self.processor.video_processor, remaining)
+                    processor = self.processor.video_processor
+                    data, info = _video(source, processor, remaining)
                     remaining -= sum(frame.width * frame.height for frame in data)
+                    # HF normally repeats the last frame after resizing. Pad
+                    # first so the resize budget counts every temporal patch.
+                    # Repeating its index keeps the original timestamp.
+                    pad = -len(data) % processor.temporal_patch_size
+                    data.extend([data[-1]] * pad)
+                    indices = info["frames_indices"]
+                    indices.extend([indices[-1]] * pad)
                     videos.append(data)
                     metadata.append(info)
                 parts.append({"type": kind})

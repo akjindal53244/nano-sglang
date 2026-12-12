@@ -1,7 +1,10 @@
 """The visual processor defines token counts, pixel order and rotary positions."""
 
 import base64
+import os
 from dataclasses import replace
+from fractions import Fraction
+from io import BytesIO
 
 import av
 import pytest
@@ -121,6 +124,65 @@ def test_local_and_inline_files(media, tmp_path):
     assert "<0.2 seconds>" in rendered and "<1.5 seconds>" in rendered
     for key, tensor in local.inputs.items():
         assert torch.equal(tensor, inline.inputs[key]), key
+
+
+def test_mp4_cannot_outgrow_its_pixel_budget(media, monkeypatch):
+    """Motion JPEG allows successive frames to change the live stream dimensions."""
+    clip = BytesIO()
+    with av.open(clip, "w", format="mp4") as output:
+        stream = output.add_stream("mjpeg", rate=2)
+        stream.width = stream.height = 64
+        stream.pix_fmt = "yuvj420p"
+        for i, side in enumerate([64, 64, 96, 96]):
+            jpeg = BytesIO()
+            Image.new("RGB", (side, side)).save(jpeg, "JPEG")
+            packet = av.Packet(jpeg.getvalue())
+            packet.stream = stream
+            packet.time_base = Fraction(1, 2)
+            packet.pts = packet.dts = i
+            output.mux(packet)
+    monkeypatch.setattr("nanosgl.media.MAX_PIXELS", 4 * 64 * 64)
+    with pytest.raises(ValueError, match="dimensions changed"):
+        media.prepare(chat(uri("video/mp4", clip.getvalue())))
+
+
+@pytest.mark.parametrize("mode", ["L", "RGBA"])
+def test_sampled_frames_are_converted_to_rgb(media, mode):
+    """A sampled PIL sequence has the same RGB convention as decoded MP4 frames."""
+    frame = Image.new(mode, (96, 64), "red")
+
+    def pixels(image):
+        prompt = media.prepare(chat({"type": "video", "video": [image, image]}))
+        return prompt.inputs["pixel_values_videos"]
+
+    assert torch.equal(pixels(frame), pixels(frame.convert("RGB")))
+    assert frame.mode == mode
+
+
+def test_each_clip_budgets_its_own_temporal_padding(media, monkeypatch):
+    """Each video gets 128 patches. Seven frames end at 6/24 s even after padding."""
+    monkeypatch.setattr("nanosgl.media.MAX_PATCHES", 256)
+    frame = Image.new("RGB", (128, 128), "red")
+    clips = [{"type": "video", "video": [frame] * n} for n in (5, 7)]
+    prompt = media.prepare(chat(*clips))
+    assert prompt.inputs["video_grid_thw"].tolist() == [[3, 6, 6], [4, 4, 4]]
+    assert "<0.3 seconds>" not in media.processor.decode(prompt.input_ids)
+    assert [len(clip["video"]) for clip in clips] == [5, 7]
+
+
+@pytest.mark.skipif(not os.getenv("NANOSGL_QWEN_PATH"), reason="requires local Qwen3.8 processor")
+def test_odd_hd_clips_fit_the_same_grid_as_explicit_padding():
+    """The checkpoint processor must resize five or seven HD frames within 8,192 patches."""
+    processor = MediaProcessor(os.environ["NANOSGL_QWEN_PATH"])
+    frame = Image.new("RGB", (1280, 720), "red")
+
+    def grid(count):
+        prompt = processor.prepare(chat({"type": "video", "video": [frame] * count}))
+        assert len(prompt.inputs["pixel_values_videos"]) <= 8192
+        return prompt.inputs["video_grid_thw"].tolist()
+
+    assert grid(5) == grid(6)
+    assert grid(7) == grid(8)
 
 
 @pytest.mark.parametrize(

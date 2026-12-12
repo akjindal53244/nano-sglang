@@ -17,7 +17,7 @@ import triton.language as tl
 from nanosgl.config import ModelConfig
 from nanosgl.core import Batch
 from nanosgl.distributed import get_tp_info
-from nanosgl.model import RowParallelLinear, copy_into
+from nanosgl.model import RowParallelLinear, column_linear, copy_into, load_output_shard
 from nanosgl.utils import div_even
 from torch import nn
 from torch.nn import functional as F
@@ -48,11 +48,6 @@ class RecurrentStatePool:
         self.ssm = torch.empty(
             num_layers, num_slots, hv, dk, dv, device=device, dtype=torch.float32
         )
-
-
-def _load_heads(param: nn.Parameter, value: torch.Tensor, shard=None) -> int:
-    """Z, B, A, dt_bias and A_log all split by value head."""
-    return copy_into(param.data, value, get_tp_info())
 
 
 class RMSNormGated(nn.Module):
@@ -87,14 +82,12 @@ class GatedDeltaNet(nn.Module):
             channels, channels, config.linear_conv_kernel_dim, groups=channels, bias=False
         )
         self.in_proj_qkv.weight.weight_loader = self.conv1d.weight.weight_loader = self._load_qkv
-        self.in_proj_z = nn.Linear(hidden, hv * dv, bias=False)
-        self.in_proj_b = nn.Linear(hidden, hv, bias=False)
-        self.in_proj_a = nn.Linear(hidden, hv, bias=False)
+        self.in_proj_z = column_linear(hidden, hv * dv)
+        self.in_proj_b = column_linear(hidden, hv)
+        self.in_proj_a = column_linear(hidden, hv)
         self.A_log = nn.Parameter(torch.empty(hv, dtype=torch.float32))
         self.dt_bias = nn.Parameter(torch.empty(hv))
-        for proj in (self.in_proj_z, self.in_proj_b, self.in_proj_a):
-            proj.weight.weight_loader = _load_heads
-        self.A_log.weight_loader = self.dt_bias.weight_loader = _load_heads
+        self.A_log.weight_loader = self.dt_bias.weight_loader = load_output_shard
         self.norm = RMSNormGated(dv, config.rms_norm_eps)
         self.out_proj = RowParallelLinear(config.linear_num_value_heads * dv, hidden)
 
@@ -250,8 +243,8 @@ def slot_rows(pool, slots, update=None):
 @triton.jit
 def _copy_rows(Pool, Rows, Slots, width: tl.constexpr, block: tl.constexpr, write: tl.constexpr):
     """A negative slot reads zeros and writes nothing, even during graph capture."""
-    row = tl.program_id(0)
-    slot = tl.load(Slots + row)
+    row = tl.program_id(0).to(tl.int64)
+    slot = tl.load(Slots + row).to(tl.int64)
     col = tl.program_id(1) * block + tl.arange(0, block)
     valid = (slot >= 0) & (col < width)
     source = Pool + slot * width + col

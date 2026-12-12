@@ -157,8 +157,6 @@ class RotaryEmbedding:
 
         from flashinfer import apply_rope_with_cos_sin_cache_inplace
 
-        # For text the three M-RoPE axes have identical positions. The cache
-        # width gives FlashInfer the rotated prefix, e.g. 64 of 256 coordinates.
         apply_rope_with_cos_sin_cache_inplace(
             positions=positions,
             query=query,
@@ -292,6 +290,18 @@ def load_vocab_shard(param: nn.Parameter, value: torch.Tensor, shard, vocab_size
     return param.numel()
 
 
+def load_output_shard(param: nn.Parameter, value: torch.Tensor, shard=None, *, tp=None) -> int:
+    """Split by output feature. Each rank keeps the corresponding weight rows."""
+    return copy_into(param.data, value, tp or get_tp_info())
+
+
+def column_linear(input_size: int, local_size: int, tp=None) -> nn.Linear:
+    """One output shard of a bias-free linear layer. Keep the checkpoint's name and shape."""
+    layer = nn.Linear(input_size, local_size, bias=False)
+    layer.weight.weight_loader = partial(load_output_shard, tp=tp)
+    return layer
+
+
 class RowParallelLinear(nn.Linear):
     """Each rank multiplies its input shard; the partial outputs are summed."""
 
@@ -356,49 +366,57 @@ class GatedFeedForward(nn.Module):
     """SwiGLU: down(silu(gate(x)) * up(x))."""
 
     def __init__(self, config: ModelConfig):
-        """Pack gate and up together for loading and tensor parallelism."""
+        """Qwen keeps HF's two GEMM shapes because fusing can change BF16 rounding."""
         super().__init__()
         local_size = div_even(config.intermediate_size, get_tp_info().size)
-        # Packed [local gate, local up]: the loader shards each before placing it.
-        self.gate_up_proj = nn.Linear(config.hidden_size, 2 * local_size, bias=False)
-        self.gate_up_proj.weight.weight_loader = partial(load_column_shard, local_size=local_size)
+        self.gate_up_proj = None
+        if config.is_qwen3_5:
+            self.gate_proj = column_linear(config.hidden_size, local_size)
+            self.up_proj = column_linear(config.hidden_size, local_size)
+        else:
+            self.gate_up_proj = nn.Linear(config.hidden_size, 2 * local_size, bias=False)
+            self.gate_up_proj.weight.weight_loader = partial(
+                load_column_shard, local_size=local_size
+            )
         self.down_proj = RowParallelLinear(config.intermediate_size, config.hidden_size)
-        self.separate_projections = config.is_qwen3_5
 
     @torch.cuda.nvtx.range("MLP")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """[T, H] -> [T, H]."""
-        if self.separate_projections:
-            # As with QKV, match HF's GEMM shapes. Packing gate and up into
-            # one matmul changes BF16 rounding even in the first block.
-            gate, up = (F.linear(x, w) for w in self.gate_up_proj.weight.chunk(2))
-            return self.down_proj(F.silu(gate) * up)
+        if self.gate_up_proj is None:
+            return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
         return self.down_proj(silu_and_mul(self.gate_up_proj(x)))
 
 
 class RotaryAttention(nn.Module):
-    """Self-attention with rotary positions, over one fused QKV projection.
+    """Self-attention with rotary positions and an optional per-head output gate.
 
     The backend does the attention itself, and writes the new K and V to the cache.
     """
 
     def __init__(self, config: ModelConfig, layer_id: int, attention_bias: bool, qk_norm: bool):
-        """Size the fused projection for this rank's heads, and attach its checkpoint loader."""
+        """Shard whole heads so a query and its gate always live on the same rank."""
         super().__init__()
-        tp_size = get_tp_info().size
-        self.num_q_heads = div_even(config.num_qo_heads, tp_size)
-        # TP may exceed the number of KV heads: adjacent ranks then replicate a head.
-        self.num_kv_heads = div_even(config.num_kv_heads, tp_size, allow_replicate=True)
+        tp = get_tp_info()
+        self.num_q_heads = div_even(config.num_qo_heads, tp.size)
+        self.num_kv_heads = div_even(config.num_kv_heads, tp.size, allow_replicate=True)
         self.head_dim, self.layer_id = config.head_dim, layer_id
-        self.total_kv_heads = config.num_kv_heads
         self.gated = config.attn_output_gate
-        self.query_rows = self.num_q_heads * self.head_dim * (2 if self.gated else 1)
+        self.query_rows = self.num_q_heads * self.head_dim
         self.kv_rows = self.num_kv_heads * self.head_dim
-        self.qkv_proj = nn.Linear(
-            config.hidden_size, self.query_rows + 2 * self.kv_rows, bias=attention_bias
-        )
-        for param in self.qkv_proj.parameters():
-            param.weight_loader = self._load_qkv
+        # When ranks outnumber KV heads, adjacent ranks replicate one head.
+        heads = config.num_kv_heads
+        self.kv_tp = DistributedInfo(tp.rank * heads // tp.size, heads) if heads < tp.size else tp
+        if self.gated:
+            self.q_proj = column_linear(config.hidden_size, 2 * self.query_rows)
+            self.k_proj = column_linear(config.hidden_size, self.kv_rows, self.kv_tp)
+            self.v_proj = column_linear(config.hidden_size, self.kv_rows, self.kv_tp)
+        else:
+            self.qkv_proj = nn.Linear(
+                config.hidden_size, self.query_rows + 2 * self.kv_rows, bias=attention_bias
+            )
+            for param in self.qkv_proj.parameters():
+                param.weight_loader = self._load_qkv
         self.o_proj = RowParallelLinear(config.num_qo_heads * self.head_dim, config.hidden_size)
         norm = GemmaRMSNorm if self.gated else RMSNorm
         self.q_norm = norm(self.head_dim, config.rms_norm_eps) if qk_norm else None
@@ -408,32 +426,25 @@ class RotaryAttention(nn.Module):
         """Place this rank's heads of q_proj, k_proj, or v_proj in the packed [Q | K | V]."""
         tp = get_tp_info()
         if shard == "q":
-            # A complete Qwen3.5 head includes both its query and its output gate.
             return copy_into(param.data[: self.query_rows], value, tp)
         if shard not in ("k", "v"):
             raise ValueError("Expected separate q_proj, k_proj, and v_proj tensors")
-        if self.total_kv_heads < tp.size:  # Adjacent ranks replicate one KV head.
-            head = tp.rank * self.total_kv_heads // tp.size
-            tp = DistributedInfo(head, self.total_kv_heads)
         start = self.query_rows + (self.kv_rows if shard == "v" else 0)
-        return copy_into(param.data.narrow(0, start, self.kv_rows), value, tp)
+        return copy_into(param.data.narrow(0, start, self.kv_rows), value, self.kv_tp)
 
     @torch.cuda.nvtx.range("Attention")
     def forward(
         self, x: torch.Tensor, batch: Batch, backend: AttentionBackend, rope: RotaryEmbedding
     ) -> torch.Tensor:
         """x [T, H] -> [T, H]: project, rotate Q and K, then attend over each request's prefix."""
-        sizes = [self.query_rows, self.kv_rows, self.kv_rows]
         if self.gated:
-            # Share the packed loader, but keep HF's three GEMM shapes. A wider
-            # GEMM can choose a different reduction order on small BF16 batches.
-            weights = self.qkv_proj.weight.split(sizes)
-            q, k, v = (F.linear(x, weight) for weight in weights)
+            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
             # [Q0, gate0, Q1, gate1, ...]. Only Q and K are normalized and rotated.
             q, gate = q.view(len(x), self.num_q_heads, 2, self.head_dim).unbind(2)
             q = self.q_norm(q.contiguous().view(-1, self.head_dim)).view(len(x), -1)
             k = self.k_norm(k.contiguous().view(-1, self.head_dim)).view(len(x), -1)
         else:
+            sizes = [self.query_rows, self.kv_rows, self.kv_rows]
             q, k, v = self.qkv_proj(x).split(sizes, dim=-1)
             if self.q_norm is not None:
                 self.q_norm.forward_inplace(q.view(-1, self.num_q_heads, self.head_dim))
@@ -769,7 +780,7 @@ def load_weights(model: nn.Module, model_path: str, config: ModelConfig, pp: Dis
                 key = _stage_key(key, config, pp)
                 if key is None:
                     continue
-                target, shard = _packed_target(key)
+                target, shard = (key, None) if config.is_qwen3_5 else _packed_target(key)
                 if target not in params:
                     raise KeyError(f"Checkpoint tensor {name} has no parameter {target}")
                 # A repeated slice could stand in for a missing one of equal size.

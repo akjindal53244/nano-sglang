@@ -122,11 +122,13 @@ def test_query_gate_pairs_survive_tp(checkpoint, monkeypatch, size):
     for rank in range(size):
         monkeypatch.setattr("nanosgl.distributed._TP_INFO", DistributedInfo(rank, size))
         attention = RotaryAttention(config, 0, attention_bias=False, qk_norm=True)
-        weight = attention.qkv_proj.weight
-        weight.weight_loader(weight, q, "q")
-        weight.weight_loader(weight, k, "k")
-        expected = torch.cat([q.chunk(size)[rank], k.chunk(2)[2 * rank // size]])
-        assert torch.equal(weight[: len(expected)], expected)
+        for layer, value, expected in (
+            (attention.q_proj, q, q.chunk(size)[rank]),
+            (attention.k_proj, k, k.chunk(2)[2 * rank // size]),
+            (attention.v_proj, -k, (-k).chunk(2)[2 * rank // size]),
+        ):
+            layer.weight.weight_loader(layer.weight, value)
+            assert torch.equal(layer.weight, expected)
         assert attention.o_proj.in_features == 8 * 64 // size
 
 

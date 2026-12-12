@@ -158,13 +158,13 @@ The scoring pass continues through it so both histories stay the same.
 
 With SDPA, all 13,312 forced scores and both stop checks agreed exactly.
 The free run batches the two prompts together in Nano, while HF generates
-one at a time. The first different choices occurred at tokens 155 and 378
+one at a time. The first different choices occurred at tokens 280 and 378
 (counting from one). This is why we report both fixed-history scores and
 free generation.
 
-With paged FA2 the first large discrepancy arose during decode. Disabling
-both graphs and overlap in an additional FA2 experiment still exceeded the
-limit, reaching 11.293 nats. Changing the attention implementation alone
+With paged FA2 the first large discrepancy arose during decode. An earlier
+experiment before the MLP projection change also exceeded the limit with
+graphs and overlap disabled. Changing the attention implementation alone
 can affect future recurrent updates. This comparison does not establish a
 defect in the FA2 kernel. We keep that route opt-in while investigating.
 

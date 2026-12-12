@@ -861,6 +861,13 @@ def check_long_replays(reports, reference, chunk):
         metrics, errors = parity.verdict(run, hf, "dense")
         if name == "nanosgl-long":
             assert not errors, (metrics, errors)
+            # Free generation batches the two prompts together. A new projection
+            # shape can move a near tie even when forced scores stay identical.
+            first = [
+                next((i for i, (x, y) in enumerate(zip(a, b), 1) if x != y), None)
+                for a, b in zip(run["greedy"], hf["greedy"], strict=True)
+            ]
+            assert f"tokens {first[0]} and {first[1]}" in guide
         for a, b, ids in zip(run["logprobs"], hf["logprobs"], hf["prompts"], strict=True):
             assert a[: len(ids)] == b[: len(ids)]
         greedy = f"{metrics['greedy_identical']}/{metrics['prompts']}"

@@ -807,3 +807,48 @@ def test_committed_reports_pass_and_the_published_tables_show_them():
             for stem in (single, "nanosgl-pp2")
         )
         assert all(one[key] == two[key] for key in ("logprobs", "top_logprobs", "greedy")), name
+
+
+def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):
+    """An offline BF16 fixture must reload, tokenize, and preserve state at every seam."""
+    import inspect
+
+    import torch
+    from make_tiny_checkpoints import make_qwen3_5
+    from safetensors import safe_open
+    from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
+
+    # Use HF's CPU reference even in environments that also have FLA installed.
+    for name in (
+        "causal_conv1d_fn",
+        "causal_conv1d_update",
+        "torch_chunk_gated_delta_rule",
+        "torch_recurrent_gated_delta_rule",
+    ):
+        monkeypatch.setattr(hf, name, inspect.unwrap(getattr(hf, name)))
+    make_qwen3_5(tmp_path)
+    with safe_open(tmp_path / "model.safetensors", framework="pt") as weights:
+        assert any(key.startswith("model.visual.") for key in weights.keys())
+        assert all(weights.get_slice(key).get_dtype() == "BF16" for key in weights.keys())
+        first = "model.language_model.layers.0."
+        assert weights.get_tensor(first + "linear_attn.A_log").shape == (12,)
+        assert weights.get_tensor(first + "input_layernorm.weight").count_nonzero()
+    tokenizer = AutoTokenizer.from_pretrained(tmp_path)
+    assert len(tokenizer) == 512
+    assert tokenizer.decode(tokenizer.encode(parity.RAW[0])) == parity.RAW[0]
+    for prompt in parity.prompt_texts(tokenizer):
+        ids = parity.tokenize(tokenizer, prompt)
+        assert 0 < len(ids) <= 4096 - parity.STOP_BUDGET
+        assert all(0 <= token <= 500 for token in ids)
+    model = Qwen3_5ForConditionalGeneration.from_pretrained(tmp_path, dtype=torch.float32)
+    assert model.generation_config.eos_token_id == [3, 2]
+    with torch.inference_mode():
+        ids = torch.arange(20, 62)[None]
+        expected = model(ids, use_cache=False).logits
+        cache, chunks = None, []
+        for chunk in ids.split([5, 17, 19, 1], dim=1):
+            output = model(chunk, past_key_values=cache, use_cache=True)
+            cache = output.past_key_values
+            chunks.append(output.logits)
+        torch.testing.assert_close(torch.cat(chunks, dim=1), expected, atol=1e-5, rtol=1e-5)

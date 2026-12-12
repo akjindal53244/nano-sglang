@@ -1,16 +1,19 @@
-"""The hybrid text decoder, including a CPU comparison to the conditional model."""
+"""The hybrid multimodal decoder, including a CPU comparison to the conditional model."""
 
 import inspect
 import json
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from make_tiny_checkpoints import make_qwen3_5
 from nanosgl.config import Config
+from nanosgl.core import Batch, Request, SamplingParams
 from nanosgl.distributed import DistributedInfo
 from nanosgl.gdn import RecurrentStatePool
+from nanosgl.media import MediaProcessor
 from nanosgl.model import (
     ResidualGemmaRMSNorm,
     RotaryAttention,
@@ -18,7 +21,9 @@ from nanosgl.model import (
     create_model,
     load_weights,
 )
+from nanosgl.scheduler import Scheduler
 from nanosgl.utils import torch_dtype
+from PIL import Image
 from safetensors.torch import load_file, save_file
 from torch.nn import functional as F
 from transformers import Qwen3_5ForConditionalGeneration
@@ -97,9 +102,12 @@ def test_stage_local_indices_and_hf_key_mapping(checkpoint):
         assert linear.norm.weight.dtype == torch.bfloat16
         assert torch.equal(linear.norm.weight, weights[prefix + "norm.weight"])
         if rank == 0:
+            for name, param in stage.visual.named_parameters():
+                assert torch.equal(param, weights["model.visual." + name])
             assert model.rope is None
             assert stage.layers[1].linear_attn.layer_id == 1
         else:
+            assert stage.visual is None
             assert model.rope.cos_sin_cache.shape == (37, 16)
             assert stage.layers[1].self_attn.layer_id == 0
             assert torch.equal(model.lm_head.weight, weights["lm_head.weight"])
@@ -152,11 +160,17 @@ def test_checkpoint_index_covers_exact_shard_membership(checkpoint, tmp_path):
         load()
 
 
-def test_bad_text_tensors_are_rejected(checkpoint, tmp_path):
+def test_bad_checkpoint_tensors_are_rejected(checkpoint, tmp_path):
     """Refuse unknown towers, missing layers, wrong shapes and unintended dtype casts."""
     tensors = load_file(checkpoint.model_path + "/model.safetensors")
     config = checkpoint.model_config
     model = create_model(config)
+    vision = next(name for name in tensors if name.startswith("model.visual."))
+    saved = tensors.pop(vision)
+    save_file(tensors, tmp_path / "model.safetensors")
+    with pytest.raises(ValueError, match="did not fill"):
+        load_weights(model, str(tmp_path), config, ONE)
+    tensors[vision] = saved
     key = "model.language_model.layers.0.linear_attn.A_log"
     weight = tensors.pop(key)
     for replacement, error, match in [
@@ -194,8 +208,9 @@ class CPUAttention:
         ).transpose(0, 1)
 
 
+@pytest.mark.parametrize("visual", [False, True])
 @torch.inference_mode()
-def test_tiny_logits_match_transformers_across_chunks_and_decode(checkpoint, monkeypatch):
+def test_tiny_logits_match_transformers_across_chunks_and_decode(checkpoint, monkeypatch, visual):
     """Replay the same BF16 weights in FP32 against an independent full-sequence HF forward."""
 
     # Bypass Transformers' optional CUDA dispatch and run its own PyTorch functions.
@@ -206,23 +221,58 @@ def test_tiny_logits_match_transformers_across_chunks_and_decode(checkpoint, mon
     load_weights(model, checkpoint.model_path, config, ONE)
     hf = Qwen3_5ForConditionalGeneration(checkpoint.hf_config).eval()
     hf.load_state_dict(load_file(checkpoint.model_path + "/model.safetensors"))
-    ids = torch.tensor([2, 56, 234, 128, 41, 43, 32, 66, 4, 7, 11])
-    expected = hf(ids[None, :], use_cache=False).logits[0]
-    attention = CPUAttention()
-    pool = RecurrentStatePool(config, 3, 1, "cpu", torch.float32)
-    logits = []
-    for start, stop in [(0, 5), (5, 6), (6, 9), (9, 10), (10, 11)]:
-        prefill = start < 9
-        batch = SimpleNamespace(
-            input_ids=ids[start:stop],
-            positions=torch.arange(start, stop),
-            state_pool=pool,
-            is_prefill=prefill,
-            last_token_indices=torch.arange(stop - start),
-            linear_metadata=SimpleNamespace(
-                slots=torch.tensor([0]),
-                prefill=[(0, slice(0, stop - start), start > 0)] if prefill else None,
-            ),
+    media, inputs = None, {}
+    prompt_ids = [2, 56, 234, 128, 41, 43, 32, 66, 4]
+    cuts = [5, 6]
+    if visual:
+        red = Image.new("RGB", (96, 64), "red")
+        blue = Image.new("RGB", (64, 96), "blue")
+        content = [
+            {"type": "image", "image": red},
+            {"type": "video", "video": [red] * 4},
+            {"type": "image", "image": blue},
+            {"type": "text", "text": "Describe."},
+        ]
+        media = MediaProcessor(checkpoint.model_path).prepare(
+            [{"role": "user", "content": content}]
         )
+        prompt_ids = media.input_ids
+        inputs = dict(media.inputs)
+        kinds = inputs["mm_token_type_ids"]
+        inputs["mm_token_type_ids"] = F.pad(kinds, (0, 2))  # Both decode steps are text.
+        # Cut inside each modality, including a one-token continuation.
+        image = prompt_ids.index(hf.config.image_token_id)
+        video = prompt_ids.index(hf.config.video_token_id)
+        cuts = [image + 1, image + 2, video + 1, video + 2]
+    ids = torch.tensor(prompt_ids + [7, 11])
+    expected = hf(ids[None, :], **inputs, use_cache=False).logits[0]
+
+    # Drive the real scheduler's position and state preparation. Only the
+    # GPU page allocator, graph padding and attention backend are stand-ins.
+    attention = CPUAttention()
+    scheduler = object.__new__(Scheduler)
+    scheduler.device, scheduler.config = torch.device("cpu"), checkpoint
+    scheduler.cache_manager = Mock()
+    scheduler.engine = SimpleNamespace(
+        page_table=torch.arange(len(ids))[None, :],
+        graph_runner=SimpleNamespace(pad_batch=lambda b: setattr(b, "padded_reqs", b.reqs)),
+        attn_backend=Mock(),
+        state_pool=RecurrentStatePool(config, 3, 1, "cpu", torch.float32),
+    )
+    req = Request(0, prompt_ids, SamplingParams(), table_idx=0, media=media)
+    calls, logits = [], []
+    model.model.visual.register_forward_hook(lambda *args: calls.append(1))
+    for stop in [*cuts, len(prompt_ids), len(ids) - 1, len(ids)]:
+        start = req.cached_len
+        req.scheduled_len = stop
+        batch = Batch([req], "prefill" if start < len(prompt_ids) else "decode")
+        scheduler._prepare_batch(batch)
+        if batch.is_decode:
+            assert req.media is None and not req.visual_features
+            batch.input_ids = ids[start:stop]
+        # Check every row, including the logits before a chunk boundary.
+        batch.last_token_indices = torch.arange(stop - start)
         logits.append(model(batch, attention))
+        req.advance_after_forward()
+    assert len(calls) == (2 if visual else 0)
     torch.testing.assert_close(torch.cat(logits), expected, atol=1e-5, rtol=1e-5)

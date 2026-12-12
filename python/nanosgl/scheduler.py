@@ -22,6 +22,7 @@ from nanosgl.engine import (
     prepare_sampling_args,
 )
 from nanosgl.kvcache import KVCacheManager
+from nanosgl.media import MediaPrompt
 from nanosgl.utils import align_ceil, load_eos_token_ids, load_tokenizer
 
 
@@ -98,8 +99,11 @@ class Scheduler:
         waiting = self.pending or self.running or self.in_flight
         return not (waiting or self.rejected or self.aborted)
 
-    def submit(self, uid: int, input_ids: list[int], params: SamplingParams) -> None:
+    def submit(self, uid: int, input_ids: list[int] | MediaPrompt, params: SamplingParams) -> None:
         """Queue a request. If it cannot run, the next step returns its error."""
+        media = input_ids if isinstance(input_ids, MediaPrompt) else None
+        if media is not None:
+            input_ids = media.input_ids
         room = self.engine.max_seq_len - len(input_ids)
         if not input_ids or room < 1:
             error = (
@@ -122,13 +126,29 @@ class Scheduler:
             error = f"Prompt token IDs must be integers in [0, {vocab_size})."
             self.rejected.append(Output(uid, None, error=error))
             return
-        if not self.excluded_ids.isdisjoint(ids):
+        forbidden = self.excluded_ids.intersection(ids)
+        if media is not None:
+            config = self.config.hf_config
+            try:
+                media.validate(config)
+            except ValueError as error:
+                self.rejected.append(Output(uid, None, error=str(error)))
+                return
+            forbidden = forbidden.difference(
+                (
+                    config.image_token_id,
+                    config.video_token_id,
+                    config.vision_start_token_id,
+                    config.vision_end_token_id,
+                )
+            )
+        if forbidden:
             error = "Text prompts cannot contain media placeholders or unassigned token IDs."
             self.rejected.append(Output(uid, None, error=error))
             return
         # Clip a copy: callers often share one SamplingParams between prompts.
         params = replace(params, max_tokens=min(params.max_tokens, room))
-        self.pending.append(Request(uid, ids, params))
+        self.pending.append(Request(uid, ids, params, media=media))
 
     def abort(self, uid: int) -> None:
         """Stop a request wherever it is. It returns no more tokens."""
@@ -241,6 +261,20 @@ class Scheduler:
         positions = list(chain(*(range(r.cached_len, r.scheduled_len) for r in reqs)))
         token_rows = list(chain(*([r.table_idx] * r.num_new_tokens for r in reqs)))
         batch.positions = make_device_tensor(positions, torch.int32, device)
+        if batch.is_prefill and any(r.media is not None for r in reqs):
+            # Slice the complete grid, even when a chunk starts inside an image.
+            # Text in the same batch has three identical position axes.
+            coords = [
+                r.media.positions[:, r.cached_len : r.scheduled_len]
+                if r.media is not None
+                else torch.arange(r.cached_len, r.scheduled_len).expand(3, -1)
+                for r in reqs
+            ]
+            batch.rotary_positions = torch.cat(coords, dim=1).to(device)
+        elif batch.is_decode and any(r.rope_delta for r in reqs):
+            batch.rotary_positions = make_device_tensor(
+                [r.cached_len + r.rope_delta for r in reqs], torch.int32, device
+            )
         token_rows = make_device_tensor(token_rows, torch.int64, device)
         batch.out_loc = self.engine.page_table[token_rows, batch.positions.long()]  # [T] KV slots
         batch.rows = make_device_tensor([r.table_idx for r in reqs], torch.int64, device)

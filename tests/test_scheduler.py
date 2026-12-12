@@ -99,6 +99,30 @@ def test_prepared_batch_owns_its_flattened_inputs_kv_slots_and_sampling_tensors(
     assert batch.sampling_args.greedy_mask.tolist() == [False, True]
 
 
+def test_mixed_batch_keeps_logical_and_rotary_positions_separate(scheduler):
+    """A visual prefix shortens only its own rotary coordinates on the next step."""
+    scheduler.device = torch.device("cpu")
+    scheduler.engine.graph_runner = SimpleNamespace(
+        pad_batch=lambda b: setattr(b, "padded_reqs", b.reqs)
+    )
+    scheduler.engine.attn_backend = SimpleNamespace(prepare_metadata=lambda b: None)
+    coords = torch.tensor([[0, 0, 0, 0], [0, 0, 1, 1], [0, 1, 0, 1]])
+    media = SimpleNamespace(positions=coords, delta=-2)
+    visual = Request(0, [5] * 4, SamplingParams(), table_idx=0, media=media)
+    text = Request(1, [8, 9], SamplingParams(), table_idx=1)
+    batch = Batch([visual, text], "prefill")
+    scheduler._prepare_batch(batch)
+    assert batch.positions.tolist() == [0, 1, 2, 3, 0, 1]
+    assert torch.equal(batch.rotary_positions[:, :4], coords)
+    assert batch.rotary_positions[:, 4:].tolist() == [[0, 1]] * 3
+    visual.advance_after_forward()
+    text.advance_after_forward()
+    decode = Batch([text, visual], "decode")
+    scheduler._prepare_batch(decode)
+    assert decode.positions.tolist() == [2, 4]
+    assert decode.rotary_positions.tolist() == [2, 2]
+
+
 def test_graph_padding_rows_write_only_to_the_dummy_page(scheduler):
     """A decode graph pads its batch with dummy requests, whose KV writes must miss live rows.
 

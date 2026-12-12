@@ -387,8 +387,12 @@ def test_chunk_and_decode_capture_freeze_slot_ownership():
     runner.attn_backend = Mock()
     runner.graph_map = {4: Mock()}
     runner.logits = None
+    decode.positions[0] = 10
+    decode.rotary_positions = torch.tensor([7, 1, 1, 1])
     runner.replay(decode)
     assert runner.state_slots.tolist() == [2, -1, -1, -1]
+    assert runner.positions.tolist() == [7, 1, 1, 1]
+    assert decode.positions[0] == 10  # KV still counts all visual tokens.
 
 
 def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch):

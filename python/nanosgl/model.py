@@ -117,6 +117,8 @@ class RotaryEmbedding:
         assert config.head_dim in (64, 128, 256, 512), "FlashInfer RoPE head sizes"
         self.head_dim = config.head_dim
         self.partial = getattr(config, "is_qwen3_5", False)
+        if self.partial:
+            self.sections = config.rope_scaling["mrope_section"]
         inv_freq, amplitude = rope_frequencies(config)
         positions = torch.arange(max_seq_len or config.max_position, dtype=torch.float)
         freqs = torch.outer(positions, inv_freq)  # [max_seq_len, rotary_dim // 2]
@@ -127,13 +129,23 @@ class RotaryEmbedding:
     def forward(
         self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Rotate query and key [T, heads * head_dim] in place by positions [T]; return both."""
+        """Rotate by text positions [T] or time, height and width positions [3, T]."""
         if self.partial:
             # HF rounds both trigonometric factors and each product to BF16.
-            cos, sin = self.cos_sin_cache[positions].to(query.dtype).chunk(2, dim=-1)
+            table = self.cos_sin_cache[positions]
+            if positions.ndim == 2:
+                # Interleaved M-RoPE. Each frequency pair takes its angle from
+                # one axis. Start with time, then interleave height and width
+                # in both halves of the [cos | sin] table.
+                time, height, width_axis = table.view(3, len(query), 2, -1).unbind()
+                for axis, source in enumerate((height, width_axis), start=1):
+                    columns = slice(axis, 3 * self.sections[axis], 3)
+                    time[..., columns] = source[..., columns]
+                table = time.flatten(1)
+            cos, sin = table.to(query.dtype).chunk(2, dim=-1)
             width = cos.size(-1) * 2
             for tensor in (query, key):
-                prefix = tensor.view(len(positions), -1, self.head_dim)[..., :width]
+                prefix = tensor.view(len(query), -1, self.head_dim)[..., :width]
                 a, b = prefix.chunk(2, -1)
                 prefix.copy_(
                     torch.cat(
@@ -426,7 +438,8 @@ class RotaryAttention(nn.Module):
             if self.q_norm is not None:
                 self.q_norm.forward_inplace(q.view(-1, self.num_q_heads, self.head_dim))
                 self.k_norm.forward_inplace(k.view(-1, self.num_kv_heads, self.head_dim))
-        q, k = rope.forward(batch.positions, q, k)
+        coords = batch.rotary_positions if batch.rotary_positions is not None else batch.positions
+        q, k = rope.forward(coords, q, k)
         q = q.view(-1, self.num_q_heads, self.head_dim)  # [T, q_heads, head_dim]
         # The backend writes K/V at batch.out_loc, then attends over each prefix.
         output = backend.forward(q, k, v, self.layer_id, batch)  # [T, q_heads, head_dim]
@@ -498,6 +511,21 @@ class DecoderModel(nn.Module):
         self.embed_tokens = (
             VocabParallelEmbedding(config.vocab_size, config.hidden_size) if first else None
         )
+        self.visual = None
+        if first and config.is_qwen3_5:
+            # HF owns the patch encoder and merger. Their output already has
+            # decoder width, so TP ranks can each use a complete copy.
+            from transformers import AutoModel
+            from transformers.initialization import no_init_weights
+
+            if config.vision_config.out_hidden_size != config.hidden_size:
+                raise ValueError("Vision merger must output the decoder hidden size")
+            # Match HF's CPU initialization of the non-checkpointed FP32
+            # vision RoPE frequencies. Even a one-ULP change can alter BF16
+            # attention in the first block. The loader fills all parameters.
+            with torch.device("cpu"), no_init_weights():
+                vision = AutoModel.from_config(config.vision_config, attn_implementation="sdpa")
+            self.visual = vision.to(device=self.embed_tokens.weight.device).eval()
         # Layer kind is global, module names are local, and each cache starts at zero.
         self.layers = nn.ModuleList()
         self.num_full_layers = self.num_linear_layers = 0
@@ -513,11 +541,44 @@ class DecoderModel(nn.Module):
         norm = ResidualGemmaRMSNorm if config.is_qwen3_5 else ResidualRMSNorm
         self.norm = norm(config.hidden_size, config.rms_norm_eps) if last else None
 
+    def _insert_visual_features(self, x: torch.Tensor, batch: Batch) -> None:
+        """Replace placeholder embeddings with the matching rows of HF's merged features.
+
+        Each modality is packed in prompt order. Encode it once per request,
+        then copy only the features whose placeholders fall in this chunk.
+        """
+        start = 0
+        for req in batch.reqs:
+            end = start + req.num_new_tokens
+            if req.media is not None:
+                inputs = req.media.inputs
+                kinds = inputs["mm_token_type_ids"][0]
+                for kind, pixels, grid in (
+                    (1, "pixel_values", "image_grid_thw"),
+                    (2, "pixel_values_videos", "video_grid_thw"),
+                ):
+                    if pixels not in inputs:
+                        continue
+                    mask = kinds == kind  # CPU positions in the full prompt
+                    rows = mask[req.cached_len : req.scheduled_len].nonzero().flatten()
+                    if not len(rows):
+                        continue
+                    if kind not in req.visual_features:
+                        req.visual_features[kind] = self.visual(
+                            inputs[pixels].to(x), grid_thw=inputs[grid].to(x.device)
+                        ).pooler_output
+                    offset = int(mask[: req.cached_len].sum())
+                    features = req.visual_features[kind][offset : offset + len(rows)]
+                    x[start:end].index_copy_(0, rows.to(x.device), features)
+            start = end
+
     def forward(self, batch: Batch, backend: AttentionBackend, rope: RotaryEmbedding | None):
         """Final hidden states [T, H] on the last stage; None after sending them onward."""
         rank, last = self.pp.rank, self.pp.size - 1
         if rank == 0:
             x, residual = self.embed_tokens(batch.input_ids), None
+            if self.visual is not None and batch.is_prefill and batch.rotary_positions is not None:
+                self._insert_visual_features(x, batch)
         else:
             # Every rank runs the same scheduler, so T needs no shape exchange.
             weight = self.layers[0].input_layernorm.weight
@@ -569,7 +630,7 @@ _ARCHITECTURES = {
     "LlamaForCausalLM": {},
     "Qwen2ForCausalLM": {"attention_bias": True},
     "Qwen3ForCausalLM": {"qk_norm": True},
-    "Qwen3_5ForConditionalGeneration": {"qk_norm": True},  # text decoder only
+    "Qwen3_5ForConditionalGeneration": {"qk_norm": True},
     "Qwen3MoeForCausalLM": {"qk_norm": True, "use_moe": True},
     "MistralForCausalLM": {},
     "Mistral3ForConditionalGeneration": {},  # text decoder only
@@ -623,6 +684,8 @@ def _stage_key(key: str, config: ModelConfig, pp: DistributedInfo) -> str | None
         )
     first, last = pp.rank == 0, pp.rank == pp.size - 1
     tied = config.tie_word_embeddings
+    if key.startswith("model.visual."):
+        return key if first else None
     if key == "model.embed_tokens.weight":
         if first:  # With one stage, a tied head shares this very parameter.
             return key
@@ -683,12 +746,12 @@ def _checkpoint_files(folder: Path, config: ModelConfig) -> list[Path]:
     return files
 
 
-def _text_key(name: str, config: ModelConfig) -> str | None:
-    """Normalize the text tower's namespace before assigning a pipeline stage."""
+def _checkpoint_key(name: str, config: ModelConfig) -> str | None:
+    """Keep Qwen's vision tower and normalize its nested language model keys."""
     if config.is_qwen3_5:
-        if name.startswith(("model.visual.", "mtp.")):
+        if name.startswith("mtp."):
             return None
-        if name == "lm_head.weight":
+        if name.startswith("model.visual.") or name == "lm_head.weight":
             return name
         if not name.startswith("model.language_model."):
             raise KeyError(f"Unexpected Qwen checkpoint tensor {name}")
@@ -707,8 +770,8 @@ def load_weights(model: nn.Module, model_path: str, config: ModelConfig, pp: Dis
     for file in tqdm(files, desc="Loading weights", disable=not get_world_info().is_primary()):
         with safetensors.safe_open(file, framework="pt", device=device) as f:
             for name in f.keys():
-                key = _text_key(name, config)
-                if key is None:  # Skip vision and draft weights without fetching their payloads.
+                key = _checkpoint_key(name, config)
+                if key is None:  # Skip unsupported towers without fetching their payloads.
                     continue
                 key = _stage_key(key, config, pp)
                 if key is None:
@@ -722,7 +785,7 @@ def load_weights(model: nn.Module, model_path: str, config: ModelConfig, pp: Dis
                 seen.add((target, shard))
                 loader = getattr(params[target], "weight_loader", load_whole)
                 if config.is_qwen3_5 and f.get_slice(name).get_dtype() != "BF16":
-                    raise ValueError(f"Expected a BF16 text tensor for {name}")
+                    raise ValueError(f"Expected a BF16 checkpoint tensor for {name}")
                 try:
                     written[target] += loader(params[target], f.get_tensor(name), shard)
                 except ValueError as error:

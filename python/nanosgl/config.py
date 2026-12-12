@@ -48,6 +48,7 @@ class ModelConfig:
     linear_num_value_heads: int = 0
     linear_key_head_dim: int = 0
     linear_value_head_dim: int = 0
+    vision_config: PretrainedConfig | None = None
 
     @property
     def is_qwen3_5(self) -> bool:
@@ -76,8 +77,11 @@ class ModelConfig:
         qwen = getattr(config, "model_type", None) in ("qwen3_5", "qwen3_5_text")
         if qwen != (architectures == ["Qwen3_5ForConditionalGeneration"]):
             raise ValueError("Qwen3.5 requires a Qwen3_5ForConditionalGeneration checkpoint")
+        vision = getattr(config, "vision_config", None) if qwen else None
+        if qwen and vision is None:
+            raise ValueError("Expected a Qwen3.5 vision_config")
         if getattr(config, "text_config", None) is not None:
-            config = config.text_config  # A multimodal checkpoint: serve its text decoder.
+            config = config.text_config
         if (getattr(config, "model_type", None) == "qwen3_5_text") != qwen:
             raise ValueError("Expected a nested qwen3_5_text config")
 
@@ -113,6 +117,7 @@ class ModelConfig:
             moe_intermediate_size=getattr(config, "moe_intermediate_size", 0),
             norm_topk_prob=getattr(config, "norm_topk_prob", False),
             architecture=architectures[0] if architectures else "LlamaForCausalLM",
+            vision_config=vision,
             **(_qwen_fields(config, rope) if qwen else {}),
         )
 
@@ -172,9 +177,9 @@ def _qwen_fields(text: PretrainedConfig, rope: dict) -> dict:
     if not 0 < width <= text.head_dim or width % 2 or text.head_dim not in (64, 128, 256):
         raise ValueError("Unsupported head dimension or rotary width")
     sections = rope.get("mrope_section")
-    if sections is not None and (
-        len(sections) != 3 or min(sections) <= 0 or 2 * sum(sections) != width
-    ):
+    if not rope.get("mrope_interleaved", True):
+        raise ValueError("Qwen3.5 requires interleaved M-RoPE")
+    if not sections or len(sections) != 3 or min(sections) <= 0 or 2 * sum(sections) != width:
         raise ValueError("M-RoPE sections must cover all rotated pairs")
     return {
         "layer_types": tuple(layers),

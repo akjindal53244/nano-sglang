@@ -79,12 +79,13 @@ def test_text_geometry_and_stop_ids(qwen, tmp_path):
         ("partial_rotary_factor", 0.5),
         ("rope_type", "yarn"),
         ("mrope_section", [11, 11, 11]),
+        ("mrope_interleaved", False),
     ],
 )
 def test_reject_incompatible_shapes(qwen, field, value):
     """A malformed hybrid config must fail before model or cache construction."""
     text = qwen.text_config
-    if field in ("rope_type", "mrope_section"):
+    if field in ("rope_type", "mrope_section", "mrope_interleaved"):
         text.rope_parameters[field] = value
     else:
         setattr(text, field, value)

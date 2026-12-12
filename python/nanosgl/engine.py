@@ -225,7 +225,11 @@ class GraphRunner:
         """Return logits [batch.size, vocab], or None on all but the last pipeline stage."""
         size = batch.padded_size
         self.input_ids[:size] = batch.input_ids
-        self.positions[:size] = batch.positions
+        # KV slots already used the logical positions. A captured decode
+        # reads the shared (time = row = column) position of the new text.
+        self.positions[:size] = (
+            batch.rotary_positions if batch.rotary_positions is not None else batch.positions
+        )
         self.out_loc[:size] = batch.out_loc
         if self.state_slots is not None:
             # Copy padding too. A smaller batch can follow one that used every slot.

@@ -14,7 +14,13 @@ from itertools import accumulate, chain
 import torch
 from nanosgl.config import Config
 from nanosgl.core import Batch, Output, Request, SamplingParams
-from nanosgl.engine import Engine, ForwardOutput, make_device_tensor, prepare_sampling_args
+from nanosgl.engine import (
+    Engine,
+    ForwardOutput,
+    make_device_tensor,
+    prepare_linear_metadata,
+    prepare_sampling_args,
+)
 from nanosgl.kvcache import KVCacheManager
 from nanosgl.utils import align_ceil, load_eos_token_ids
 
@@ -214,6 +220,8 @@ class Scheduler:
                 [e - 1 for e in ends], torch.int64, device
             )
         self.engine.attn_backend.prepare_metadata(batch)
+        if getattr(self.engine, "state_pool", None) is not None:
+            prepare_linear_metadata(batch, self.engine.state_pool)
         vocab_size = self.config.model_config.vocab_size
         batch.sampling_args = prepare_sampling_args(batch, device, vocab_size)
         batch.emits = [not r.is_prefill_chunk for r in batch.reqs]

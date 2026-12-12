@@ -13,6 +13,7 @@ from nanosgl.engine import (
     GraphRunner,
     largest_prefill,
     page_table_width,
+    prepare_linear_metadata,
     prepare_sampling_args,
     resolve_engine_config,
     sample,
@@ -334,3 +335,47 @@ def test_graph_page_table_keeps_a_partial_final_page():
     backend.page_size, backend.capture = 64, None
     backend.init_capture_graph(max_seq_len=32, bs_list=[1, 4])
     assert backend.capture.page_table.shape == (4, 1)
+
+
+def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage():
+    """Two full layers on stage one determine page capacity even for a linear-only stage."""
+    config = Config("unused", pp_info=DistributedInfo(0, 2), memory_ratio=1.0)
+    layers = ("linear_attention",) * 4 + ("full_attention",) * 2
+    model = SimpleNamespace(head_dim=256, num_kv_heads=4, num_layers=6, layer_types=layers)
+    object.__setattr__(config, "model_config", model)
+    engine = object.__new__(Engine)
+    engine.ranks_per_gpu = 1
+    engine._sync_get_memory = lambda: 1 << 30
+    assert engine._determine_num_pages(2 << 30, 0, config) == (1 << 30) // (2 * 2 * 4 * 256 * 2)
+
+
+def test_chunk_and_decode_capture_freeze_slot_ownership():
+    """A continuing prompt and a new owner of a dirty row can share the same prefill."""
+    pool = SimpleNamespace(conv=torch.empty(0))
+    params = SamplingParams(max_tokens=4)
+    a = Request(1, [5, 6, 7, 8, 9], params, table_idx=2, cached_len=3)
+    b = Request(2, [5, 6, 7], params, table_idx=0)
+    batch = Batch([a, b], "prefill")
+    batch.padded_reqs = batch.reqs
+    prepare_linear_metadata(batch, pool)
+    a.advance_after_forward()
+    b.advance_after_forward()
+    assert batch.state_pool is pool
+    assert batch.linear_metadata.slots.tolist() == [2, 0]
+    assert batch.linear_metadata.cu_seqlens.tolist() == [0, 2, 5]
+    assert batch.linear_metadata.has_initial_state.tolist() == [True, False]
+
+    # Replay a one-row batch over four formerly active rows.
+    decode = Batch([a], "decode")
+    decode.padded_reqs = [a] + [Request(-1, [0], params, table_idx=4)] * 3
+    prepare_linear_metadata(decode, pool)
+    runner = object.__new__(GraphRunner)
+    runner.state_slots = torch.arange(4, dtype=torch.int32)
+    for name in ("input_ids", "positions", "out_loc"):
+        setattr(runner, name, torch.zeros(4))
+        setattr(decode, name, torch.ones(4))
+    runner.attn_backend = Mock()
+    runner.graph_map = {4: Mock()}
+    runner.logits = None
+    runner.replay(decode)
+    assert runner.state_slots.tolist() == [2, -1, -1, -1]

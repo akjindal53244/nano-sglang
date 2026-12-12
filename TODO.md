@@ -19,5 +19,10 @@
   Isolate the long-decode discrepancy with paged FA2 and check the 4K and
   8K probes against other engines. Check shape-dependent BF16 drift before
   enabling more kernel fusions.
-  Measure long-prefix KV gathers during chunked prefill. Treat recurrent prefix
-  snapshots and vision input as separate milestones in the [plan](docs/qwen3.8-27b-plan.md).
+  Measure long-prefix KV gathers during chunked prefill. Before sharing
+  prefixes, include the visual inputs and rotary coordinates in the cache key
+  and restore the matching recurrent state.
+
+- [ ] **Extend [visual validation](docs/parity/README.md#image-and-video-replays).**
+  Check mixed batches at the patch budget and long visual continuations.
+  Measure vision memory and latency before sharing encoder outputs between turns.

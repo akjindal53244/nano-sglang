@@ -1,5 +1,71 @@
 # Parity reports
 
+Browse the [exact text, pictures, videos and chat messages](inputs/). The
+replay scripts load those files directly. You can check the inputs against
+the published reports with only the checkpoint's tokenizer and processors.
+
+## Image and video replays
+
+On one RTX PRO 6000 Blackwell, Nano and Transformers 5.19.0 ran the same
+BF16 Qwen3.8-27B checkpoint and eager SDPA. [The visual reports](qwen3.8-27b/multimodal/)
+record pixel and grid fingerprints, rotary coordinates, offsets, token IDs,
+target log-probabilities, top-five predictions, greedy tokens and stops.
+The positions are stored as SHA-256 digests. The [controlled cases](inputs/media/cases.json)
+include identical IDs with different pixels, two aspect ratios in one turn,
+a four-frame video and a mixed turn. The [natural cases](inputs/media/natural.json)
+use the original JPEG and a 35.875-second rover MP4. HF uses its PyAV loader
+and the same 8,192-patch budget as Nano.
+
+| Inputs | HF prefill | Nano prefill | Scored targets | Median / max / decode max error (nats) | Greedy and stops | Dense limits |
+|---|---|---|---:|---|---|---|
+| Five controlled | Whole | Whole | 665 | 0.000 / 0.000 / 0.000 | 5/5 | Pass |
+| Five controlled | 17 | 17 | 665 | 0.000 / 0.000 / 0.000 | 5/5 | Pass |
+| Five controlled | Whole | 17 | 665 | 0.124 / 13.844 / 0.127 | 5/5 | **Fail** |
+| Photo and video | 2,048 | 2,048 | 2,937 | 0.000 / 0.000 / 0.000 | 2/2 | Pass |
+
+For each input the engines score every prompt target plus 16 forced tokens.
+The last prompt row predicts the first generated token. The next 15 rows
+exercise cached decode, even if the model would normally stop earlier. Nano
+also generates freely with the prompts batched together. HF runs them
+individually. Greedy agreement here covers the output through EOS or the
+16-token budget. Answer quality needs a separate evaluation.
+
+**Why compare at the same chunk size?** Changing the shape of a BF16
+operation can change the answer before the first chunk boundary. Splitting
+HF itself into 17-token chunks produces the same 13.844-nat maximum as
+the failed row. Nano matches the split HF scores exactly. The limits stay
+unchanged. The [CPU test](../../tests/test_qwen_model.py) independently
+checks every logit across irregular splits using FP32.
+
+Two changes mattered during debugging. Building the vision RoPE frequencies
+on CUDA changed two FP32 entries relative to HF's CPU initialization.
+The difference reached the first attention layer and grew through the
+vision tower. Separately, one wide gate/up projection changed BF16 rounding
+in the first decoder MLP for a 17-token chunk. V0 builds the vision tower
+on CPU and preserves HF's two projection shapes.
+
+Recheck the reports from the repo root. The last command intentionally
+returns a failure for the cross-schedule comparison.
+
+```bash
+python -m pytest -q tests/test_multimodal_parity.py
+d=docs/parity/qwen3.8-27b/multimodal
+python tests/parity.py compare "$d/hf.json" "$d/nanosgl.json"
+python tests/parity.py compare "$d/hf-17.json" "$d/nanosgl-17.json"
+python tests/parity.py compare "$d/hf-natural.json" "$d/nanosgl-natural.json"
+python tests/parity.py compare "$d/hf.json" "$d/hf-17.json" "$d/nanosgl-17.json"
+```
+
+For a fresh 27B run, use the commands at the top of
+[tests/multimodal.py](../../tests/multimodal.py) for the controlled cases.
+Run the other two cases as follows.
+
+```bash
+out=$(mktemp -d)
+python tests/multimodal.py hf --natural --chunk 2048 --out "$out/hf.json"
+python tests/multimodal.py nano --natural --chunk 2048 --reference "$out/hf.json" --out "$out/nano.json"
+```
+
 ## Qwen3.8 text decoder
 
 What happens if we split a prompt halfway through? To test the answer, give
@@ -31,11 +97,11 @@ for all seven cases. The 27B run covers 3,225 scores. Greedy counts exact
 |---|---|---|---|---|---|
 | Tiny | HF | Nano eager | 0.000 / 0.000 / 0.000 | 5/7 | Pass |
 | Tiny | HF | Nano combined, 17 | 0.002 / 0.018 / 0.012 | 2/7 | Pass |
-| 27B | HF | Nano eager | 0.000 / 0.086 / 0.056 | 6/7 | Pass |
+| 27B | HF | Nano eager | 0.000 / 0.000 / 0.000 | 6/7 | Pass |
 | 27B | HF | Nano combined, 2,048 | 0.000 / 0.267 / 0.116 | 6/7 | Pass |
 | 27B | Nano eager | Nano combined, 2,048 | 0.000 / 0.267 / 0.116 | 7/7 | Pass |
 | 27B | HF, 512 | Nano combined, 512 | 0.000 / 0.116 / 0.116 | 6/7 | Pass |
-| 27B | HF | Nano combined, 512 | 0.005 / 5.017 / 0.116 | 6/7 | **Fail** |
+| 27B | HF | Nano combined, 512 | 0.004 / 5.017 / 0.116 | 6/7 | **Fail** |
 | 27B | HF | HF, 512 | 0.000 / 5.017 / 0.033 | 7/7 | **Fail** |
 
 HF and Nano eager process each scored prompt in one call unless a chunk size

@@ -6,7 +6,7 @@ to GPU execution and back. This educational revamp builds on
 readability goals of [nanoGPT](https://github.com/karpathy/nanoGPT) and
 [nanochat](https://github.com/karpathy/nanochat).
 
-The package is **14 Python files with no native extensions of its own**. The
+The package is **15 Python files with no native extensions of its own**. The
 transformer is an ordinary PyTorch `nn.Module`. One scheduler handles both offline
 and online inference. The optimizations remain visible: continuous batching,
 chunked prefill, paged KV storage, radix prefix reuse, CUDA graphs, CPU/GPU
@@ -22,7 +22,8 @@ overlap, tensor and pipeline parallelism, and routed experts.
 | [attention.py](python/nanosgl/attention.py) | Attention kernels over paged KV |
 | [kvcache.py](python/nanosgl/kvcache.py) | KV storage, page allocation, the radix prefix cache |
 | [moe.py](python/nanosgl/moe.py) | Routed experts (Qwen3-MoE) |
-| [server.py](python/nanosgl/server.py) | HTTP and shell: text in, text out, one scheduler process per rank |
+| [media.py](python/nanosgl/media.py) | Chat templates, image patches, video frames and visual positions |
+| [server.py](python/nanosgl/server.py) | HTTP and shell, streaming text, one scheduler process per rank |
 | [core.py](python/nanosgl/core.py), [config.py](python/nanosgl/config.py), [distributed.py](python/nanosgl/distributed.py), [utils.py](python/nanosgl/utils.py) | Request and batch state, settings, ranks, helpers |
 
 ## Run it
@@ -51,16 +52,60 @@ defaults to PyTorch SDPA. Backend performance tuning remains in
 [TODO.md](TODO.md). [constraints.txt](constraints.txt) records the tested direct
 dependency versions; it is a reference environment, not a complete platform lock.
 
-## Qwen3.8-27B text inference
+## Qwen3.8-27B with text, images and video
 
 Start with [five tokens through the hybrid decoder](docs/learning-guide.md#follow-five-tokens-through-qwen38).
-The example below uses one GPU and an 8,192-token KV pool. The BF16 text weights
-alone take about 50.1 GiB. The first launch downloads the full checkpoint.
+The example below uses one GPU and an 8,192-token KV pool. The first launch
+downloads the full checkpoint. Nano loads about 50.1 GiB of BF16 text weights
+and 1.7 GiB of vision weights, including for text chats.
 
 ```bash
 python -m nanosgl --model Qwen/Qwen3.8-27B --shell --no-thinking \
     --num-pages 8192 --max-seq-len-override 8192 --disable-overlap --cuda-graph-max-bs 0
 ```
+
+Type a question or attach a local file in the shell. Each turn includes the
+conversation so far. Use `/reset` to drop the previous attachments.
+
+```text
+/image photo.png What is on the left?
+What color is it?
+/reset
+/video clip.mp4 What changes between the first and last frames?
+/exit
+```
+
+To compare an image and a clip in one turn, pass a batch of conversations to
+`LLM.chat`. Each result has the same `text` and `token_ids` fields as `LLM.generate`.
+
+```python
+from nanosgl.core import SamplingParams
+from nanosgl.llm import LLM
+
+parts = [
+    {"type": "image", "image": "photo.png"},
+    {"type": "video", "video": "clip.mp4"},
+    {"type": "text", "text": "When does this object first appear in the video?"},
+]
+chat = [{"role": "user", "content": parts}]
+with LLM("Qwen/Qwen3.8-27B", num_page_override=8192, max_seq_len_override=8192) as llm:
+    replies = llm.chat([chat], SamplingParams(max_tokens=128), enable_thinking=False)
+    print(replies[0]["text"])
+```
+
+Offline code can also pass PIL images or a list of 2–768 sampled PIL frames
+at 24 fps. For files, use PNG, JPEG, WebP or a short MP4 with a frame count
+and frame rate. Each request can include up to eight items, 32 MiB per file,
+3,600 source frames per MP4 and 64 Mi pixels across decoded images and sampled
+frames. The checkpoint processor shares an 8,192-patch budget across attachments.
+After spatial merging, up to 2,048 visual tokens count toward the context limit,
+plus timestamps, template tokens and text.
+
+Try the [actual prompts, photos and videos](docs/parity/inputs/), including
+[a mallard](docs/parity/inputs/media/mallard.jpg) and
+[a rover video](docs/parity/inputs/media/PIA26811.mp4). See
+[how an image becomes six tokens](docs/learning-guide.md#how-an-image-becomes-six-tokens)
+and [the visual parity results](docs/parity/README.md#image-and-video-replays).
 
 For a smaller exercise, run `python tests/parity.py run tiny-qwen3-5 --faults`.
 It creates a four-layer model locally. CPU-only readers can run
@@ -133,12 +178,46 @@ curl http://127.0.0.1:1919/v1/chat/completions \
 ```
 
 Add `"stream":true` for SSE output. `/v1/models` lists the loaded model. This is a
-small chat-completions API: it supports text messages, temperature, top-k, top-p,
+small chat-completions API. It supports chat messages, temperature, top-k, top-p,
 output budgets, and cancellation. Send `"prompt"` instead of `"messages"` to skip
 the chat template. `max_tokens` defaults to 1024, since admission reserves KV for
 the whole budget. Unsupported settings such as tools, stop strings, multiple
 completions, and nonzero penalties are rejected. Usage token counts are currently
 omitted.
+
+For visual chat, start the Qwen3.8 command above without `--shell` or
+`--no-thinking`. Send `messages` with inline data URLs in user turns. HTTP
+accepts `image_url` and `video_url` blocks and rejects local paths and remote
+URLs. In a container, allow space for queued CPU tensors with `--shm-size=1g`.
+
+```python
+import base64
+import json
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+data = base64.b64encode(Path("photo.png").read_bytes()).decode("ascii")
+parts = [
+    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}},
+    {"type": "text", "text": "Describe this picture in one sentence."},
+]
+body = {
+    "model": "Qwen/Qwen3.8-27B",
+    "enable_thinking": False,
+    "max_tokens": 128,
+    "messages": [{"role": "user", "content": parts}],
+}
+request = Request(
+    "http://127.0.0.1:1919/v1/chat/completions",
+    json.dumps(body).encode(),
+    {"Content-Type": "application/json"},
+)
+with urlopen(request) as response:
+    print(json.load(response)["choices"][0]["message"]["content"])
+```
+
+For an MP4, use `video_url` for both the block type and payload key, and
+`data:video/mp4;base64,` as the URL prefix.
 
 The server is two kinds of process. The frontend serves HTTP, applies the chat
 template, and turns tokens back into text. Each GPU rank runs a scheduler in its
@@ -221,8 +300,9 @@ Run `python -m nanosgl --help` for the CLI. Useful switches are `--attn`,
 
 The implemented decoder families are Llama, Qwen2/2.5, Qwen3, Qwen3-MoE,
 the Qwen3.5 architecture used by Qwen3.8-27B, and Mistral text decoders.
-See `model.py` for the architecture table. Active short sliding windows,
-vision input, quantization and speculative decoding remain unsupported.
+See `model.py` for the architecture table. Visual inputs require the Qwen3.5
+conditional architecture. Active short sliding windows, quantization and
+speculative decoding remain unsupported.
 
 `--tp N` splits each layer across N ranks; `--pp N` splits the decoder into N stages
 of layers. They are alternatives, not a grid. With fewer GPUs than ranks, ranks
@@ -239,8 +319,8 @@ See [benchmark/README.md](benchmark/README.md) for workloads and timing definiti
 
 ## Todo
 
-1. **Model support.** Qwen3.8-27B vision input and Inkling-2-mini (MoE,
-   multimodal, looped architecture).
+1. **Model support.** Expand Qwen3.8-27B visual tests to longer videos and
+   study Inkling-2-mini (MoE, multimodal, looped architecture).
 2. **A conceptual walkthrough of the code.** Short chapters in the style of a blog
    post. Each one teaches a concept, checks it with calculations, and connects it to
    the code in this repository. Each ends with a few questions and answers, and a few

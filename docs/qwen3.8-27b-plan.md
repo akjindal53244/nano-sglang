@@ -9,23 +9,34 @@ and the [measured comparisons](parity/README.md#qwen38-text-decoder). The
 remaining sections preserve the original design and future experiments.
 Where they differ, these are the choices in the running engine.
 
-- Keep the existing model families. Load the BF16 text tower and give each
+- V0 now includes text, images and video. See [the exact inputs](parity/inputs/),
+  [the six-token image walkthrough](learning-guide.md#how-an-image-becomes-six-tokens)
+  and [the visual replays](parity/README.md#image-and-video-replays).
+  Transformers handles patching, frame selection, vision encoding, merging
+  and coordinate construction. Nano inserts the resulting features across
+  chunks, rotates each head and keeps the per-request offset through decode.
+- Keep the existing model families. Load the BF16 text and vision towers and give each
   request its own FP32 recurrent matrices and BF16 convolution history. Use
   the naive cache until exact-prefix snapshots are available.
 - Read the delta rule as a short CPU loop. Reuse PyTorch depthwise convolution
   and FLA on GPU. The only new Triton kernel copies live rows while skipping
   graph padding.
 - Follow the tested Transformers casts for beta and gated normalization.
-  Keep the full-attention Q, K and V weights packed but multiply separately.
+  Keep Q, K and V weights packed and multiply separately. Use the same
+  approach for the MLP gate and up projections.
   Use PyTorch SDPA for both phases by default. Paged FA2 decode and graphs
   are opt-in experiments.
 - The seven-case checks pass on one RTX PRO 6000. On the longer 4K and 8K
   prompts, FA2 exceeded the decode error limit. With 512-token prefill chunks,
   matching the reference schedule also matters. The reports include the
   failed comparisons. Near-native context lengths, independent
-  SGLang and vLLM runs, multi-GPU validation, vision and MTP remain open.
+  SGLang and vLLM runs, multi-GPU validation and MTP remain open.
 
 ## Original design
+
+The following proposal predates the decision to include visual inputs in V0.
+Its text-only scope, vision weight exclusions and memory totals describe
+that earlier design. The implementation above supersedes those choices.
 
 Reviewed against [Nano-SGLang main at a59d2ea](https://github.com/akjindal53244/nano-sglang/tree/a59d2ea4ba46c5f2d0252afd1215ef471c0d6286) after PRs #1 and #2. Target hardware is one RTX PRO 6000 Blackwell, SM120, with 96 GB of nominal VRAM.
 

@@ -6,7 +6,7 @@ The [README](../README.md) contains installation and runnable examples.
 
 ## Reading order
 
-All 14 Python files live in `python/nanosgl/`. There are no
+All 15 Python files live in `python/nanosgl/`. There are no
 model registries, custom module frameworks, global batch contexts, message
 classes, or scheduler manager hierarchies. Each file owns one mechanism or a small
 group used together.
@@ -21,12 +21,13 @@ group used together.
 | 6 | [kvcache.py](../python/nanosgl/kvcache.py) | KV tensors and their Triton store, physical pages, radix prefixes, locks, eviction |
 | 7 | [attention.py](../python/nanosgl/attention.py) | Kernel calls and phase-specific attention metadata |
 | 8 | [distributed.py](../python/nanosgl/distributed.py) | Rank information, GPU collectives, pipeline stages |
-| 9 | [server.py](../python/nanosgl/server.py) | HTTP and shell, chat templates, incremental text decoding, one scheduler process per rank |
+| 9 | [server.py](../python/nanosgl/server.py) | HTTP and shell, incremental text decoding, one scheduler process per rank |
 | 10 | [moe.py](../python/nanosgl/moe.py) | Routing, expert weights, the Triton grouped expert matmul, and the weighted sum |
 | 11 | [config.py](../python/nanosgl/config.py) | One runtime Config, normalized ModelConfig, CLI |
 | 12 | [utils.py](../python/nanosgl/utils.py) | Shape arithmetic, Hub loading, logging |
 | 13 | [gdn.py](../python/nanosgl/gdn.py) | Gated DeltaNet, recurrent matrices, convolution history and slot ownership |
-| 14 | [__main__.py](../python/nanosgl/__main__.py) | CLI entry point |
+| 14 | [media.py](../python/nanosgl/media.py) | Text and visual chats, frame sampling, placeholder expansion and position IDs |
+| 15 | [__main__.py](../python/nanosgl/__main__.py) | CLI entry point |
 
 There is no native code. GPU collectives are `torch.distributed` calls on NCCL,
 embedding lookup is `F.embedding`, prefix comparison is numpy, and the KV write
@@ -66,13 +67,13 @@ rewriting the block as separate additions and normalizations.
 | `LlamaForCausalLM` | Baseline: bias-free QKV, gated feed-forward |
 | `Qwen2ForCausalLM` | QKV biases |
 | `Qwen3ForCausalLM` | Per-head Q/K RMSNorm before RoPE |
-| `Qwen3_5ForConditionalGeneration` | Qwen3.8 text path with GDN and gated partial-rotary attention |
+| `Qwen3_5ForConditionalGeneration` | Qwen3.8 image and video encoder, GDN and gated partial-rotary attention |
 | `Qwen3MoeForCausalLM` | Q/K norm plus routed experts |
 | `MistralForCausalLM` | Dense text decoder |
 | `Mistral3ForConditionalGeneration` | Text decoder under a multimodal checkpoint wrapper |
 
 This table describes implemented paths, not blanket support for every model
-using those family names. Sliding windows, alternative norms/activations, vision,
+using those family names. Sliding windows, alternative norms/activations, other vision towers,
 and new recurrent blocks need explicit implementation and validation. A config
 whose sliding window is shorter than its context is rejected: both attention
 kernels would silently attend to the whole prefix.
@@ -168,9 +169,10 @@ rotate. Text positions coincide on all three M-RoPE axes. The zero-centered
 norm adds one to its weight in FP32. GDN uses a plain scale and a SiLU output
 gate. The two gates are easy to confuse.
 
-Even equivalent formulas can round differently. V0 preserves the reference's
-separate Q, K and V matrix multiplications, BF16 beta and gated norm casts,
-and FP32 log decay and recurrent matrices. Read `SDPABackend` in
+Even equivalent formulas can round differently. V0 keeps Q, K and V as
+separate matrix multiplications. It does the same for the MLP gate and up
+projections. It follows the reference's BF16 beta and gated norm casts and
+keeps log decay and recurrent matrices in FP32. Read `SDPABackend` in
 [attention.py](../python/nanosgl/attention.py). A fresh prompt uses a triangular
 mask. When a chunk resumes, query zero can attend through the first new token,
 so the mask aligns to the lower right of the query-by-key rectangle. During
@@ -189,6 +191,55 @@ decode. Prompt scores should survive. The next decode sees three missing
 inputs, and its changed matrix can affect every later step. See
 [the measured results](parity/README.md#qwen38-text-decoder).
 
+## How an image becomes six tokens
+
+Imagine two 96 × 64 pictures, one red and one blue. Ask the same question
+about each. **Their token IDs are identical. Where does color enter the model?**
+Follow [the offline test](../tests/test_media.py) through three steps.
+
+1. **Turn pixels into patches.** In [media.py](../python/nanosgl/media.py),
+   `PromptEncoder` routes structured media to the checkpoint's Transformers
+   processor. For the tiny fixture, each picture covers 4 rows and 6 columns
+   of 16 × 16 patches. The vision merger groups each 2 × 2 square. The
+   processor therefore expands the placeholder to 2 × 3 = **six tokens**.
+   It also returns the pixels, the patch grid and a type for every token.
+2. **Replace the six embeddings.** Stage zero runs the Transformers vision
+   encoder and merger. Each merged vector has the same width as a word
+   embedding. `DecoderModel._insert_visual_features` in
+   [model.py](../python/nanosgl/model.py) copies those six vectors into the
+   six placeholder rows. This is where red and blue first differ in the
+   decoder. All six rows pass through both kinds of attention.
+3. **Give each row two kinds of position.** Suppose the first visual token
+   starts at position `p`. Add `p` to every number in this table.
+
+| Offset | First | Second | Third | Fourth | Fifth | Sixth | Next text token |
+|---|---|---|---|---|---|---|---|
+| Logical KV position | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+| M-RoPE time | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
+| M-RoPE row | 0 | 0 | 0 | 1 | 1 | 1 | 3 |
+| M-RoPE column | 0 | 1 | 2 | 0 | 1 | 2 | 3 |
+
+Each visual token stores its own K and V. The next token follows the largest
+rotary coordinate, so its position is `p + 3` on every axis. The difference
+from its KV position is **−3**. Transformers computes these axes once for the
+whole chat. Nano interleaves their frequencies in the rotated part of each
+head. Ordinary text has three equal coordinates and uses one lookup.
+
+**What if the first prefill stops after the fourth patch group?**
+The next chunk needs feature rows 4 and 5 and their original coordinates.
+The request retains the merged features, and the scheduler slices the full
+position grid. A video can have multiple runs of placeholders separated by
+timestamps. The decoder counts earlier rows of the same type to find the
+correct offset. It encodes each modality once per request. After prefill
+the request releases its visual inputs and features. Each decode step uses
+`cached_len + rope_delta` for rotation and `cached_len` for KV storage.
+
+Try `python -m pytest -q tests/test_media.py tests/test_qwen_model.py`.
+The tiny replay splits an image and a video inside one message, then checks
+every logit against a single Transformers forward. The [27B replay](parity/README.md#image-and-video-replays)
+also compares the actual pixel tensors. A cache keyed by token IDs alone
+would give the red and blue prompts the same key. V0 recomputes both.
+
 ## Trace one message to a response
 
 ```mermaid
@@ -197,8 +248,8 @@ sequenceDiagram
     participant Frontend as Frontend process: HTTP / shell
     participant Scheduler as Scheduler process, one per rank
     participant GPU as Engine + model
-    Client->>Frontend: Text messages and sampling settings
-    Frontend->>Scheduler: (uid, token IDs, sampling settings) on a queue
+    Client->>Frontend: Messages, optional media and sampling settings
+    Frontend->>Scheduler: (uid, prepared prompt, sampling settings) on a queue
     loop Prefill chunks, then decode
         Scheduler->>GPU: Batch, KV locations, attention metadata
         GPU-->>Scheduler: GPU sample + asynchronous CPU copy
@@ -222,15 +273,15 @@ there would stop reading outputs; the scheduler would then wait on its own full
 pipe, and neither would move again. A queue's `put` returns at once, because a
 thread feeds its pipe.
 
-Tokenizing a long prompt takes milliseconds, and the frontend's event loop runs
-nothing else meanwhile. So `Frontend.tokenize` handles one prompt per turn of the
-loop. A burst tokenized back to back would stall every running stream, and its own
-requests would reach the scheduler only after the last prompt was done.
+Tokenizing a long prompt and decoding video can take longer than one generation
+step. `Frontend.tokenize` sends that CPU work to a thread while the event loop
+streams earlier answers. The frontend prepares one chat at a time so an entire
+burst of videos cannot start decoding at once.
 
 For a live walkthrough, stop in these functions in order:
 
-1. `server.tokenize`: apply the chat template directly to IDs. Rendering to a
-   string and encoding with special tokens again can duplicate BOS.
+1. `media.PromptEncoder.encode` routes text to the tokenizer and visual chats to
+   the processor. Encoding rendered text with special tokens again can duplicate BOS.
 2. `Scheduler.submit`: check the context limit and token IDs, then queue the request.
 3. `_prefill_batch`: match a prefix, lock it, reserve capacity, choose a prompt chunk.
 4. `_prepare_batch`: allocate pages, build input IDs and positions, prepare kernel metadata.

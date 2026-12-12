@@ -262,6 +262,7 @@ def test_malformed_processor_output(media):
     for key, value in [
         ("pixel_values", prompt.inputs["pixel_values"][:-1]),
         ("image_grid_thw", torch.tensor([[1, 3, 4]])),
+        ("image_grid_thw", torch.tensor([[1, 2**32, 2**32]])),
         ("mm_token_type_ids", torch.zeros(1, len(prompt), dtype=torch.long)),
     ]:
         with pytest.raises(ValueError):

@@ -71,25 +71,24 @@ class MediaPrompt:
             patches = self.inputs.get(pixel_key)
             if grid is None and patches is None and not (expected == kind).any():
                 continue
-            if (
-                grid is None
-                or grid.dtype != torch.long
-                or grid.ndim != 2
-                or grid.shape[1] != 3
-                or not len(grid)
-                or (grid < 1).any()
-                or (grid > MAX_PATCHES).any()
-                or (grid[:, 1:] % merge).any()
-                or (kind == 1 and (grid[:, 0] != 1).any())
-            ):
+            if grid is None or grid.dtype != torch.long or grid.shape[1:] != (3,) or not len(grid):
                 raise ValueError(f"Invalid {name} grid")
-            rows = int(grid.prod(1).sum())
-            total += rows
+            # At most eight grids. Count patches before expanding time slices
+            # and use Python integers so even malformed dimensions cannot wrap.
             items += len(grid)
-            if total > MAX_PATCHES or items > MAX_ITEMS:
-                raise ValueError(
-                    f"Reduce media resolution or duration to fit {MAX_PATCHES} patches"
-                )
+            if items > MAX_ITEMS:
+                raise ValueError("At most eight media items per request")
+            rows, runs = 0, []
+            for t, h, w in grid.tolist():
+                if min(t, h, w) < 1 or h % merge or w % merge or (kind == 1 and t != 1):
+                    raise ValueError(f"Invalid {name} grid")
+                rows += t * h * w
+                if total + rows > MAX_PATCHES:
+                    raise ValueError(
+                        f"Reduce media resolution or duration to fit {MAX_PATCHES} patches"
+                    )
+                runs.extend([h * w // merge**2] * t)
+            total += rows
             if (
                 patches is None
                 or patches.shape != (rows, width)
@@ -97,7 +96,6 @@ class MediaPrompt:
                 or not torch.isfinite(patches).all()
             ):
                 raise ValueError(f"Invalid {name} patches")
-            runs = [h * w // merge**2 for t, h, w in grid.tolist() for _ in range(t)]
             if runs != lengths[groups == kind].tolist():
                 raise ValueError(f"Grid does not match {name} placeholders")
         if (

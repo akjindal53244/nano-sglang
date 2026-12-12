@@ -220,7 +220,6 @@ class FlashInferBackend:
     def _prefill(self, q, k, v, layer_id, batch):
         """Use PyTorch SDPA for Qwen prompt parity, keeping paged FA2 for decode."""
         from torch.nn import functional as F
-        from torch.nn.attention.bias import causal_lower_right
 
         def heads(x):
             """[tokens, heads * dim] to [batch=1, heads, tokens, dim]."""
@@ -233,20 +232,26 @@ class FlashInferBackend:
             if req.cached_len:
                 # Each query can see the old prefix and its own chunk up to itself.
                 indices = batch.attn_metadata.indices[offset : offset + req.scheduled_len]
+                # Match Transformers' masked SDPA path. Expand KV groups only
+                # for a continuation, keeping the persistent KV pool compact.
+                groups = self.qo_head_local // self.kv_head_local
                 keys, values = (
-                    cache[layer_id].flatten(0, 1).index_select(0, indices)
+                    heads(cache[layer_id].flatten(0, 1).index_select(0, indices)).repeat_interleave(
+                        groups, dim=1
+                    )
                     for cache in (self.kvcache.k, self.kvcache.v)
                 )
-                mask = causal_lower_right(req.num_new_tokens, req.scheduled_len)
+                positions = torch.arange(req.scheduled_len, device=q.device)
+                mask = positions <= batch.positions[start:end, None]
             else:
-                keys, values, mask = k[start:end], v[start:end], None
+                keys, values, mask = heads(k[start:end]), heads(v[start:end]), None
             output = F.scaled_dot_product_attention(
                 heads(q[start:end]),
-                heads(keys),
-                heads(values),
+                keys,
+                values,
                 attn_mask=mask,
                 is_causal=mask is None,
-                enable_gqa=True,
+                enable_gqa=mask is None,
             )
             outputs.append(output[0].transpose(0, 1))
             start = end

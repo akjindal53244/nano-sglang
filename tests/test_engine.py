@@ -339,14 +339,26 @@ def test_graph_page_table_keeps_a_partial_final_page():
 
 def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage():
     """Two full layers on stage one determine page capacity even for a linear-only stage."""
-    config = Config("unused", pp_info=DistributedInfo(0, 2), memory_ratio=1.0)
+    config = Config(
+        "unused", pp_info=DistributedInfo(0, 2), memory_ratio=1.0, max_extend_tokens=512
+    )
     layers = ("linear_attention",) * 4 + ("full_attention",) * 2
-    model = SimpleNamespace(head_dim=256, num_kv_heads=4, num_layers=6, layer_types=layers)
+    model = SimpleNamespace(
+        head_dim=256,
+        num_kv_heads=4,
+        num_qo_heads=24,
+        num_layers=6,
+        layer_types=layers,
+        max_position=2048,
+    )
     object.__setattr__(config, "model_config", model)
     engine = object.__new__(Engine)
     engine.ranks_per_gpu = 1
     engine._sync_get_memory = lambda: 1 << 30
-    assert engine._determine_num_pages(2 << 30, 0, config) == (1 << 30) // (2 * 2 * 4 * 256 * 2)
+    scratch = 2048 * ((2 * 24 + 4) * 256 * 2 + 512 * 3)
+    assert engine._determine_num_pages(2 << 30, 0, config) == ((1 << 30) - scratch) // (
+        2 * 2 * 4 * 256 * 2
+    )
 
 
 def test_chunk_and_decode_capture_freeze_slot_ownership():
@@ -377,3 +389,25 @@ def test_chunk_and_decode_capture_freeze_slot_ownership():
     runner.logits = None
     runner.replay(decode)
     assert runner.state_slots.tolist() == [2, -1, -1, -1]
+
+
+def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens():
+    """After two cached tokens, query 2 sees tokens 0..2. A second prompt starts at zero."""
+    from nanosgl.attention import FlashInferBackend
+
+    backend = object.__new__(FlashInferBackend)
+    backend.config = SimpleNamespace(head_dim=2)
+    backend.qo_head_local, backend.kv_head_local = 2, 1
+    # Zero keys make attention a uniform mean. Physical slots hold values in reverse order.
+    values = torch.tensor([4.0, 3.0, 2.0, 1.0]).view(1, 2, 2, 1, 1).expand(-1, -1, -1, -1, 2)
+    backend.kvcache = SimpleNamespace(k=torch.zeros_like(values), v=values)
+    a = Request(1, [1, 2, 3, 4], SamplingParams(), cached_len=2)
+    b = Request(2, [8, 6], SamplingParams())
+    batch = Batch([a, b], "prefill")
+    batch.attn_metadata = SimpleNamespace(indices=torch.tensor([3, 2, 1, 0, 4, 5]))
+    batch.positions = torch.tensor([2, 3, 0, 1])
+    q, k = torch.zeros(4, 2, 2), torch.zeros(4, 2)
+    v = torch.tensor([3.0, 4.0, 8.0, 6.0])[:, None].expand(4, 2)
+    result = backend._prefill(q, k, v, 0, batch)
+    expected = torch.tensor([2.0, 2.5, 8.0, 7.0])[:, None, None].expand_as(result)
+    torch.testing.assert_close(result, expected)

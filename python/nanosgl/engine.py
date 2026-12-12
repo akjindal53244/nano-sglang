@@ -452,7 +452,21 @@ class Engine:
             # Both measurements are device-wide: share usage as well as budget.
             used_per_rank = (init_free - self._sync_get_memory()) / self.ranks_per_gpu
             budget_per_rank = config.memory_ratio * init_free / self.ranks_per_gpu
-            num_pages = int(budget_per_rank - used_per_rank - activation_memory) // cache_per_page
+            available = int(budget_per_rank - used_per_rank - activation_memory)
+            num_pages = available // cache_per_page
+            if getattr(model, "layer_types", ()):
+                # A cold warmup never gathers an existing prefix. A resumed SDPA
+                # chunk needs expanded K and V, one gather and a causal mask.
+                tp = config.tp_info.size
+                heads = 2 * (model.num_qo_heads // tp) + max(1, model.num_kv_heads // tp)
+                scratch = heads * model.head_dim * config.dtype.itemsize
+                scratch += (1 + config.dtype.itemsize) * config.max_extend_tokens
+                # Temporary storage grows with the longest single prefix, then
+                # stops growing once that request reaches the context limit.
+                num_pages = max(
+                    available // (cache_per_page + config.page_size * scratch),
+                    (available - config.max_seq_len * scratch) // cache_per_page,
+                )
 
         if num_pages < 1:
             raise ValueError(

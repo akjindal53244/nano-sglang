@@ -39,9 +39,14 @@ git clone https://github.com/akjindal53244/nano-sglang
 cd nano-sglang
 uv venv --python 3.12
 source .venv/bin/activate
-uv pip install -e '.[dev]' -c constraints.txt --torch-backend cu128
+uv pip install -e '.[dev,benchmark]' -c constraints.txt --torch-backend cu128
+uv pip check
 python -m nanosgl --model Qwen/Qwen3-0.6B --shell
 ```
+
+Use the same root `.venv` for inference, tests, parity runs and benchmarks.
+In an existing checkout, activate it and repeat the install and check commands
+when dependencies change. The `.parity/` directory holds local checkpoints and reports.
 
 Try `What is 2+2? /no_think`. Qwen3 otherwise may produce a long thinking trace.
 `/reset` clears the conversation; `/exit` closes the workers.
@@ -288,9 +293,10 @@ python tests/parity.py run              # Models in the earlier tables.
 python tests/parity.py run qwen3-0.6b   # One model.
 ```
 
-The script's docstring shows how to install SGLang in its own environment. Without
-it, `run` reuses the committed SGLang reports. `pytest` checks that the committed
-reports pass and that these tables match them.
+The earlier SGLang cases reuse the committed reference reports. SGLang 0.5.23
+requires PyTorch 2.14.1, while Nano uses 2.9.1. To refresh a reference, see
+the SGLang container command in `python tests/parity.py --help`. The test
+suite checks the reports and the tables derived from them.
 
 ## Scope and switches
 
@@ -309,13 +315,8 @@ of layers. They are alternatives, not a grid. With fewer GPUs than ranks, ranks
 share a GPU and NCCL runs over loopback TCP: slow, but the real code path, so both
 can be studied on one GPU. Only that single-GPU mode has been tested so far.
 
-Optional tools have separate dependencies:
-
-```bash
-uv pip install -e '.[benchmark]' -c constraints.txt  # OpenAI client + Parquet reader
-```
-
-See [benchmark/README.md](benchmark/README.md) for workloads and timing definitions.
+The setup above includes the OpenAI client and Parquet reader. See
+[benchmark/README.md](benchmark/README.md) for workloads and timing definitions.
 
 ## Todo
 

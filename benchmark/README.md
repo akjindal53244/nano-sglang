@@ -1,7 +1,7 @@
 # Benchmarks
 
-These scripts are experiments, separate from the default CPU test suite. Install
-optional clients/readers with `uv pip install -e '.[benchmark]' -c constraints.txt`.
+Run these scripts from the repository root in the same `.venv` as Nano.
+The [installation steps](../README.md#run-it) include the benchmark dependencies.
 Validate outputs before comparing speed; use `tests/smoke.py` to record a workload
 and its environment.
 

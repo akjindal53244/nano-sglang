@@ -344,23 +344,24 @@ class GatedFeedForward(nn.Module):
     """SwiGLU: down(silu(gate(x)) * up(x))."""
 
     def __init__(self, config: ModelConfig):
-        """Pack gate and up into one projection: a single matmul feeds the fused activation."""
+        """Pack gate and up together for loading and tensor parallelism."""
         super().__init__()
         local_size = div_even(config.intermediate_size, get_tp_info().size)
         # Packed [local gate, local up]: the loader shards each before placing it.
         self.gate_up_proj = nn.Linear(config.hidden_size, 2 * local_size, bias=False)
         self.gate_up_proj.weight.weight_loader = partial(load_column_shard, local_size=local_size)
         self.down_proj = RowParallelLinear(config.intermediate_size, config.hidden_size)
-        self.round_silu = config.is_qwen3_5
+        self.separate_projections = config.is_qwen3_5
 
     @torch.cuda.nvtx.range("MLP")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """[T, H] -> [T, H]."""
-        packed = self.gate_up_proj(x)
-        if self.round_silu:
-            gate, up = packed.chunk(2, dim=-1)
+        if self.separate_projections:
+            # As with QKV, match HF's GEMM shapes. Packing gate and up into
+            # one matmul changes BF16 rounding even in the first block.
+            gate, up = (F.linear(x, w) for w in self.gate_up_proj.weight.chunk(2))
             return self.down_proj(F.silu(gate) * up)
-        return self.down_proj(silu_and_mul(packed))
+        return self.down_proj(silu_and_mul(self.gate_up_proj(x)))
 
 
 class RotaryAttention(nn.Module):

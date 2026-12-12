@@ -1051,6 +1051,19 @@ def run(names: list[str], *, faults: bool = False) -> int:
     return write_tables()
 
 
+def write_report(path, report: dict) -> None:
+    """Save compact Qwen text and visual scores to six decimals, leaving replay data exact."""
+    qwen = report["format_version"] == QWEN_FORMAT or "media" in report
+    digits = 6 if qwen else 5  # Preserve the earlier tables' five-decimal reports.
+    output = report.copy()
+    for key in ("logprobs", "top_logprobs"):
+        text = json.dumps(report[key], allow_nan=False)
+        output[key] = json.loads(text, parse_float=lambda number: round(float(number), digits))
+    validate_report(output)
+    separators = (",", ":") if qwen else None
+    Path(path).write_text(json.dumps(output, allow_nan=False, separators=separators) + "\n")
+
+
 def dump(args) -> None:
     """Record one report file: pin the checkpoint, run the chosen engine, validate, and write."""
     import torch
@@ -1137,12 +1150,7 @@ def dump(args) -> None:
         report["manifest_sha256"] = replay_digest(report)
         if reference and reference["manifest_sha256"] != report["manifest_sha256"]:
             raise ValueError("The reference scored a different checkpoint or replay manifest")
-    else:
-        for key in ("logprobs", "top_logprobs"):  # Legacy reports keep five decimals.
-            text = json.dumps(report[key], allow_nan=False)
-            report[key] = json.loads(text, parse_float=lambda number: round(float(number), 5))
-    validate_report(report)
-    Path(args.out).write_text(json.dumps(report, allow_nan=False) + "\n")
+    write_report(args.out, report)
     print(f"{args.engine}: wrote {args.out}")
 
 

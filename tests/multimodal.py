@@ -348,7 +348,7 @@ def main():
     run, engine = (hf, "hf") if args.engine == "hf" else (nano, "nanosgl")
     rows = run(path, chats, reference, args.chunk)
     data = report(rows, chats, reference, args.chunk, engine)
-    args.out.write_text(json.dumps(data, allow_nan=False) + "\n")
+    parity.write_report(args.out, data)
     if args.reference:
         return parity.compare([str(args.reference), str(args.out)])
     return 0

@@ -15,11 +15,17 @@ even when it falls outside the top five. See docs/parity/README.md.
 
 MODELS feeds the earlier tables. To add a row, run it and commit its reports.
 
-SGLang needs its own environment. Without it, `run` reuses the committed reference:
+Use the repository's .venv for Nano and Transformers. For the earlier SGLang
+cases, `run` reads the committed reference. To refresh one, run this command
+in an SGLang 0.5.23 container with the checkout mounted as the working directory:
 
-    uv venv .parity/sglang --python 3.12
-    uv pip install --python .parity/sglang/bin/python 'sglang==0.5.23' \
-        --prerelease=allow --torch-backend cu130
+    mkdir -p .parity
+    SGLANG_ENABLE_JIT_DEEPGEMM=0 python tests/parity.py dump --engine sglang \
+        --model Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca \
+        --out .parity/qwen3-0.6b-sglang.json
+
+Review the new report before replacing docs/parity/qwen3-0.6b/sglang.json
+and running the Nano cases again.
 
 The reference tokenizes the prompts and generates 32 greedy tokens for each. Its request
 returns a log-probability for every prompt token after the first and for every generated
@@ -37,7 +43,7 @@ final token as the reference did, as a stop token or as an ordinary one.
 Prefix caching stays off so that every prompt position is computed; tests/smoke.py
 checks cache reuse.
 
-Keep imports independent of nanosgl so this script also runs in the reference venv.
+Keep Nano imports local so the reference adapter can run independently.
 """
 
 from __future__ import annotations
@@ -1025,23 +1031,20 @@ def run(names: list[str], *, faults: bool = False) -> int:
         reference = folder / f"{engine}.json"
         script = Path(__file__).resolve()
         dump = [script, "dump", "--model", spec["model"]]
-        if engine == "hf" and not Path(spec["model"]).is_dir():
-            tiny = script.with_name("make_tiny_checkpoints.py")
-            subprocess.run([sys.executable, tiny, Path(spec["model"]).parent], check=True)
-        python = ROOT / ".parity/sglang/bin/python" if engine == "sglang" else sys.executable
-        if Path(python).exists():
-            command = [python, *dump, "--engine", engine, "--out", reference]
+        if engine == "hf":
+            if not Path(spec["model"]).is_dir():
+                tiny = script.with_name("make_tiny_checkpoints.py")
+                subprocess.run([sys.executable, tiny, Path(spec["model"]).parent], check=True)
+            command = [sys.executable, *dump, "--engine", engine, "--out", reference]
             command += ["--dtype", spec.get("dtype", "bfloat16")]
             if reference.exists():  # Keep the checkpoint revision the last run recorded.
                 revision = json.loads(reference.read_text()).get("model_commit")
                 command += ["--revision", revision] if revision else []
-            # Skip an optional JIT step that needs a newer nvcc than CUDA 12.8 has.
-            environment = {**os.environ, "SGLANG_ENABLE_JIT_DEEPGEMM": "0"}
-            subprocess.run(command, check=True, env=environment)
+            subprocess.run(command, check=True)
         elif not reference.exists():
-            raise SystemExit(f"{name}: install SGLang to record its reference; see --help")
+            raise SystemExit(f"Missing {reference}. Restore it or use dump --engine sglang.")
         else:
-            print(f"{name}: no SGLang environment, so {reference} is reused")
+            print(f"{name}: using the saved SGLang reference {reference}")
         nanosgl = [sys.executable, *dump, "--engine", "nanosgl", "--reference", reference]
         for stem, arguments in candidates(spec).items():
             subprocess.run([*nanosgl, *arguments, "--out", folder / f"{stem}.json"], check=True)

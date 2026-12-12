@@ -709,7 +709,7 @@ def test_tables_show_each_report_and_demand_that_faults_are_caught(
 def test_run_reuses_a_committed_reference_and_records_every_configuration(
     monkeypatch, repository, reference
 ):
-    """run records every configuration, and the reference too when SGLang is installed."""
+    """The active interpreter runs each Nano case against the saved SGLang report."""
     commands = []
 
     def record(command, **kwargs):
@@ -737,20 +737,13 @@ def test_run_reuses_a_committed_reference_and_records_every_configuration(
         ],
     ]
 
-    python = repository.parents[2] / ".parity/sglang/bin/python"
-    python.parent.mkdir(parents=True)
-    python.touch()  # With the SGLang environment, the reference is recorded again first.
-    commands.clear()
-    parity.run([])
-    sglang = [str(python), script, "dump", "--model", "same-model", "--engine", "sglang"]
-    sglang += ["--out", str(repository / "sglang.json"), "--dtype", "bfloat16"]
-    assert commands[0] == [*sglang, "--revision", "same-revision"] and len(commands) == 4
     with pytest.raises(ValueError, match="Not in MODELS: other"):
         parity.run(["other"])
     (repository / "sglang.json").unlink()
-    python.unlink()
-    with pytest.raises(SystemExit, match="install SGLang"):
+    commands.clear()
+    with pytest.raises(SystemExit, match="dump --engine sglang"):
         parity.run(["toy"])
+    assert not commands
 
 
 def test_run_makes_a_tiny_checkpoint_and_records_its_transformers_reference(

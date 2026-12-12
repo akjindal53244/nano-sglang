@@ -361,9 +361,7 @@ def test_chunk_and_decode_capture_freeze_slot_ownership():
     a.advance_after_forward()
     b.advance_after_forward()
     assert batch.state_pool is pool
-    assert batch.linear_metadata.slots.tolist() == [2, 0]
-    assert batch.linear_metadata.cu_seqlens.tolist() == [0, 2, 5]
-    assert batch.linear_metadata.has_initial_state.tolist() == [True, False]
+    assert batch.linear_metadata.prefill == [(2, slice(0, 2), True), (0, slice(2, 5), False)]
 
     # Replay a one-row batch over four formerly active rows.
     decode = Batch([a], "decode")

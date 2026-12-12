@@ -13,6 +13,7 @@ license-files = ["LICENSE"]
 dependencies = [
     "torch>=2.9,<2.10",
     "transformers>=5.19,<6",
+    "fla-core>=0.5.1,<0.6",
     "flashinfer-python>=0.7.2,<0.8",
     "sgl-kernel>=0.3.21,<0.4",
     "triton>=3.5,<3.6",

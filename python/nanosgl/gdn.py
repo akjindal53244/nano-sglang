@@ -5,8 +5,8 @@ one matrix per value head. The matrix learns a mapping from keys to values.
 At each token we decay it, predict the value for this key, write a fraction
 of the prediction error, then read the updated matrix with the query.
 
-The CPU version below spells out the recurrence. The two Triton kernels use
-the same algorithm for both ragged prefill and one-token decode.
+Start at delta_rule for the equations. Flash Linear Attention (FLA) computes
+them on the GPU. Nano owns the request slots and the boundaries between chunks.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import torch
 import triton
 import triton.language as tl
 from nanosgl.config import ModelConfig
-from nanosgl.core import Batch, LinearMetadata
+from nanosgl.core import Batch
 from nanosgl.distributed import get_tp_info
 from nanosgl.model import RowParallelLinear, copy_into
 from nanosgl.utils import div_even
@@ -66,8 +66,9 @@ class RMSNormGated(nn.Module):
 
     def forward(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
         """Normalize and gate in FP32, then cast once before the output projection."""
-        normalized = F.rms_norm(x.float(), self.weight.shape, self.weight.float(), self.eps)
-        return (normalized * F.silu(z.float())).to(x.dtype)
+        # HF rounds the normalized value before multiplying the plain scale.
+        norm = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.eps)
+        return (self.weight * norm.to(x.dtype) * F.silu(z.float())).to(x.dtype)
 
 
 class GatedDeltaNet(nn.Module):
@@ -112,14 +113,15 @@ class GatedDeltaNet(nn.Module):
         """Update this layer's slots in place and return the projected [T, hidden] branch."""
         history = batch.state_pool.conv[self.layer_id]
         state = batch.state_pool.ssm[self.layer_id]
-        # A_log can be BF16 on disk. The parameter and both gates stay FP32.
+        # A_log can be BF16 on disk. Keep log decay in FP32.
         dt = F.softplus(self.in_proj_a(x).float() + self.dt_bias.float())
-        decay = torch.exp(-self.A_log.exp() * dt)
-        beta = torch.sigmoid(self.in_proj_b(x).float())
+        g = -self.A_log.exp() * dt
+        # Match the native checkpoint computation: sigmoid rounds to the model dtype.
+        beta = self.in_proj_b(x).sigmoid()
         y = gated_delta(
             self.in_proj_qkv(x),
             self.conv1d.weight,
-            decay,
+            g,
             beta,
             history,
             state,
@@ -129,152 +131,118 @@ class GatedDeltaNet(nn.Module):
         return self.out_proj(self.norm(y, z).flatten(1))
 
 
-def gated_delta(
-    raw: torch.Tensor,
-    weight: torch.Tensor,
-    decay: torch.Tensor,
-    beta: torch.Tensor,
-    history: torch.Tensor,
-    state: torch.Tensor,
-    meta: LinearMetadata,
-) -> torch.Tensor:
-    """[T, Q+K+V] -> [T, Hv, Dv]. Each sequence advances exactly one distinct slot."""
+def delta_rule(q, k, v, g, beta, state):
+    """Read the update one token at a time on CPU. FLA parallelizes it on GPU.
+
+    Each matrix [Dk, Dv] maps a key to a prediction. A rank-one correction
+    writes the error along that key. Query the matrix *after* the write.
+    """
+    if q.is_cuda and q.dtype == torch.bfloat16:
+        from fla.ops.gated_delta_rule import (
+            chunk_gated_delta_rule,
+            fused_recurrent_gated_delta_rule,
+        )
+
+        rule = (
+            fused_recurrent_gated_delta_rule
+            if q.size(1) == 1 and state is not None
+            else chunk_gated_delta_rule
+        )
+        return rule(
+            q,
+            k,
+            v,
+            g=g,
+            beta=beta,
+            initial_state=state,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+        )
+
+    def normalize(x):
+        """Q and K are unit vectors up to the small stabilizer."""
+        return x.float() * torch.rsqrt(x.float().square().sum(-1, keepdim=True) + 1e-6)
+
+    if state is None:
+        state = q.new_zeros(len(q), q.size(2), q.size(3), v.size(3), dtype=torch.float32)
+    queries, keys = normalize(q) * q.size(-1) ** -0.5, normalize(k)
+    outputs = []
+    for t in range(q.size(1)):
+        state = state * g[:, t, :, None, None].exp()
+        key = keys[:, t, :, :, None]
+        prediction = (state * key).sum(-2)
+        error = beta[:, t, :, None] * (v[:, t].float() - prediction)
+        state = state + key * error.unsqueeze(-2)
+        outputs.append((state * queries[:, t, :, :, None]).sum(-2))
+    return torch.stack(outputs, 1).to(q.dtype), state
+
+
+def gated_delta(raw, weight, g, beta, history, state, meta):
+    """Map packed [T, Q+K+V] to [T, Hv, Dv] without mixing request histories."""
     _, hv, dk, dv = state.shape
-    hk = (raw.shape[1] - hv * dv) // (2 * dk)
-    y = raw.new_empty(len(raw), hv, dv)
-    if not raw.is_cuda:
-        _torch_delta(raw, weight, decay, beta, history, state, meta, hk, y)
-        return y
+    hk = (raw.size(-1) - hv * dv) // (2 * dk)
 
-    qkv = torch.empty_like(raw)
-    rows = len(meta.slots)
-    args = meta.slots, meta.cu_seqlens, meta.has_initial_state
-    channels = raw.shape[1]
-    _conv[(triton.cdiv(channels, 64), rows)](
-        raw, weight, history, qkv, *args, channels, 64, num_warps=1
+    def advance(inputs, gates, strengths, past, matrix):
+        """Process [batch, length, channels], returning output and both new states."""
+        x = inputs.transpose(1, 2)
+        window = F.pad(x, (3, 0)) if past is None else torch.cat([past, x], -1)
+        # A depthwise kernel uses the last three unactivated inputs plus this token.
+        conv = F.silu(F.conv1d(window, weight, groups=window.size(1))).transpose(1, 2)
+        q, k, v = conv.split((hk * dk, hk * dk, hv * dv), -1)
+        # Grouped values: e.g. K0 addresses V0,V1,V2 and K1 addresses V3,V4,V5.
+        q = q.unflatten(-1, (hk, dk)).repeat_interleave(hv // hk, dim=2)
+        k = k.unflatten(-1, (hk, dk)).repeat_interleave(hv // hk, dim=2)
+        y, matrix = delta_rule(q, k, v.unflatten(-1, (hv, dv)), gates, strengths, matrix)
+        return y, window[:, :, -3:], matrix
+
+    if meta.prefill is not None:
+        # Ragged prompts are independent. Projections still batch all their tokens.
+        outputs = []
+        for slot, rows, resume in meta.prefill:
+            one = slice(slot, slot + 1)
+            y, conv, matrix = advance(
+                raw[None, rows],
+                g[None, rows],
+                beta[None, rows],
+                history[one] if resume else None,
+                state[one] if resume else None,
+            )
+            history[one], state[one] = conv, matrix
+            outputs.append(y[0])
+        return torch.cat(outputs)
+
+    # Decode is rectangular: one column of tokens for all live requests. The
+    # graph always reads slots from the same address, but their owners change.
+    slots = meta.slots
+    indices = slots.clamp_min(0)
+    y, conv, matrix = advance(
+        raw[:, None],
+        g[:, None],
+        beta[:, None],
+        history.index_select(0, indices),
+        state.index_select(0, indices),
     )
-    tile = min(dv, 8)  # Each program keeps Dk x tile FP32 values in registers.
-    _delta[(dv // tile, hv, rows)](
-        qkv, decay, beta, state, y, *args, hk, hv, dk, dv, tile, num_warps=1
-    )
-    return y
+    store_rows(history, conv, slots)
+    store_rows(state, matrix, slots)
+    return y[:, 0].masked_fill((slots < 0)[:, None, None], 0)
 
 
-def _torch_delta(raw, weight, decay, beta, history, state, meta, hk, y):
-    """CPU reference. Repeat Q and K to give every value head its own copy."""
-    _, hv, dk, dv = state.shape
-    for row, slot in enumerate(meta.slots.tolist()):
-        if slot < 0:  # Only decode is padded.
-            y[row].zero_()
-            continue
-        if meta.cu_seqlens is None:
-            start, end, resume = row, row + 1, True
-        else:
-            start, end = meta.cu_seqlens[row : row + 2].tolist()
-            resume = meta.has_initial_state[row]
-        if not resume:
-            history[slot].zero_()
-            state[slot].zero_()
-        window = torch.cat([history[slot], raw[start:end].T], dim=1)
-        history[slot].copy_(window[:, -3:])
-        conv = (window.float().unfold(1, 4, 1) * weight.float()).sum(-1)
-        qkv = F.silu(conv).T.to(raw.dtype).float()
-        q, k, v = qkv.split([hk * dk, hk * dk, hv * dv], dim=1)
-
-        def normalize(x):
-            """L2-normalize each query/key head and expand its value group."""
-            x = x.reshape(-1, hk, dk)
-            x = x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
-            return x.repeat_interleave(hv // hk, dim=1)
-
-        q, k, v = normalize(q) * dk**-0.5, normalize(k), v.reshape(-1, hv, dv)
-        s = state[slot]  # [Hv, Dk, Dv]
-        for i, t in enumerate(range(start, end)):
-            s.mul_(decay[t, :, None, None])
-            prediction = (s * k[i, :, :, None]).sum(1)
-            correction = beta[t, :, None] * (v[i] - prediction)
-            s.add_(k[i, :, :, None] * correction[:, None, :])
-            y[t] = (s * q[i, :, :, None]).sum(1)
-
-
-@triton.jit
-def _sequence(row, Starts, Resume):
-    """Decode has one token per row. Prefill may start or continue a request."""
-    if Starts is None:
-        return row, row + 1, True
-    else:
-        return tl.load(Starts + row), tl.load(Starts + row + 1), tl.load(Resume + row)
-
-
-@triton.jit
-def _conv(Raw, Weight, History, QKV, Slots, Starts, Resume, C: tl.constexpr, BLOCK: tl.constexpr):
-    """One program owns a sequence's channels for all steps, including the history write."""
-    row = tl.program_id(1)
-    slot = tl.load(Slots + row)
-    c = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = c < C
-    if slot < 0:
-        tl.store(QKV + row * C + c, 0.0, valid)
+def store_rows(pool, rows, slots):
+    """Scatter only live rows. Boolean slicing would allocate a dynamic shape in a graph."""
+    if not rows.is_cuda:
+        live = slots >= 0
+        pool[slots[live].long()] = rows[live]
         return
-    start, end, resume = _sequence(row, Starts, Resume)
-    old = History + (slot * C + c) * 3
-    a = tl.load(old, valid & resume, 0.0).to(tl.float32)
-    b = tl.load(old + 1, valid & resume, 0.0).to(tl.float32)
-    d = tl.load(old + 2, valid & resume, 0.0).to(tl.float32)
-    w0 = tl.load(Weight + c * 4, valid, 0.0).to(tl.float32)
-    w1 = tl.load(Weight + c * 4 + 1, valid, 0.0).to(tl.float32)
-    w2 = tl.load(Weight + c * 4 + 2, valid, 0.0).to(tl.float32)
-    w3 = tl.load(Weight + c * 4 + 3, valid, 0.0).to(tl.float32)
-    for t in range(start, end):
-        x = tl.load(Raw + t * C + c, valid, 0.0).to(tl.float32)
-        value = a * w0 + b * w1 + d * w2 + x * w3
-        tl.store(QKV + t * C + c, value * tl.sigmoid(value), valid)
-        a, b, d = b, d, x
-    tl.store(old, a, valid)
-    tl.store(old + 1, b, valid)
-    tl.store(old + 2, d, valid)
+    width = rows[0].numel()
+    _store_rows[(len(slots), triton.cdiv(width, 1024))](pool, rows.contiguous(), slots, width, 1024)
 
 
 @triton.jit
-def _delta(
-    QKV,
-    Decay,
-    Beta,
-    State,
-    Y,
-    Slots,
-    Starts,
-    Resume,
-    HK: tl.constexpr,
-    HV: tl.constexpr,
-    DK: tl.constexpr,
-    DV: tl.constexpr,
-    TILE: tl.constexpr,
-):
-    """One program owns a disjoint tile of columns and all key rows of a head's matrix."""
-    head, row = tl.program_id(1), tl.program_id(2)
+def _store_rows(Pool, Rows, Slots, width: tl.constexpr, block: tl.constexpr):
+    """A padding row must never overwrite another request's recurrent state."""
+    row = tl.program_id(0)
     slot = tl.load(Slots + row)
-    cols = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    if slot < 0:  # Guard before forming any state pointer, even under graph capture.
-        tl.store(Y + (row * HV + head) * DV + cols, 0.0)
-        return
-    start, end, resume = _sequence(row, Starts, Resume)
-    keys = tl.arange(0, DK)
-    base = (slot * HV + head) * DK * DV
-    ptr = State + base + keys[:, None] * DV + cols[None, :]
-    s = tl.load(ptr, mask=resume, other=0.0)
-    qk = head // (HV // HK) * DK + keys
-    for t in range(start, end):
-        token = QKV + t * (2 * HK * DK + HV * DV)
-        q = tl.load(token + qk).to(tl.float32)
-        k = tl.load(token + HK * DK + qk).to(tl.float32)
-        v = tl.load(token + 2 * HK * DK + head * DV + cols).to(tl.float32)
-        q = q * tl.rsqrt(tl.sum(q * q, 0) + 1e-6) * (DK**-0.5)
-        k = k * tl.rsqrt(tl.sum(k * k, 0) + 1e-6)
-        s = s * tl.load(Decay + t * HV + head)
-        prediction = tl.sum(s * k[:, None], 0)
-        correction = tl.load(Beta + t * HV + head) * (v - prediction)
-        s = s + k[:, None] * correction[None, :]
-        output = tl.sum(s * q[:, None], 0)
-        tl.store(Y + (t * HV + head) * DV + cols, output)
-    tl.store(ptr, s)
+    if slot >= 0:
+        col = tl.program_id(1) * block + tl.arange(0, block)
+        data = tl.load(Rows + row * width + col, col < width, 0.0)
+        tl.store(Pool + slot * width + col, data, col < width)

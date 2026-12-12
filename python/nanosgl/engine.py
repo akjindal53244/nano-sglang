@@ -11,7 +11,6 @@ import gc
 import os
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from itertools import accumulate
 from typing import NamedTuple
 
 import torch
@@ -57,19 +56,21 @@ def make_device_tensor(data: list, dtype: torch.dtype, device: torch.device) -> 
 
 def prepare_linear_metadata(batch: Batch, pool: RecurrentStatePool) -> None:
     """Freeze request ownership before overlap advances or retires these requests."""
-    device = pool.conv.device
-    slots = [r.table_idx for r in batch.reqs] + [-1] * (batch.padded_size - batch.size)
     batch.state_pool = pool
-    meta = LinearMetadata(make_device_tensor(slots, torch.int32, device))
     if batch.is_prefill:
-        ends = accumulate((r.num_new_tokens for r in batch.reqs), initial=0)
-        meta.cu_seqlens = make_device_tensor(list(ends), torch.int64, device)
-        # A fresh owner starts with zeros inside the kernel. The same engine stream
-        # orders its first write after the former owner's final (possibly aborted) step.
-        meta.has_initial_state = make_device_tensor(
-            [r.cached_len > 0 for r in batch.reqs], torch.bool, device
+        # New owners start from zero inside the forward, on the same stream as
+        # the previous owner's final (possibly aborted) step.
+        chunks, start = [], 0
+        for req in batch.reqs:
+            end = start + req.num_new_tokens
+            chunks.append((req.table_idx, slice(start, end), req.cached_len > 0))
+            start = end
+        batch.linear_metadata = LinearMetadata(prefill=chunks)
+    else:
+        slots = [r.table_idx for r in batch.reqs] + [-1] * (batch.padded_size - batch.size)
+        batch.linear_metadata = LinearMetadata(
+            make_device_tensor(slots, torch.int32, pool.conv.device)
         )
-    batch.linear_metadata = meta
 
 
 def prepare_sampling_args(batch: Batch, device: torch.device, vocab_size: int) -> BatchSamplingArgs:

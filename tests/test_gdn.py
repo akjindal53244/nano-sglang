@@ -25,10 +25,10 @@ CONFIG = SimpleNamespace(
 
 def metadata(slots, starts=None, resume=None, device="cpu"):
     """Decode has one token per row, prefill has explicit ranges and continuation flags."""
+    if starts is None:
+        return LinearMetadata(torch.tensor(slots, dtype=torch.int32, device=device))
     return LinearMetadata(
-        slots=torch.tensor(slots, dtype=torch.int32, device=device),
-        cu_seqlens=None if starts is None else torch.tensor(starts, device=device),
-        has_initial_state=None if resume is None else torch.tensor(resume, device=device),
+        prefill=[(slot, slice(starts[i], starts[i + 1]), resume[i]) for i, slot in enumerate(slots)]
     )
 
 
@@ -50,7 +50,7 @@ def test_state_budget(monkeypatch):
     assert (pool.conv.nbytes + pool.ssm.nbytes) // 32 == 153944064
 
 
-def test_gates_stay_fp32(monkeypatch):
+def test_decay_and_beta_match_transformers(monkeypatch):
     """A projected logit of 0.25 has a sigmoid that BF16 cannot represent exactly."""
     monkeypatch.setattr("nanosgl.distributed._TP_INFO", DistributedInfo(0, 1))
     with torch_dtype(torch.bfloat16):
@@ -68,9 +68,9 @@ def test_gates_stay_fp32(monkeypatch):
     def inspect(raw, weight, decay, beta, history, state, meta):
         """Observe both gates at the interface to the recurrence."""
         ref = torch.full((1, 12), 0.25, dtype=torch.float32)
-        torch.testing.assert_close(decay, torch.exp(-F.softplus(ref)))
-        torch.testing.assert_close(beta, ref.sigmoid())
-        assert not torch.equal(beta, beta.bfloat16().float())
+        torch.testing.assert_close(decay, -F.softplus(ref))
+        torch.testing.assert_close(beta, ref.bfloat16().sigmoid())
+        assert not torch.equal(beta.float(), ref.sigmoid())
         return raw.new_zeros(1, 12, 32)
 
     monkeypatch.setattr("nanosgl.gdn.gated_delta", inspect)
@@ -159,6 +159,7 @@ def test_ragged_isolation_and_reset(device):
     history, state = torch.randn(4, 512, 3), torch.randn(4, 12, 16, 32)
     history[2].fill_(torch.nan)
     state[2].fill_(torch.nan)
+    decay.neg_()
     tensors = [x.clone().to(device) for x in (raw, weight, decay, beta, history, state)]
     starts, slots = [0, 5, 78, 79], [3, 2, 0]
     output = gated_delta(*tensors, metadata(slots, starts, [True, False, True], device))
@@ -186,6 +187,7 @@ def test_real_geometry_chunk_and_decode():
     raw = torch.randn(200, 10240, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(10240, 1, 4, device="cuda", dtype=torch.bfloat16)
     decay, beta = torch.rand(2, 200, 48, device="cuda")
+    decay = decay.log()
     decode = metadata([0], device="cuda")
 
     def run(prefill_ends):
@@ -204,12 +206,44 @@ def test_real_geometry_chunk_and_decode():
             start = end
         return torch.cat(outputs), history, state
 
-    expected = run([200])
-    for ends in ([37, 100, 101, 200], [10]):
+    # Independent history: convolve the entire prompt at once. Feed HF the
+    # same chunk boundaries to separate BF16 reduction order from state loss.
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
+
+    conv = hf.causal_conv1d_fn(raw.T[None], weight[:, 0], activation="silu").transpose(1, 2)
+    q, k, v = [x.reshape(1, 200, -1, 128) for x in conv.split([2048, 2048, 6144], -1)]
+    q, k = q.repeat_interleave(3, 2), k.repeat_interleave(3, 2)
+    baseline = None
+    for ends in ([200], [37, 100, 101, 200], [10]):
         output, history, state = run(ends)
-        torch.testing.assert_close(output, expected[0], atol=1e-2, rtol=0)
+        expected, matrix, start = [], None, 0
+        for end in ends + list(range(ends[-1] + 1, 201)):
+            rule = (
+                hf.torch_recurrent_gated_delta_rule
+                if end == start + 1
+                else hf.torch_chunk_gated_delta_rule
+            )
+            rows = slice(start, end)
+            y, matrix = rule(
+                q[:, rows],
+                k[:, rows],
+                v[:, rows],
+                g=decay[None, rows],
+                beta=beta[None, rows],
+                initial_state=matrix,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+            )
+            start = end
+            expected.append(y[0])
+        torch.testing.assert_close(output, torch.cat(expected), atol=1e-2, rtol=0)
         assert torch.equal(history, raw[-3:].T.unsqueeze(0))
-        torch.testing.assert_close(state, expected[2], atol=1e-3, rtol=0)
+        torch.testing.assert_close(state, matrix, atol=1e-3, rtol=0)
+        if baseline is None:
+            baseline = output, state
+        # Chunk and recurrent FLA kernels order BF16 products differently.
+        torch.testing.assert_close(output, baseline[0], atol=1e-2, rtol=0)
+        assert (state - baseline[1]).norm() < 0.01 * baseline[1].norm()
 
 
 @CUDA
@@ -221,7 +255,7 @@ def test_graph_replay_slots():
     decay, beta = torch.rand(2, 4, 12, device="cuda")
     history = torch.randn(5, 512, 3, device="cuda")
     state = torch.randn(5, 12, 16, 32, device="cuda")
-    args = raw, weight, decay, beta, history, state
+    args = raw, weight, decay.log(), beta, history, state
     reference = [t.cpu() for t in args]
     meta = metadata([-1] * 4, device="cuda")
     gated_delta(*args, meta)

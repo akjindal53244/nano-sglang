@@ -107,9 +107,9 @@ class Request:
 class LinearMetadata:
     """One slot per request. Decode advances every live slot by exactly one token."""
 
-    slots: torch.Tensor  # -1 marks decode padding, which must never read or write a slot.
-    cu_seqlens: torch.Tensor | None = None  # Prefill token boundaries, starting at 0.
-    has_initial_state: torch.Tensor | None = None  # False on the first chunk of a new owner.
+    slots: torch.Tensor | None = None  # Decode slot IDs on device. Padding uses -1.
+    # Each prefill slice carries its slot, token range and whether to continue an old prefix.
+    prefill: list[tuple[int, slice, bool]] | None = None
 
 
 @dataclass

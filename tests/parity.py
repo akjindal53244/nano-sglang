@@ -60,13 +60,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORTS = ROOT / "docs/parity"
-CHAT = [
-    "What is 2+2? Answer briefly.",
-    "Explain KV caching in one sentence.",
-    "Write a haiku about GPUs.",
-    "List the planets of the solar system in order.",
-]
-RAW = ["The capital of France is", "def fibonacci(n):\n    if n < 2:\n        return n\n"]
+TEXT_INPUTS = REPORTS / "inputs/text"
 MAX_NEW_TOKENS = 32
 STOP_BUDGET = 512  # Tokens the reference may generate while it looks for a stop token.
 TOP_K = 5
@@ -158,36 +152,29 @@ COLUMNS = [
 ]
 
 
-def facts(count):
-    """Numbered facts with distinct codes for long-range retrieval."""
-    return " ".join(f"Item {i} has code {i * 7919 % 10007}." for i in range(count))
-
-
-def long_text() -> str:
-    """220 numbered facts, then a question whose answer is near the start."""
-    return f"{facts(220)} Question: what code does item 5 have? Answer: Item 5 has code"
+def long_text(length=2743) -> str:
+    """Keep the exact retrieval question, whitespace and padding used by the reference."""
+    return (TEXT_INPUTS / f"retrieval-{length}.txt").read_text(encoding="utf-8")
 
 
 def long_prompts(tokenizer):
-    """Place the question exactly at the end of a 4K or 8K token prompt."""
-    ids = tokenizer.encode(facts(900))
-    prompts = []
-    for size, item in zip(LONG_LENGTHS, (5, 17), strict=True):
-        question = f"\nQuestion: which code belongs to item {item}?\nAnswer: The code is"
-        # Decoding a partial fact may change how its last token joins the newline.
-        prefix = tokenizer.decode(ids[: size - len(tokenizer.encode(question)) - 3])
-        padding = " X" * (size - len(tokenizer.encode(prefix + question)))
-        prompt = prefix + padding + question
-        if len(tokenizer.encode(prompt)) != size:
-            raise ValueError("Long prompts require the Qwen3.8 tokenizer")
-        prompts.append(prompt)
+    """A different tokenizer must not move the question across a chunk boundary."""
+    prompts = [long_text(size) for size in LONG_LENGTHS]
+    if tuple(len(tokenizer.encode(p)) for p in prompts) != LONG_LENGTHS:
+        raise ValueError("Long prompts require the Qwen3.8 tokenizer")
     return prompts
 
 
 def prompt_texts(tokenizer) -> list[str | list[dict]]:
-    """Raw strings, and one-message chats if the tokenizer has a chat template."""
-    chats = [[{"role": "user", "content": text}] for text in CHAT]
-    return [*RAW, long_text(), *(chats if tokenizer.chat_template else [])]
+    """Every model sees the same messages, rendered by its own chat template."""
+    texts = [
+        (TEXT_INPUTS / name).read_text(encoding="utf-8") for name in ("france.txt", "fibonacci.txt")
+    ]
+    texts.append(long_text())
+    if tokenizer.chat_template:
+        chats = json.loads((TEXT_INPUTS / "chats.json").read_text(encoding="utf-8"))
+        texts.extend(chat["messages"] for chat in chats)
+    return texts
 
 
 def tokenize(tokenizer, prompt) -> list[int]:

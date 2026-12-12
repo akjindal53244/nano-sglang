@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -603,7 +604,7 @@ def test_sglang_adapter_reads_prefill_and_decode_scores_from_one_request(monkeyp
 
     monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace(Engine=Engine))
     report = parity.dump_sglang("unused", "float16")
-    count = len(parity.RAW) + 1
+    count = len(parity.prompt_texts(tokenizer))
     assert report["tokenized"] == [prompt] * count and requests[-1] == "shutdown"
     assert requests[0][0] == prompt and requests[0][1]["ignore_eos"] is True
     assert requests[0][2] == {"return_logprob": True, "logprob_start_len": 0, "top_logprobs_num": 5}
@@ -626,12 +627,12 @@ def test_chat_prompts_are_added_only_with_a_template_and_as_plain_id_lists():
 
     tokenizer = SimpleNamespace(chat_template="{{ x }}", apply_chat_template=apply_chat_template)
     texts = parity.prompt_texts(tokenizer)
-    assert len(texts) == len(parity.RAW) + 1 + len(parity.CHAT)
-    assert len(parity.prompt_texts(SimpleNamespace(chat_template=None))) == len(parity.RAW) + 1
+    assert len(texts) == 7
+    assert parity.prompt_texts(SimpleNamespace(chat_template=None)) == texts[:3]
     assert parity.tokenize(tokenizer, texts[-1]) == [7, 8]
     assert calls == [
         (
-            [{"role": "user", "content": parity.CHAT[-1]}],
+            [{"role": "user", "content": "List the planets of the solar system in order."}],
             {"tokenize": True, "add_generation_prompt": True, "return_dict": False},
         )
     ]
@@ -799,7 +800,7 @@ def test_committed_reports_pass_and_the_published_tables_show_them():
         expected = {model.get("reference", "sglang"), *parity.candidates(model)}
         assert {path.stem for path in (parity.REPORTS / name).glob("*.json")} == expected, name
     folders = {path.name for path in parity.REPORTS.iterdir() if path.is_dir()}
-    assert folders == set(parity.MODELS) | set(parity.QWEN_MODELS)
+    assert folders == set(parity.MODELS) | set(parity.QWEN_MODELS) | {"inputs"}
     # Pipeline stages only hand the hidden state on: PP=2 repeats the one-process numbers.
     for name, single in (("qwen3-0.6b", "nanosgl-graphs"), ("qwen3-30b-a3b", "nanosgl")):
         one, two = (
@@ -895,9 +896,12 @@ def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):
         assert weights.get_tensor(first + "input_layernorm.weight").count_nonzero()
     tokenizer = AutoTokenizer.from_pretrained(tmp_path)
     assert len(tokenizer) == 512
-    assert tokenizer.decode(tokenizer.encode(parity.RAW[0])) == parity.RAW[0]
-    for prompt in parity.prompt_texts(tokenizer):
+    prompts = parity.prompt_texts(tokenizer)
+    assert tokenizer.decode(tokenizer.encode(prompts[0])) == prompts[0]
+    published = json.loads((parity.REPORTS / "tiny-qwen3-5/hf.json").read_text())
+    for prompt, expected in zip(prompts, published["prompts"], strict=True):
         ids = parity.tokenize(tokenizer, prompt)
+        assert ids == expected
         assert 0 < len(ids) <= 4096 - parity.STOP_BUDGET
         assert all(0 <= token <= 500 for token in ids)
     # Loading via the meta device while conftest replaces torch.tensor can leave
@@ -967,14 +971,33 @@ def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):
 
 
 def test_long_prompts_end_with_a_question_about_the_start():
-    """Each padding marker is one token, and the question counts toward the budget."""
-    tokenizer = SimpleNamespace(encode=lambda s: list(s.replace(" X", "X")), decode="".join)
-    for text, length, item in zip(
-        parity.long_prompts(tokenizer), (4096, 8192), (5, 17), strict=True
-    ):
-        assert len(tokenizer.encode(text)) == length
-        assert f"Item {item} has code" in text[:512]
+    """Each question counts toward the budget, including its three padding markers."""
+    for length, item in [(4096, 5), (8192, 17)]:
+        text = parity.long_text(length)
+        assert f"Item {item} has code {item * 7919 % 10007}." in text[:512]
+        assert " X X X\nQuestion:" in text
         assert text.endswith(f"item {item}?\nAnswer: The code is")
+    with pytest.raises(ValueError, match="tokenizer"):
+        parity.long_prompts(SimpleNamespace(encode=list))
+
+
+@pytest.mark.skipif(not os.getenv("NANOSGL_QWEN_PATH"), reason="requires local Qwen3.8 tokenizer")
+def test_published_qwen_text_inputs():
+    """Both the raw files and the rendered chats must recover every original prompt ID."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        os.environ["NANOSGL_QWEN_PATH"], local_files_only=True
+    )
+    prompts = parity.prompt_texts(tokenizer)
+    standard = [parity.tokenize(tokenizer, p) for p in prompts]
+    chats = json.loads((parity.TEXT_INPUTS / "chats.json").read_text())
+    assert [tokenizer.encode(c["rendered"]) for c in chats] == standard[3:]
+    long = [tokenizer.encode(p) for p in parity.long_prompts(tokenizer)]
+    folder = parity.REPORTS / "qwen3.8-27b"
+    for name, expected in [("hf", standard), ("hf-512", standard), ("hf-long", long)]:
+        report = json.loads((folder / f"{name}.json").read_text())
+        assert expected == report["tokenized"] == report["prompts"]
 
 
 @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])

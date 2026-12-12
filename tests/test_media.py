@@ -36,6 +36,19 @@ def uri(mime, payload):
     return {"type": kind, kind: {"url": url}}
 
 
+def mp4_bytes(colors, rate):
+    """Encode one solid-color frame per entry in the sample."""
+    clip = BytesIO()
+    with av.open(clip, "w", format="mp4") as output:
+        stream = output.add_stream("mpeg4", rate=rate)
+        stream.width = stream.height = 64
+        for color in colors:
+            image = Image.new("RGB", (64, 64), color)
+            output.mux(stream.encode(av.VideoFrame.from_image(image)))
+        output.mux(stream.encode())
+    return clip.getvalue()
+
+
 def test_grid_and_decode_offset(media):
     """A 64 by 96 image yields six tokens but advances the rotary clock by three."""
     image = Image.new("RGB", (96, 64), "red")
@@ -107,12 +120,7 @@ def test_local_and_inline_files(media, tmp_path):
     image = Image.new("RGB", (64, 64), "blue")
     png, mp4 = tmp_path / "img.png", tmp_path / "clip.mp4"
     image.save(png)
-    with av.open(str(mp4), mode="w") as output:
-        stream = output.add_stream("mpeg4", rate=4)
-        stream.width = stream.height = 64
-        for _ in range(8):
-            output.mux(stream.encode(av.VideoFrame.from_image(image)))
-        output.mux(stream.encode())
+    mp4.write_bytes(mp4_bytes(["blue"] * 8, rate=4))
     local = media.prepare(chat({"type": "image", "image": png}, {"type": "video", "video": mp4}))
     inline = media.prepare(
         chat(uri("image/png", png.read_bytes()), uri("video/mp4", mp4.read_bytes()))
@@ -124,6 +132,20 @@ def test_local_and_inline_files(media, tmp_path):
     assert "<0.2 seconds>" in rendered and "<1.5 seconds>" in rendered
     for key, tensor in local.inputs.items():
         assert torch.equal(tensor, inline.inputs[key]), key
+
+
+def test_repeated_mp4_samples_keep_their_timestamps(media, monkeypatch):
+    """Without an fps target, Qwen samples four frames from a two-frame clip."""
+    monkeypatch.setattr(media.processor.video_processor, "fps", None)
+    clip = mp4_bytes(["red", "blue"], rate=2)
+    prompt = media.prepare(chat(uri("video/mp4", clip)))
+    assert prompt.inputs["video_grid_thw"].tolist() == [[2, 4, 4]]
+    rendered = media.processor.decode(prompt.input_ids)
+    assert "<0.0 seconds>" in rendered and "<0.5 seconds>" in rendered
+    # Each temporal patch contains the same image twice, once per sampled index.
+    pixels = prompt.inputs["pixel_values_videos"].view(2, 16, 3, 2, 16, 16)
+    assert torch.equal(pixels[:, :, :, 0], pixels[:, :, :, 1])
+    assert not torch.equal(pixels[0], pixels[1])
 
 
 def test_mp4_cannot_outgrow_its_pixel_budget(media, monkeypatch):
@@ -171,18 +193,18 @@ def test_each_clip_budgets_its_own_temporal_padding(media, monkeypatch):
 
 
 @pytest.mark.skipif(not os.getenv("NANOSGL_QWEN_PATH"), reason="requires local Qwen3.8 processor")
-def test_odd_hd_clips_fit_the_same_grid_as_explicit_padding():
-    """The checkpoint processor must resize five or seven HD frames within 8,192 patches."""
+def test_odd_clips_fit_the_same_grid_as_explicit_padding():
+    """The checkpoint processor must count the last temporal patch before resizing."""
     processor = MediaProcessor(os.environ["NANOSGL_QWEN_PATH"])
-    frame = Image.new("RGB", (1280, 720), "red")
 
-    def grid(count):
+    def grid(frame, count):
         prompt = processor.prepare(chat({"type": "video", "video": [frame] * count}))
         assert len(prompt.inputs["pixel_values_videos"]) <= 8192
         return prompt.inputs["video_grid_thw"].tolist()
 
-    assert grid(5) == grid(6)
-    assert grid(7) == grid(8)
+    for width, height, count in [(1280, 720, 5), (1280, 720, 7), (1024, 1024, 5), (1056, 1056, 3)]:
+        frame = Image.new("RGB", (width, height), "red")
+        assert grid(frame, count) == grid(frame, count + 1)
 
 
 @pytest.mark.parametrize(
@@ -191,6 +213,10 @@ def test_odd_hd_clips_fit_the_same_grid_as_explicit_padding():
         {"type": "image_url", "image_url": {"url": "file:///tmp/no.png"}},
         {"type": "video_url", "video_url": "https://example.org/test.mp4"},
         {"type": "image_url", "image_url": "data:image/png;base64,??"},
+        {"type": "image_url", "image_url": {}},
+        {"type": "video"},
+        {"type": "text", "text": None},
+        {},
         uri("image/png", b"bad"),
         uri("video/mp4", b"bad"),
         {"type": "video", "video": []},
@@ -204,6 +230,26 @@ def test_bad_content_rejected_before_scheduling(media, part):
     image = {"type": "image", "image": Image.new("RGB", (64, 64))}
     with pytest.raises(ValueError):
         media.prepare(chat(image, part))
+
+
+def test_template_errors_are_invalid_input(media, monkeypatch):
+    """A rejected chat turn is a request error, even when the template rejects it."""
+    monkeypatch.setattr(media.processor, "chat_template", "{{ raise_exception('invalid turn') }}")
+    with pytest.raises(ValueError, match="invalid turn"):
+        media.prepare(chat({"type": "image", "image": Image.new("RGB", (64, 64))}))
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyError, TypeError, AttributeError])
+def test_processor_failures_are_not_reported_as_bad_media(media, monkeypatch, error):
+    """A broken processor contract must surface as an internal error."""
+    from transformers import Qwen3_5Model
+
+    def fail(*args, **kwargs):
+        raise error("processor failed")
+
+    monkeypatch.setattr(Qwen3_5Model, "get_rope_index", fail)
+    with pytest.raises(error, match="processor failed"):
+        media.prepare(chat({"type": "image", "image": Image.new("RGB", (64, 64))}))
 
 
 def test_malformed_processor_output(media):

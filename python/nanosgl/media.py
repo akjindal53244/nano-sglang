@@ -114,17 +114,21 @@ class MediaPrompt:
 def _source(part, kind):
     """Only offline blocks may name local files. URL blocks must carry the bytes."""
     if part["type"] == kind:
-        value = part[kind]
+        value = part.get(kind)
         if isinstance(value, (str, Path)):
             path = Path(value)
             if not path.is_file() or path.stat().st_size > MAX_BYTES:
                 raise ValueError("Expected a local media file up to 32 MiB")
             return BytesIO(path.read_bytes())
+        if not isinstance(value, Image.Image if kind == "image" else list):
+            raise ValueError(f"Expected a local file or PIL input for {kind}")
         return value
 
-    url = part[part["type"]]
+    url = part.get(part["type"])
     if isinstance(url, dict):
-        url = url["url"]
+        url = url.get("url")
+    if not isinstance(url, str):
+        raise ValueError("Expected an inline data URL")
     prefix, _, encoded = url.partition(",")
     formats = ("png", "jpeg", "webp") if kind == "image" else ("mp4",)
     if prefix not in [f"data:{kind}/{fmt};base64" for fmt in formats]:
@@ -150,36 +154,44 @@ def _video(source, processor, remaining):
         if sum(f.width * f.height for f in source) > remaining:
             raise ValueError("Too many video pixels")
         frames = [f if f.mode == "RGB" else f.convert("RGB") for f in source]
-        return frames, {"total_num_frames": count, "fps": 24, "frames_indices": list(range(count))}
+        return frames, VideoMetadata(count, fps=24, frames_indices=list(range(count)))
 
     # Inspect the stream before allocating RGB frames. Opening an in-memory
     # MP4 explicitly prevents a playlist from resolving arbitrary URLs.
     with av.open(source, format="mp4") as container:
+        if not container.streams.video:
+            raise ValueError("MP4 has no video stream")
         stream = container.streams.video[0]
         if not stream.average_rate or not 2 <= stream.frames <= 3600:
             raise ValueError("Expected a short MP4 with frame count and frame rate")
         info = VideoMetadata(total_num_frames=stream.frames, fps=float(stream.average_rate))
         indices = processor.sample_frames(metadata=info).tolist()
+        if not indices:
+            raise ValueError("No video frames sampled")
         # PyAV updates the stream's dimensions as it decodes. Every frame
         # must match the dimensions used to reserve this clip's pixel budget.
         width, height = stream.width, stream.height
         if len(indices) * height * width > remaining:
             raise ValueError("Too many video pixels. Use a shorter or smaller clip.")
         frames = []
+        cursor = 0
         for i, frame in enumerate(container.decode(stream)):
             if (frame.width, frame.height) != (width, height):
                 raise ValueError("Video dimensions changed")
-            if i in indices:
-                frames.append(frame.to_image())
-            if i >= indices[-1]:
+            if i != indices[cursor]:
+                continue
+            # Short clips can sample one frame more than once. Decode it
+            # once and keep one entry for each timestamp in the template.
+            image = frame.to_image()
+            while cursor < len(indices) and indices[cursor] == i:
+                frames.append(image)
+                cursor += 1
+            if cursor == len(indices):
                 break
-        if len(frames) != len(indices):
+        if cursor != len(indices):
             raise ValueError("Incomplete video")
-        return frames, {
-            "total_num_frames": stream.frames,
-            "fps": info.fps,
-            "frames_indices": indices,
-        }
+        info.frames_indices = indices
+        return frames, info
 
 
 class MediaProcessor:
@@ -196,48 +208,41 @@ class MediaProcessor:
 
     def prepare(self, messages, **options) -> MediaPrompt:
         """Render a new conversation without modifying the caller's chat history."""
-        from jinja2 import TemplateError
+        import av
 
-        if options.get("enable_thinking") is False and options.get("reasoning_effort") is not None:
-            raise ValueError("Cannot set reasoning_effort with thinking disabled")
-        options = {k: v for k, v in options.items() if v is not None}
+        options = _chat_options(**options)
         try:
             conversation, images, videos, metadata = self._unpack(messages)
-            prompt = self._prepare(conversation, images, videos, metadata, options)
-            prompt.validate(self.config)
-            return prompt
-        except (
-            AttributeError,
-            IndexError,
-            KeyError,
-            OSError,
-            RuntimeError,
-            StopIteration,
-            TypeError,
-            TemplateError,
-            Image.DecompressionBombError,
-        ) as error:
-            raise ValueError("Invalid visual chat or unreadable media") from error
+        except (OSError, Image.DecompressionBombError, av.FFmpegError) as error:
+            raise ValueError("Unreadable image or video") from error
+        prompt = self._prepare(conversation, images, videos, metadata, options)
+        prompt.validate(self.config)
+        return prompt
 
     def _unpack(self, messages):
         """Separate text and media. Only placeholder types enter the template."""
         conversation, metadata = [], []
         images, videos = [], []
-        remaining, count = MAX_PIXELS, 0
+        remaining = MAX_PIXELS
         for message in messages:
             parts = []
-            content = message["content"]
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, (str, list)):
+                raise ValueError("Expected text or a list of content blocks")
             if isinstance(content, str):
                 content = [{"type": "text", "text": content}]
             for part in content:
-                kind = part["type"].removesuffix("_url")
+                if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                    raise ValueError("Expected a typed content block")
                 if part["type"] == "text":
+                    if not isinstance(part.get("text"), str):
+                        raise ValueError("Expected a string in a text block")
                     parts.append({"type": "text", "text": part["text"]})
                     continue
-                if kind not in ("image", "video") or message["role"] != "user":
+                kind = part["type"].removesuffix("_url")
+                if kind not in ("image", "video") or message.get("role") != "user":
                     raise ValueError("Only user images and videos are supported")
-                count += 1
-                if count > MAX_ITEMS:
+                if len(images) + len(videos) >= MAX_ITEMS:
                     raise ValueError("At most eight media items per request")
                 source = _source(part, kind)
                 if kind == "image":
@@ -259,7 +264,7 @@ class MediaProcessor:
                     # Repeating its index keeps the original timestamp.
                     pad = -len(data) % processor.temporal_patch_size
                     data.extend([data[-1]] * pad)
-                    indices = info["frames_indices"]
+                    indices = info.frames_indices
                     indices.extend([indices[-1]] * pad)
                     videos.append(data)
                     metadata.append(info)
@@ -270,12 +275,13 @@ class MediaProcessor:
             if any(token in text for token in MEDIA_TOKENS):
                 raise ValueError("Use media blocks instead of placeholder tokens")
             conversation.append({**message, "content": parts})
-        if not count:
+        if not images and not videos:
             raise ValueError("A visual prompt requires an image or video")
         return conversation, images, videos, metadata
 
     def _prepare(self, conversation, images, videos, metadata, options):
         """Delegate prompt expansion, patch extraction and position IDs to Transformers."""
+        from jinja2 import TemplateError
         from transformers import Qwen3_5Model
 
         # Divide the patch budget among the media items. The HF processor
@@ -294,13 +300,16 @@ class MediaProcessor:
             kwargs.update(do_sample_frames=False, video_metadata=metadata)
         # Keep Jinja options separate from processor options. In particular,
         # passing frames directly to the processor avoids a second sampling pass.
-        rendered = self.processor.tokenizer.apply_chat_template(
-            conversation,
-            chat_template=self.processor.chat_template,
-            tokenize=False,
-            add_generation_prompt=True,
-            **options,
-        )
+        try:
+            rendered = self.processor.tokenizer.apply_chat_template(
+                conversation,
+                chat_template=self.processor.chat_template,
+                tokenize=False,
+                add_generation_prompt=True,
+                **options,
+            )
+        except TemplateError as error:
+            raise ValueError(str(error)) from error
         inputs = self.processor(
             text=rendered,
             images=images or None,
@@ -322,6 +331,14 @@ class MediaProcessor:
         return Qwen3_5Model.get_vision_position_ids(self, *args, **kwargs)
 
 
+def _chat_options(**options):
+    """Qwen distinguishes omitted options from None and explicit False."""
+    options = {k: v for k, v in options.items() if v is not None}
+    if options.get("enable_thinking") is False and "reasoning_effort" in options:
+        raise ValueError("Cannot set reasoning_effort with thinking disabled")
+    return options
+
+
 def tokenize(
     tokenizer,
     prompt: str | list[dict[str, str]],
@@ -331,20 +348,15 @@ def tokenize(
     preserve_thinking: bool | None = None,
 ) -> list[int]:
     """Encode raw text as given. Let the chat template supply all omitted defaults."""
-    options = {
-        "enable_thinking": enable_thinking,
-        "reasoning_effort": reasoning_effort,
-        "preserve_thinking": preserve_thinking,
-    }
-    # Jinja distinguishes an omitted option from None. Qwen rejects an explicit
-    # reasoning_effort=None, and enable_thinking=False must survive the filter.
-    options = {key: value for key, value in options.items() if value is not None}
+    options = _chat_options(
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+        preserve_thinking=preserve_thinking,
+    )
     if isinstance(prompt, str):
         if options:
             raise ValueError("Thinking options require chat messages")
         return tokenizer.encode(prompt)
-    if enable_thinking is False and reasoning_effort is not None:
-        raise ValueError("Cannot set reasoning_effort with thinking disabled")
     # Chat templates already insert special tokens. Tokenizing the rendered
     # string again with add_special_tokens=True can duplicate BOS tokens.
     return list(

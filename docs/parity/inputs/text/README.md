@@ -3,7 +3,9 @@
 [The replay script](../../../../tests/parity.py) reads these files directly.
 Row numbers below start at zero and match the `prompts` arrays in the
 [standard](../../qwen3.8-27b/hf.json), [512-token chunk](../../qwen3.8-27b/hf-512.json)
-and [long](../../qwen3.8-27b/hf-long.json) Transformers reports.
+and long Transformers reports. The [original long targets](../../qwen3.8-27b/hf-long.json)
+and [whole-prompt targets](../../qwen3.8-27b/hf-long-whole.json) share these
+input IDs. Their generated continuations differ.
 
 | Run | Row | Input | Qwen3.8 tokens |
 |---|---|---|---:|

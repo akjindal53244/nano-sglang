@@ -946,8 +946,8 @@ def precision_gaps(ref, report):
         yield len(prompt), len(gaps) - 1, gaps[0], max(gaps[1:])
 
 
-def default_summary(defaults, sglang):
-    """Whole-prompt HF versus Nano's own default schedule. Skip the prefill prediction."""
+def default_summary(defaults, sglang) -> tuple[list[str], float]:
+    """Return all three comparisons and the peak cached Nano error against whole-prompt HF."""
 
     def cached(name):
         ref = json.loads((REPORTS / "qwen3.8-27b" / f"{name}.json").read_text())
@@ -958,13 +958,13 @@ def default_summary(defaults, sglang):
         "|---|---:|---:|---:|---:|",
     ]
     batches = [sum(cached("hf"), []), *cached("hf-long")]
+    worst = 0.0
     for label, scores in zip(("Standard", "4K", "8K"), batches, strict=True):
-        gaps = []
-        for i, j in [(1, 0), (2, 0), (1, 2)]:
-            peak = max(abs(row[i] - row[j]) for row in scores)
-            gaps.append(f"**{peak:.6f}**" if peak > DENSE["decode_max"] else f"{peak:.6f}")
+        peaks = [max(abs(row[i] - row[j]) for row in scores) for i, j in [(1, 0), (2, 0), (1, 2)]]
+        worst = max(worst, peaks[0])
+        gaps = [f"**{p:.6f}**" if p > DENSE["decode_max"] else f"{p:.6f}" for p in peaks]
         lines.append(f"| {label} | {len(scores)} | " + " | ".join(gaps) + " |")
-    return lines
+    return lines, worst
 
 
 def qwen_summary(sglang_path: Path | None = None) -> str:
@@ -975,7 +975,7 @@ def qwen_summary(sglang_path: Path | None = None) -> str:
         return json.loads((folder / f"{stem}.json").read_text())
 
     sglang = json.loads(sglang_path.read_text()) if sglang_path else read("sglang-decode")
-    lines = default_summary(read("defaults"), sglang)
+    lines, _ = default_summary(read("defaults"), sglang)
     lines += [
         "",
         "| FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |",
@@ -985,16 +985,16 @@ def qwen_summary(sglang_path: Path | None = None) -> str:
         lines.append(f"| {length:,} tokens | {count} | {peak:.6f} |")
     lines += [
         "",
-        "| Matched prefill, Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |",
+        "| Full BF16 replays, Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |",
         "|---|---:|---:|---:|---|",
     ]
     for label, ref, candidate in [
         ("Standard text", "hf", "nanosgl"),
-        ("4K and 8K text", "hf-long", "nanosgl-long"),
+        ("4K and 8K text", "hf-long-whole", "nanosgl-long"),
         ("Controlled images and video", "multimodal/hf", "multimodal/nanosgl"),
         ("Photo and rover video", "multimodal/hf-natural", "multimodal/nanosgl-natural"),
         ("Standard text, FA2", "hf", "nanosgl-combined"),
-        ("4K and 8K text, FA2", "hf-long", "nanosgl-long-graphs"),
+        ("4K and 8K text, FA2", "hf-long-whole", "nanosgl-long-graphs"),
     ]:
         nano = read(candidate)
         metrics, failed = verdict(nano, read(ref), "dense")

@@ -862,14 +862,17 @@ def check_default_replays(reports):
         rows = parity.continuation_scores(ref, defaults[key], sglang[key])
         for prompt, targets, scores in zip(ref["prompts"], ref["continuations"], rows, strict=True):
             for step, (hf, nano, sg) in enumerate(scores[1:], start=1):
+                assert abs(hf - nano) <= parity.DENSE["decode_max"]
                 if max(hf, nano, sg) - min(hf, nano, sg) > parity.DENSE["decode_max"]:
                     outliers.append(
                         f"| {len(prompt):,} | {step} | {targets[step]} | "
                         f"{hf:.6f} | {nano:.6f} | {sg:.6f} |"
                     )
-    assert len(outliers) == 5 and "\n".join(outliers) in guide
-    # Changing HF to use Nano's chunk size would incorrectly turn this check green.
+    assert len(outliers) == 3 and "\n".join(outliers) in guide
+    # The former dense mask gave -0.895382 at step 377. The reference is the
+    # unmodified whole-prompt forward. Both 2K and 8K budgets must reproduce it.
     assert defaults["hf-long"]["hf"][1][377] == -2.416034
+    assert defaults["hf-long"]["nanosgl"] == defaults["hf-long"]["hf"]
 
 
 def test_cached_scores_exclude_prefill_and_reject_unaligned_replays():
@@ -878,8 +881,11 @@ def test_cached_scores_exclude_prefill_and_reject_unaligned_replays():
     defaults = json.loads((folder / "defaults.json").read_text())
     replay = json.loads((folder / "sglang-decode.json").read_text())
     before = parity.default_summary(defaults, replay)
+    assert before[1] <= parity.DENSE["decode_max"]
     replay["hf"]["continuation_logprobs"][0][0] = -100
     assert parity.default_summary(defaults, replay) == before
+    defaults["hf-long"]["nanosgl"][1][377] = -0.895382  # Original 2K regression.
+    assert parity.default_summary(defaults, replay)[1] == pytest.approx(1.520652)
     replay["hf"]["continuation_logprobs"][0].pop()
     with pytest.raises(ValueError, match="Incomplete"):
         parity.default_summary(defaults, replay)
@@ -890,11 +896,14 @@ def test_cached_scores_exclude_prefill_and_reject_unaligned_replays():
 
 def check_long_replays(reports, reference, chunk):
     """Require SDPA parity and verify the published verdict for experimental FA2."""
-    hf = reports.pop("hf-long")
+    # Keep the original target IDs for the default, SGLang and FP32 comparisons.
+    original = reports.pop("hf-long")
+    assert original["options"]["chunk"] == chunk
+    hf = reports.pop("hf-long-whole")
+    assert hf["prompts"] == original["prompts"] and "chunk" not in hf["options"]
     assert hf["engine"] == "hf" and hf["long"]
     assert hf["model_commit"] == reference["model_commit"]
     assert hf["checkpoint_sha256"] == reference["checkpoint_sha256"]
-    assert hf["options"]["chunk"] == chunk
     guide = (parity.REPORTS / "README.md").read_text()
     for name, label in [
         ("nanosgl-long", "SDPA with overlap"),
@@ -908,13 +917,8 @@ def check_long_replays(reports, reference, chunk):
         metrics, errors = parity.verdict(run, hf, "dense")
         if name == "nanosgl-long":
             assert not errors, (metrics, errors)
-            # Free generation batches the two prompts together. A new projection
-            # shape can move a near tie even when forced scores stay identical.
-            first = [
-                next((i for i, (x, y) in enumerate(zip(a, b), 1) if x != y), None)
-                for a, b in zip(run["greedy"], hf["greedy"], strict=True)
-            ]
-            assert f"tokens {first[0]} and {first[1]}" in guide
+            assert run["greedy"] == hf["greedy"]
+            assert run["logprobs"] == hf["logprobs"]
         for a, b, ids in zip(run["logprobs"], hf["logprobs"], hf["prompts"], strict=True):
             assert a[: len(ids)] == b[: len(ids)]
         greedy = f"{metrics['greedy_identical']}/{metrics['prompts']}"

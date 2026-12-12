@@ -91,7 +91,11 @@ def main():
             report[name]["nanosgl"] = rows
     args.out.write_text(json.dumps(report, allow_nan=False, separators=(",", ":")) + "\n")
     sglang = json.loads((REPORTS / "sglang-decode.json").read_text())
-    print("\n".join(parity.default_summary(report, sglang)))
+    lines, peak = parity.default_summary(report, sglang)
+    print("\n".join(lines))
+    limit = parity.DENSE["decode_max"]
+    if peak > limit:
+        raise SystemExit(f"Nano vs Transformers failed. Cached gap {peak:.6f} exceeds {limit} nats")
 
 
 if __name__ == "__main__":

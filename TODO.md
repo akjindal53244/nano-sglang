@@ -17,8 +17,10 @@
   are untested.
 
 - [ ] **Extend [Qwen3.8 text validation](docs/parity/README.md#qwen38-text-decoder).**
-  [Nano FA2 and SGLang](docs/parity/README.md#independent-sglang-decode-check)
-  both peak at cached step 377 on the 8K probe. Compare future kernels with
+  Check [paged FA2](docs/parity/README.md#why-v0-defaults-to-eager-sdpa)
+  against whole-prompt HF and keep the original histories for the
+  [SGLang comparison](docs/parity/README.md#independent-sglang-decode-check).
+  Compare future kernels with
   the [FP32 replay](docs/parity/README.md#checking-the-decoder-in-fp32)
   and replay the same targets in vLLM. Check BF16 drift before
   enabling more kernel fusions.

@@ -47,6 +47,9 @@ scores the same continuation, even when it would choose another token.
 This tests raw scores before any sampling policy. Default stochastic
 generation and visual preprocessing are outside this test. The SGLang
 column uses the [configured replay](#independent-sglang-decode-check).
+The command writes the scores and exits with a failure if **any** cached
+Nano score differs from HF by more than 0.20 nats. The independent SGLang
+columns are reported separately.
 
 ```bash
 out=$(mktemp -d)
@@ -54,18 +57,46 @@ python tests/defaults.py --out "$out/defaults.json"
 python tests/defaults.py --nano-max-extend-tokens 8192 --out "$out/nano-8192.json"
 ```
 
-**Change only Nano's prefill budget.** With 2,048 tokens, three of the
-512 cached steps on the 8K prompt exceeded 0.20 nats. With 8,192, all
-nine prompts fit in a single prefill apiece. [Nano and HF](qwen3.8-27b/nano-8192.json)
-then agreed to six decimals on all 1,241 cached scores. CI checks that the
-HF scores are identical across both files. The CLI equivalent is
-`--max-prefill-length 8192` and the Python option is `max_extend_tokens=8192`.
-Larger batches require more working memory. Longer prompts and concurrent
-requests can still change how the scheduler splits the work.
+### Why the 2,048-token budget works
 
-The remaining experiments change a setting to isolate its effect. The old
-2,048-token HF long replay and the visual comparisons are **matched-schedule
-controls**. Their exact matches do not count toward default BF16 parity.
+The budget limits how many prompt tokens the scheduler processes **per
+batch**. An 8,192-token prompt can run in four calls and keep its full
+history. A smaller budget gives the scheduler more chances to serve other
+requests between chunks.
+
+On the original 8K failure we compared the same Nano model with one
+8,192-token prefill and four 2,048-token prefills. We traced every decoder
+block and the inputs and outputs of the first full-attention layer.
+
+1. The first 2,048 tokens agreed through all 64 blocks. On the next chunk,
+   the first three Gated DeltaNet blocks and the projected Q, K and V at
+   layer 3 still agreed. The first difference appeared in **attention's
+   output at token 2,049**. The largest absolute change there across the
+   chunk was 0.015625.
+2. The old Boolean mask allowed the right tokens. It also made PyTorch
+   choose memory-efficient attention instead of FlashAttention on this GPU.
+   The BF16 rounding differed. The downstream layers amplified the change.
+   Three cached scores exceeded 0.20 nats, peaking at 1.520652.
+3. [Nano now passes a lower-right causal bias](../../python/nanosgl/attention.py)
+   and keeps BF16 KV heads grouped. This expresses the same attention rows
+   and lets the resumed chunk use FlashAttention. The four chunks then
+   agreed with the whole prefill through every block.
+
+Short tails need care too. [PyTorch 2.9's FlashAttention planner](https://github.com/pytorch/pytorch/blob/v2.9.1/aten/src/ATen/native/transformers/cuda/flash_attn/flash_api.cpp#L289-L346)
+can split KV across workers when the query has too few 64-row blocks to
+occupy the GPU. Combining partial results changes BF16 rounding. Using the
+new bias unconditionally broke the 17-token visual replay. Nano uses it
+for chunks large enough to rule out a split and keeps the explicit
+mask otherwise. The [CUDA regression test](../../tests/test_engine.py) checks
+both a 2,048-token continuation and a 17-token tail.
+
+With the **unchanged** whole-prompt HF scores, the worst cached gap is now
+zero to six decimals on both long prompts. The standard maximum is 0.044746
+on a 2,743-token prompt with a shorter final chunk. The [8,192-token Nano
+control](qwen3.8-27b/nano-8192.json) matches all 1,241 cached scores. This
+does not promise identical results for arbitrary lengths or batch shapes.
+For example, 1,024-token chunks already differed inside the first block
+on the initial chunk, before any cache was read.
 
 ## Image and video replays
 
@@ -196,7 +227,7 @@ compares different prefill schedules and should exit with status 1.
 ```bash
 reports=docs/parity/qwen3.8-27b
 python tests/parity.py compare "$reports/hf.json" "$reports/nanosgl.json" "$reports/nanosgl-combined.json"
-python tests/parity.py compare "$reports/hf-long.json" "$reports/nanosgl-long.json"
+python tests/parity.py compare "$reports/hf-long-whole.json" "$reports/nanosgl-long.json"
 python tests/parity.py compare "$reports/hf-512.json" "$reports/nanosgl-512.json"
 python tests/parity.py compare "$reports/hf.json" "$reports/hf-512.json" "$reports/nanosgl-512.json"
 ```
@@ -226,38 +257,32 @@ We have no 27B vLLM or physical multi-GPU results.
 
 Thirty-one decode steps can miss a problem that takes hundreds of steps to
 appear. The longer check asks for a fact near the beginning of each of two
-prompts, exactly 4,096 and 8,192 tokens long. Both engines process 2,048 tokens
-per chunk. The final prompt row predicts the first target, then **512 cached
-steps** predict the rest. One sequence encounters a stop token along the way.
-The scoring pass continues through it so both histories stay the same.
+prompts, exactly 4,096 and 8,192 tokens long. Transformers reads each prompt
+in one call. Nano processes 2,048 tokens per chunk. The final prompt row
+predicts the first target, then **512 cached steps** predict the rest.
 
 | 27B against cached HF | Prefill max | Decode max | Greedy | Dense limits |
 |---|---|---|---|---|
-| SDPA with overlap | 0.000 | 0.000 | 0/2 | Pass |
-| FA2 with graphs and overlap | 0.000 | 2.063 | 0/2 | **Fail** |
+| SDPA with overlap | 0.000 | 0.000 | 2/2 | Pass |
+| FA2 with graphs and overlap | 0.000 | 0.706 | 0/2 | **Fail** |
 
-With SDPA, all 13,312 forced scores and both stop checks agreed exactly.
-The free run batches the two prompts together in Nano, while HF generates
-one at a time. The first different choices occurred at tokens 280 and 378
-(counting from one). Adding `"max_running_req":1` to Nano's eager options
-below restored both greedy replies and retained all 13,312 matching scores.
-HF still used the diagnostic 2,048-token schedule for this control.
+With SDPA, all 13,312 forced scores matched to six decimals. Both free
+replies reached the length limit with identical tokens, even with Nano
+batching the two prompts and HF running them separately.
 
-For 8K, cached step 377 predicts continuation token 378. HF gave that token
-a log probability of −0.895 and Nano FA2 gave it −2.958. The absolute gap fell
-to 0.398 at the next step. Only three of 512 cached steps exceeded 0.20 nats
-on this prompt, and two on the 4K prompt. A single large miss still fails the
-gate. Paged decode remains opt-in.
+**Which continuations are scored?** This test generates new targets with
+[whole-prompt HF](qwen3.8-27b/hf-long-whole.json). The default BF16,
+FP32 and SGLang tests keep the [original continuations](qwen3.8-27b/hf-long.json)
+so the 8K regression still tests the space at step 377. The first different
+target IDs between these two sets occur at tokens 155 and 378, counting from
+one. The prompt IDs are identical. Each comparison uses the same target
+history on both sides.
 
-**Does graph replay explain it?** With one request and no padding, eager
-FA2 and a one-row CUDA graph agreed on all 1,026 continuation scores. Both
-scored the space at −12.188276. Padding the batch to four changed it to
-−2.958270. With that padding, passing `disable_split_kv=True` to the
-tensor-core planner gave −14.250428. Using CUDA cores instead of tensor
-cores with normal planning gave −15.062646. [FlashInfer #5107](https://github.com/flashinfer-ai/flashinfer/issues/5107)
-describes how rounding partial results can affect split attention. Our
-results also depend on batch shape, which changes the projection GEMMs too.
-Disabling the split alone did not recover the HF score.
+The FA2 run matched every prefill score. On 8K at cached step 425,
+HF gave token 5561 a log probability of −0.726462 and Nano FA2 gave it
+−0.020643. This was the only cached gap over 0.20 nats. It also failed
+the KL checks. The free replies first differed at tokens 155 and 426.
+Paged decode remains opt-in.
 
 Reproduce the comparison in a fresh output directory. The last comparison
 returns a failing status for the experimental path.
@@ -265,7 +290,7 @@ returns a failing status for the experimental path.
 ```bash
 model=Qwen/Qwen3.8-27B
 out=$(mktemp -d)
-python tests/parity.py dump --engine hf --model "$model" --long --hf-prefill-length 2048 \
+python tests/parity.py dump --engine hf --model "$model" --long \
     --revision 37561816e66b5b9153b1b64c10968c18c1e6f4a0 --out "$out/hf.json"
 python tests/parity.py dump --engine nanosgl --model "$model" --reference "$out/hf.json" \
     --options '{"max_extend_tokens":2048,"overlap":true}' --out "$out/sdpa.json"
@@ -336,9 +361,10 @@ checkpoint and the same 4K and 8K token histories.
   96 GB card but makes generation slower. The vision encoder stays BF16.
 
 The [saved scores](qwen3.8-27b/fp32.json) cover all 1,024 cached steps,
-including all five BF16 misses. The largest absolute difference between
-the six-decimal scores was **0.001037 nats**. Here are the same five
-positions from the [SGLang comparison](#independent-sglang-decode-check).
+including the three remaining disagreements with SGLang. The largest
+absolute difference between the six-decimal scores was **0.001037 nats**.
+Here are the five positions flagged
+before the [attention fix](#why-the-2048-token-budget-works).
 
 | Prompt tokens | Cached step | HF FP32 | Nano FP32 |
 |---:|---:|---:|---:|
@@ -378,17 +404,12 @@ raw log probability of the same target given identical preceding IDs.
 
 | Prompt tokens | Cached step | Target ID | HF default | Nano default | SGLang |
 |---:|---:|---:|---:|---:|---:|
-| 4,096 | 204 | 248046 | -0.102104 | -0.113943 | -0.329459 |
-| 4,096 | 512 | 125 | -38.625000 | -38.718750 | -38.437500 |
-| 8,192 | 377 | 220 | -2.416034 | -0.895382 | -17.000164 |
-| 8,192 | 378 | 5561 | -0.897548 | -0.641231 | -0.869996 |
-| 8,192 | 468 | 23 | -0.959949 | -0.413663 | -1.751838 |
+| 4,096 | 204 | 248046 | -0.102104 | -0.102104 | -0.329459 |
+| 8,192 | 377 | 220 | -2.416034 | -2.416034 | -17.000164 |
+| 8,192 | 468 | 23 | -0.959949 | -0.959949 | -1.751838 |
 
-On 4K, step 204 is the first stop token. Step 512 deliberately scores an
-unlikely token after that stop. On 8K, all three misses precede any stop.
-Step 377 predicts continuation token 378. Nano FA2 scored it at −2.958270,
-also outside the limit. The two SGLang runs agreed on all 1,026 long
-continuation scores to six decimals.
+On 4K, step 204 is the first stop token. Both 8K misses precede any stop.
+The two SGLang runs agreed on all 1,026 long continuation scores to six decimals.
 
 **Check the scorer.** The adapter repeats the 8K run, forces only the first
 377 tokens, then leaves the next logits untouched. SGLang's own

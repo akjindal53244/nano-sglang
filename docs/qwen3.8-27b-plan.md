@@ -65,11 +65,12 @@ The seven visual cases match the reference scores at the tested schedules.
 Changing chunk size alone can move BF16 scores beyond those limits.
 
 Against [default Transformers](parity/README.md#default-bf16-reference),
-Nano passes the 4K check and exceeds the 0.20-nat limit at 8K. Both
-long prompts match when HF also uses 2,048-token chunks. Paged FA2
-decode exceeded the error limit and remains opt-in.
+Nano matches all 1,024 cached scores on the 4K and 8K prompts to six
+decimals. [Preserving the causal attention kernel](parity/README.md#why-the-2048-token-budget-works)
+lets Nano keep its 2,048-token budget while HF reads whole prompts.
+Paged FA2 decode exceeded the error limit and remains opt-in.
 [SGLang's forced decode](parity/README.md#independent-sglang-decode-check)
-also had its largest 8K error at cached step 377. [Changing one attention
+had its largest 8K error at cached step 377. [Changing one attention
 layer](parity/README.md#isolating-step-377-in-transformers) reproduced the
 prediction change with a fixed history. Use the [FP32 decoder
 check](parity/README.md#checking-the-decoder-in-fp32) to measure how much

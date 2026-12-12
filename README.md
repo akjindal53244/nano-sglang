@@ -7,7 +7,7 @@ readability goals of [nanoGPT](https://github.com/karpathy/nanoGPT) and
 [nanochat](https://github.com/karpathy/nanochat).
 
 See [Qwen3.8-27B parity](#qwen38-27b-parity) for comparisons with Hugging Face
-and SGLang, including the long-context failures and commands to reproduce them.
+and SGLang, including the 2,048-token prefill fix and commands to reproduce the results.
 
 The package is **15 Python files with no native extensions of its own**. The
 transformer is an ordinary PyTorch `nn.Module`. One scheduler handles both offline
@@ -148,15 +148,15 @@ histories. FP32 is a separate precision experiment.
 
 | Precision | Nano ↔ Transformers | Nano ↔ SGLang | Transformers ↔ SGLang |
 |---|---|---|---|
-| BF16 | No | No | No |
+| BF16 | Yes | No | No |
 | FP32 | Yes | No* | No* |
 
-\* SGLang FP32 was untested. All three BF16 “No” entries are measured failures.
+\* SGLang FP32 was untested. Both BF16 “No” entries are measured failures.
 
-**Changing only Nano.** With `--max-prefill-length 8192`, each prompt fit
-in one prefill. [All 1,241 cached BF16 scores](docs/parity/README.md#default-bf16-reference)
-then matched the same Transformers reference to six decimals. This was
-tested one request at a time on prompts up to 8,192 tokens.
+**The default 2,048-token budget passes.** Nano matched all 1,024 long
+cached scores to six decimals against whole-prompt Transformers. With an
+8,192-token budget it also matched the 217 standard scores exactly.
+These measurements cover one request at a time.
 
 ### Measured scores
 
@@ -168,39 +168,39 @@ precision and prefill effects.
 | BF16 text | Cached steps | Nano vs HF | SGLang vs HF | Nano vs SGLang |
 |---|---:|---:|---:|---:|
 | Standard | 217 | 0.044746 | 0.079406 | 0.079406 |
-| 4K | 512 | 0.133074 | **0.227355** | **0.281250** |
-| 8K | 512 | **1.520652** | **14.584130** | **16.104782** |
+| 4K | 512 | 0.000000 | **0.227355** | **0.227355** |
+| 8K | 512 | 0.000000 | **14.584130** | **14.584130** |
 
 | FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |
 |---|---:|---:|
 | 4,096 tokens | 512 | 0.000363 |
 | 8,192 tokens | 512 | 0.001037 |
 
-| Matched prefill, Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |
+| Full BF16 replays, Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |
 |---|---:|---:|---:|---|
 | Standard text | 3,225 | 0.000000 | 6/7 | Pass |
-| 4K and 8K text | 13,312 | 0.000000 | 0/2 | Pass |
+| 4K and 8K text | 13,312 | 0.000000 | 2/2 | Pass |
 | Controlled images and video | 665 | 0.000000 | 5/5 | Pass |
 | Photo and rover video | 2,937 | 0.000000 | 2/2 | Pass |
 | Standard text, FA2 | 3,225 | 0.267166 | 6/7 | Pass |
-| 4K and 8K text, FA2 | 13,312 | 2.062888 | 0/2 | **Fail** |
+| 4K and 8K text, FA2 | 13,312 | 0.705819 | 0/2 | **Fail** |
 <!-- qwen:end -->
 
-**Why the 8K failure?** At step 377 the target is a single space.
-Whole-prompt HF scored it at −2.416034, Nano at −0.895382 and
-[SGLang](docs/parity/README.md#independent-sglang-decode-check) at −17.000164.
-[Changing one attention layer](docs/parity/README.md#isolating-step-377-in-transformers)
-with the prior cache fixed flipped the prediction inside Transformers.
-BF16 rounding can change the answer. The optional
-[FP32 decoder](docs/parity/README.md#checking-the-decoder-in-fp32) checks
-the same scores at higher precision and costs more time and memory.
+**What fixed the 8K discrepancy?** When a prompt resumed, a dense Boolean
+mask changed the PyTorch attention kernel. [Keeping the causal structure
+visible to PyTorch](docs/parity/README.md#why-the-2048-token-budget-works)
+restored the whole-prompt result without increasing Nano's budget. At
+step 377, Nano and HF now score a single space at −2.416034. [SGLang's
+native score](docs/parity/README.md#independent-sglang-decode-check)
+is −17.000164. The [FP32 decoder](docs/parity/README.md#checking-the-decoder-in-fp32)
+offers a slower, higher-precision comparison.
 
-**What did the earlier exact match measure?** In the matched-prefill
-diagnostic, the engines used the same chunk sizes. Eager Nano matched all
-20,139 BF16 target scores to six decimals and all 16 stop checks. Greedy
-matches count complete free outputs. The batched long replies differed at
-tokens 280 and 378. Running one request at a time matched both replies.
-These controls explain the differences and leave the default verdict unchanged.
+**What do the full replays measure?** They include prompt scores and
+separate greedy and stop checks. In the [long text run](docs/parity/README.md#why-v0-defaults-to-eager-sdpa),
+whole-prompt HF generated fresh targets. Nano processed 2,048 tokens at a
+time and matched both complete replies. The first table keeps the original
+targets so it still checks the disputed space. The standard eager run uses
+whole prompts. The visual runs use matched prefill schedules.
 
 ### Reproduce the results
 

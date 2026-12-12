@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from flashinfer import (
         BatchDecodeWithPagedKVCacheWrapper,
         BatchPrefillWithPagedKVCacheWrapper,
-        CUDAGraphBatchDecodeWithPagedKVCacheWrapper,
     )
     from nanosgl.config import ModelConfig
     from nanosgl.kvcache import MHAKVCache
@@ -112,7 +111,7 @@ class FlashInferBackend:
         self.kvcache = kv_cache
         self.page_table = page_table
         self.device = self.kvcache.device
-        self.float_workspace_buffer = torch.empty(
+        self.float_workspace_buffer = torch.zeros(
             128 * 1024 * 1024, dtype=torch.uint8, device=self.device
         )
         self.prefill_wrapper = BatchPrefillWithPagedKVCacheWrapper(
@@ -137,7 +136,7 @@ class FlashInferBackend:
 
         self.cached_ones_cpu: torch.Tensor = torch.tensor([], dtype=torch.int32, pin_memory=True)
         self.capture_bs: list[int] = []
-        self.graph_wrappers: dict[int, CUDAGraphBatchDecodeWithPagedKVCacheWrapper] = {}
+        self.graph_wrappers: dict[int, BatchDecodeWithPagedKVCacheWrapper] = {}
         self.capture: CaptureBuffers | None = None
         self.last_event = torch.cuda.Event()
         self.last_event.record()
@@ -266,20 +265,21 @@ class FlashInferBackend:
 
     def prepare_for_capture(self, batch: Batch) -> None:
         """Create this batch size's graph wrapper over the fixed buffers, and plan a first batch."""
-        from flashinfer import CUDAGraphBatchDecodeWithPagedKVCacheWrapper
+        from flashinfer import BatchDecodeWithPagedKVCacheWrapper
 
         bs = batch.size
         assert bs in self.capture_bs and bs not in self.graph_wrappers and self.capture
         capture = self.capture
-        self.graph_wrappers[bs] = CUDAGraphBatchDecodeWithPagedKVCacheWrapper(
+        self.graph_wrappers[bs] = BatchDecodeWithPagedKVCacheWrapper(
             self.float_workspace_buffer,
             kv_layout="NHD",
             use_tensor_cores=self.use_tensor_cores,
-            indptr_buffer=capture.cu_seqlens_k[: bs + 1],
-            indices_buffer=capture.page_table,
-            last_page_len_buffer=capture.seq_lens[:bs],
+            use_cuda_graph=True,
+            backend="fa2",
+            paged_kv_indptr_buffer=capture.cu_seqlens_k[: bs + 1],
+            paged_kv_indices_buffer=capture.page_table,
+            paged_kv_last_page_len_buffer=capture.seq_lens[:bs],
         )
-        self.graph_wrappers[bs]._backend = "fa2"
         self.graph_wrappers[bs]._int_workspace_buffer = self.int_workspace_buffer
         self.prepare_metadata(batch)
         metadata = batch.attn_metadata

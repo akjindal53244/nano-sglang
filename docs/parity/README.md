@@ -31,30 +31,83 @@ python -m pytest -q tests/test_parity.py tests/test_multimodal_parity.py \
 
 ## Default BF16 reference
 
-Start with [defaults.py](../../tests/defaults.py). It loads
-`Qwen3_5ForConditionalGeneration.from_pretrained(model, revision=revision)`
-and lets Transformers 5.19.0 select the dtype, attention implementation and
-cache. It chose BF16 and SDPA. The model reads the whole prompt in one
-forward pass. The only output restriction, `logits_to_keep=1`, projects
-the last row for next-token scoring. Each following call consumes one
-token with the model's returned cache. The HF run finishes before the
-script imports Nano.
+[defaults.py](../../tests/defaults.py) loads the conditional model with
+only the checkpoint and revision. Transformers 5.19.0 selects BF16, SDPA
+and its cache, and processes a whole prompt at once. It finishes before
+Nano loads. Nano uses `LLM(path)` with automatic KV sizing, 32 slots,
+overlap, eager SDPA and a 2,048-token prefill budget.
 
-Nano runs with `LLM(path)`, including automatic KV sizing, overlap, eager
-SDPA and a 2,048-token prefill budget. The [report](qwen3.8-27b/defaults.json)
-uses the published IDs for seven standard and two long prompts. Each model
-scores the same continuation, even when it would choose another token.
-This tests raw scores before any sampling policy. Default stochastic
-generation and visual preprocessing are outside this test. The SGLang
-column uses the [configured replay](#independent-sglang-decode-check).
-The command writes the scores and exits with a failure if **any** cached
-Nano score differs from HF by more than 0.20 nats. The independent SGLang
-columns are reported separately.
+1. **Score identical histories.** Both engines evaluate the frozen targets in
+   [standard](qwen3.8-27b/hf.json) and [long](qwen3.8-27b/hf-long.json)
+   prompts, one request at a time. The files supply IDs. We recompute both
+   sides' scores, including the original step-377 regression, with each
+   engine's defaults. The final prompt row predicts the first generated
+   token. Every subsequent prediction consumes the previous target through
+   the cache. A forced replay continues through EOS to cover every position.
+2. **Generate independently.** Transformers uses `generate(do_sample=False)`.
+   Nano uses temperature zero. Both obey EOS, with caps of 64 tokens on
+   standard prompts and 513 on long prompts. Nano submits the prompts
+   alone and in groups of seven and two. Compare each output sequence,
+   length excluding EOS, and stop reason with the single-request HF result.
+
+All 16,537 target errors enter the median and maxima. Each top-five row
+records ordered IDs and log-probabilities. The mean covers tokens present
+in both lists. The [KL lower bound](../../tests/parity.py) groups the
+unobserved vocabulary mass. Exact agreement on those rows does not
+establish equality of the entire vocabulary. The default check compares
+the live measurements before rounding. No empirical tolerance is applied.
 
 ```bash
-out=$(mktemp -d)
-python tests/defaults.py --out "$out/defaults.json"
-python tests/defaults.py --nano-max-extend-tokens 8192 --out "$out/nano-8192.json"
+python tests/parity.py summary --defaults
+python tests/defaults.py --out /tmp/defaults.json
+python tests/parity.py summary --defaults /tmp/defaults.json
+```
+
+### Batch composition
+
+The first [chat](inputs/text/chats.json) asks `What is 2+2? Answer briefly.`
+Nano originally returned 28 tokens alone and 30 in a batch. The first
+different generated ID was token 21. Both runs ended at EOS with the
+same final answer. Comparing decoded answer text alone missed the bug.
+
+We held the weights, input IDs and checkpoint fixed and varied only Nano.
+
+- In prefill the four chats packed 62, 60, 59 and 62 rows into one
+  243-row matrix. Recomputing layer 0's GDN `in_proj_a` on the first
+  request alone changed 773 of its 2,976 BF16 values. Independent
+  projections, including the vocabulary head, restored the initial logits.
+- At the first seven-request decode step, the first remaining difference
+  was one feature entering layer 5's MLP. Splitting convolution and the
+  delta rule made no difference. Applying the residual RMSNorm with one
+  row per request restored all logits through token 21.
+- [Nano's eager BF16 path](../../python/nanosgl/model.py) now preserves
+  those operation shapes. More kernel launches and weight reads are the
+  tradeoff. The scheduler still batches requests and the recurrent state
+  update remains batched. Paged FA2 is a separate experiment.
+
+[Reproduce the difference](../../tests/batch.py) by changing just the
+reduction shapes inside Nano. The script runs the first 21 predictions
+with the old packed operations, then separates the projections, then
+separates residual normalization too. It counts changed vocabulary logits
+against the same request run alone, stopping at the first different token.
+The packed run changed 243,321 logits at prefill. Separating projections
+alone brought that to zero but still changed 242,027 logits on the first
+cached step. With both fixes every logit agreed through prediction 21.
+
+**Cost on this GPU.** Four short chats generating 24 tokens each took
+1.34 seconds packed and 3.99 seconds with independent reductions.
+These are medians of three timed batches after one warm-up per mode,
+alternating the order and excluding model loading and logit recording.
+
+The GPU smoke test compared every vocabulary logit for four prompts
+run alone and together. All 64 predictions (8, 16, 16 and 24 per prompt)
+matched exactly. Fixed lengths let the test exercise a shrinking batch.
+The free generation test above separately verifies EOS.
+
+```bash
+python tests/batch.py
+python -m pytest -q tests/test_qwen_model.py -k bf16_reductions
+python tests/smoke.py --model Qwen/Qwen3.8-27B
 ```
 
 ### Why the 2,048-token budget works
@@ -76,7 +129,7 @@ block and the inputs and outputs of the first full-attention layer.
 2. The old Boolean mask allowed the right tokens. It also made PyTorch
    choose memory-efficient attention instead of FlashAttention on this GPU.
    The BF16 rounding differed. The downstream layers amplified the change.
-   Three cached scores exceeded 0.20 nats, peaking at 1.520652.
+   The largest cached error reached 1.520652 nats.
 3. [Nano now passes a lower-right causal bias](../../python/nanosgl/attention.py)
    and keeps BF16 KV heads grouped. This expresses the same attention rows
    and lets the resumed chunk use FlashAttention. The four chunks then
@@ -90,78 +143,84 @@ for chunks large enough to rule out a split and keeps the explicit
 mask otherwise. The [CUDA regression test](../../tests/test_engine.py) checks
 both a 2,048-token continuation and a 17-token tail.
 
-With the **unchanged** whole-prompt HF scores, the worst cached gap is now
-zero to six decimals on both long prompts. The standard maximum is 0.044746
-on a 2,743-token prompt with a shorter final chunk. The [8,192-token Nano
-control](qwen3.8-27b/nano-8192.json) matches all 1,241 cached scores. This
-does not promise identical results for arbitrary lengths or batch shapes.
-For example, 1,024-token chunks already differed inside the first block
-on the initial chunk, before any cache was read.
+With a short final chunk, Nano pads projections to the original budget,
+but only the actual tokens update KV and GDN state. To see why both
+pieces matter, take the 2,109-token rover prompt. With only 61 queries
+at the end, padding queries alone changed the peak gap from 2.759689 to
+2.575047 nats. Preserving projection shapes too brought it to zero.
+Very small budgets can still change the first chunk's reductions.
+
+```bash
+python -m pytest -q tests/test_engine.py -k resumed_bf16_sdpa
+python tests/defaults.py --nano-max-extend-tokens 8192 --out /tmp/nano-8192.json
+```
+
+## Replay results
+
+<!-- modes:start -->
+| BF16, Nano vs whole-prompt HF | Scores | Peak gap | Cached peak | Greedy | Stops | Different fields |
+|---|---:|---:|---:|---:|---:|---|
+| Standard text, 2K | 3,225 | 0.000000 | 0.000000 | 7/7 | 7/7 | None |
+| 4K and 8K text | 13,312 | 0.000000 | 0.000000 | 2/2 | 2/2 | None |
+| Controlled images and video | 665 | 0.000000 | 0.000000 | 5/5 | 5/5 | None |
+| Photo and rover video | 2,937 | 0.000000 | 0.000000 | 2/2 | 2/2 | None |
+| Visual stress, 17 | 665 | 13.843557 | 0.177466 | 5/5 | 5/5 | logprobs, top_ids, top_logprobs |
+| Standard text, FA2, 512 | 3,225 | 5.017098 | 0.116313 | 6/7 | 7/7 | logprobs, top_ids, top_logprobs, greedy |
+| Standard text, FA2, 2K | 3,225 | 0.116313 | 0.116313 | 6/7 | 7/7 | logprobs, top_ids, top_logprobs, greedy |
+| 4K and 8K text, FA2 | 13,312 | 0.705819 | 0.705819 | 0/2 | 2/2 | logprobs, top_ids, top_logprobs, greedy |
+<!-- modes:end -->
+
+The gaps are maximum absolute target log-probability differences in
+nats. Each replay scores one request at a time. Each greedy column checks
+batched Nano outputs against individual HF outputs. Text replays compare
+fixed-length continuations and separately test stopping on HF's token
+history. Visual generation respects EOS. `None` means every checked field
+agrees at the precision of the saved reports, six decimals for scores.
+Use [defaults.py](../../tests/defaults.py) for unrounded text comparisons
+and free generation with EOS enabled.
+
+```bash
+python tests/parity.py summary
+```
 
 ## Image and video replays
 
-On one RTX PRO 6000 Blackwell, Nano and Transformers 5.19.0 ran the same
-BF16 Qwen3.8-27B checkpoint and eager SDPA. [The visual reports](qwen3.8-27b/multimodal/)
-record pixel and grid fingerprints, rotary coordinates, offsets, token IDs,
-target log-probabilities, top-five predictions, greedy tokens and stops.
-The positions are stored as SHA-256 digests. The [controlled cases](inputs/media/cases.json)
-include identical IDs with different pixels, two aspect ratios in one turn,
-a four-frame video and a mixed turn. The [natural cases](inputs/media/natural.json)
-use the original JPEG and a 35.875-second rover MP4. HF uses its PyAV loader
-and the same 8,192-patch budget as Nano.
+The [five controlled cases](inputs/media/cases.json) include identical
+IDs with different pixels, different aspect ratios, a four-frame video
+and a mixed turn. The [natural cases](inputs/media/natural.json) use a
+mallard JPEG and a 35.875-second rover MP4. Both processors use the same
+input media and 8,192-patch budget. We compare pixel, grid and M-RoPE
+digests before scoring. HF generates 16 tokens for scoring, then truncates
+the recorded reply at the first EOS. Nano runs separate EOS-enabled requests
+alone and batched. Both select text tokens by excluding the five vision
+control IDs and unassigned vocabulary rows. Scores use the full vocabulary.
 
-| Inputs | HF prefill | Nano prefill | Scored targets | Median / max / decode max error (nats) | Greedy and stops | Dense limits |
-|---|---|---|---:|---|---|---|
-| Five controlled | Whole | Whole | 665 | 0.000 / 0.000 / 0.000 | 5/5 | Pass |
-| Five controlled | 17 | 17 | 665 | 0.000 / 0.000 / 0.000 | 5/5 | Pass |
-| Five controlled | Whole | 17 | 665 | 0.124 / 13.844 / 0.127 | 5/5 | **Fail** |
-| Photo and video | 2,048 | 2,048 | 2,937 | 0.000 / 0.000 / 0.000 | 2/2 | Pass |
-
-For each input the engines score every prompt target plus 16 forced tokens.
-The last prompt row predicts the first generated token. The next 15 rows
-exercise cached decode, even if the model would normally stop earlier. Nano
-also generates freely with the prompts batched together. HF runs them
-individually. Greedy agreement here covers the output through EOS or the
-16-token budget. Answer quality needs a separate evaluation.
-
-**Why compare at the same chunk size?** Changing the shape of a BF16
-operation can change the answer before the first chunk boundary. Splitting
-HF itself into 17-token chunks produces the same 13.844-nat maximum as
-the failed row. Nano matches the split HF scores exactly. The limits stay
-unchanged. The [CPU test](../../tests/test_qwen_model.py) independently
-checks every logit across irregular splits using FP32.
-
-Two changes mattered during debugging. Building the vision RoPE frequencies
-on CUDA changed two FP32 entries relative to HF's CPU initialization.
-The difference reached the first attention layer and grew through the
-vision tower. Separately, one wide gate/up projection changed BF16 rounding
-in the first decoder MLP for a 17-token chunk. V0 builds the vision tower
-on CPU and preserves HF's two projection shapes.
-
-Recheck the reports from the repo root. The last command intentionally
-returns a failure for the cross-schedule comparison.
-
-```bash
-python -m pytest -q tests/test_multimodal_parity.py
-d=docs/parity/qwen3.8-27b/multimodal
-python tests/parity.py compare "$d/hf.json" "$d/nanosgl.json"
-python tests/parity.py compare "$d/hf-17.json" "$d/nanosgl-17.json"
-python tests/parity.py compare "$d/hf-natural.json" "$d/nanosgl-natural.json"
-python tests/parity.py compare "$d/hf.json" "$d/hf-17.json" "$d/nanosgl-17.json"
-```
-
-For a fresh 27B run, [multimodal.py](../../tests/multimodal.py) loads one
-engine at a time. Each `nano` command also compares its output with HF.
-The first pair uses five controlled chats. The second uses the mallard
-photo and rover MP4, with matching 2,048-token chunks.
+Keep the HF prefill whole. The rover input has 2,109 tokens and crosses
+Nano's 2,048-token boundary. The final stress command deliberately uses a
+17-token budget only in Nano. It writes the report and returns status 1 on
+any difference, even if all five free replies match.
 
 ```bash
 out=$(mktemp -d)
 python tests/multimodal.py hf --out "$out/hf.json"
 python tests/multimodal.py nano --reference "$out/hf.json" --out "$out/nano.json"
-python tests/multimodal.py hf --natural --chunk 2048 --out "$out/hf-natural.json"
+python tests/multimodal.py hf --natural --out "$out/hf-natural.json"
 python tests/multimodal.py nano --natural --chunk 2048 \
     --reference "$out/hf-natural.json" --out "$out/nano-natural.json"
+python tests/multimodal.py nano --chunk 17 --reference "$out/hf.json" --out "$out/nano-17.json"
+```
+
+[CPU tests](../../tests/test_multimodal_parity.py) verify the saved
+reports and the identity of each input. The 17-token HF report is a
+diagnostic only. It shows how much the reference itself changes with
+the prefill shape.
+
+```bash
+python -m pytest -q tests/test_multimodal_parity.py
+d=docs/parity/qwen3.8-27b/multimodal
+python tests/parity.py compare "$d/hf.json" "$d/nanosgl.json"
+python tests/parity.py compare "$d/hf-natural.json" "$d/nanosgl-natural.json"
+python tests/parity.py compare "$d/hf.json" "$d/nanosgl-17.json"
 ```
 
 ## Qwen3.8 text decoder
@@ -194,64 +253,43 @@ up to 64 reference tokens. All rows below agree on prompt IDs and stop outcomes
 for all seven cases. The 27B run covers 3,225 scores. Greedy counts exact
 32-token matches in free generation.
 
-| Model | Reference | Run | Median / max / decode max error (nats) | Greedy | Dense limits |
-|---|---|---|---|---|---|
-| Tiny | HF | Nano eager | 0.000 / 0.000 / 0.000 | 5/7 | Pass |
-| Tiny | HF | Nano combined, 17 | 0.002 / 0.018 / 0.012 | 2/7 | Pass |
-| 27B | HF | Nano eager | 0.000 / 0.000 / 0.000 | 6/7 | Pass |
-| 27B | HF | Nano combined, 2,048 | 0.000 / 0.267 / 0.116 | 6/7 | Pass |
-| 27B | Nano eager | Nano combined, 2,048 | 0.000 / 0.267 / 0.116 | 7/7 | Pass |
-| 27B | HF, 512 | Nano combined, 512 | 0.000 / 0.116 / 0.116 | 6/7 | Pass |
-| 27B | HF | Nano combined, 512 | 0.004 / 5.017 / 0.116 | 6/7 | **Fail** |
-| 27B | HF | HF, 512 | 0.000 / 5.017 / 0.033 | 7/7 | **Fail** |
-
-HF and Nano eager process each scored prompt in one call unless a chunk size
-is shown. Combined runs use the indicated prefill budget, decode graphs for
-batch sizes 4 and 8, and overlap. The [dense limits](../../tests/parity.py)
-are 0.06 / 0.75 / 0.20 nats, a largest top-token flip of 0.5 and mean / max
-KL lower bounds of 0.001 / 0.05. The median omits positions where both
-engines give the target over 95% probability. The maximum includes them.
-
-**Why keep the two failures?** On the 2,743-token retrieval prompt, the
-largest change is at score index 161, before the first 512-token boundary.
-Transformers alone reproduces it when the prefill shape changes. With the same
-512-token schedule, Nano and HF agree on all 2,743 prefill scores for this
-prompt, including the first generated token. This isolates a sensitivity to
-execution shape. It leaves the source of the rounding difference open. The
-original limit still applies. These runs establish neither invariance across
-chunk sizes nor long-context parity.
-
-Recheck the published 27B reports on CPU. The last command deliberately
-compares different prefill schedules and should exit with status 1.
+**Reproduce the text rows.** Keep Transformers' prefill whole. The eager
+run uses a 2,048-token budget. The other two runs also capture decode graphs
+for batches of four and eight, switching to experimental FA2 decode. The
+last comparison reports differing fields and returns status 1.
 
 ```bash
-reports=docs/parity/qwen3.8-27b
-python tests/parity.py compare "$reports/hf.json" "$reports/nanosgl.json" "$reports/nanosgl-combined.json"
-python tests/parity.py compare "$reports/hf-long-whole.json" "$reports/nanosgl-long.json"
-python tests/parity.py compare "$reports/hf-512.json" "$reports/nanosgl-512.json"
-python tests/parity.py compare "$reports/hf.json" "$reports/hf-512.json" "$reports/nanosgl-512.json"
+out=$(mktemp -d)
+model=Qwen/Qwen3.8-27B
+python tests/parity.py dump --engine hf --model "$model" \
+    --revision 37561816e66b5b9153b1b64c10968c18c1e6f4a0 --out "$out/hf.json"
+python tests/parity.py dump --engine nanosgl --model "$model" --reference "$out/hf.json" \
+    --options '{"max_extend_tokens":2048,"overlap":true}' --out "$out/nano.json"
+python tests/parity.py compare "$out/hf.json" "$out/nano.json"
+for n in 2048 512; do
+    python tests/parity.py dump --engine nanosgl --model "$model" --reference "$out/hf.json" \
+        --options "{\"max_extend_tokens\":$n,\"overlap\":true,\"cuda_graph_bs\":[4,8]}" \
+        --out "$out/graphs-$n.json"
+done
+python tests/parity.py compare "$out/hf.json" "$out/graphs-2048.json" "$out/graphs-512.json"
 ```
 
-On GPU, choose a locally generated four-layer fixture or the pinned 27B
-checkpoint. Each run creates a new directory under `.parity/`, prints its
-path and compares both Nano configurations against a fresh HF reference.
-Use the explicit model name. A bare `run` refreshes the earlier models.
+The 512-token experiment changes scores on the 2,743-token retrieval
+prompt before the first chunk ends. The largest prefill change occurs at
+score index 161. A separate HF run with 512-token chunks also changes
+this score. It helps isolate the effect of matrix shape and never replaces
+the reference.
+
+For the four-layer fixture, inject one mistake at a time. The checks catch
+a SiLU full-attention gate, a missing Gemma offset, rotating every
+coordinate and erased convolution history. This synthetic fixture and
+the [earlier models](#earlier-sglang-and-transformers-reports) retain
+their historical error limits. There are no 27B vLLM or physical multi-GPU
+results.
 
 ```bash
 python tests/parity.py run tiny-qwen3-5 --faults
-python tests/parity.py run qwen3.8-27b
 ```
-
-The tiny controls each change one operation. They catch a SiLU full-attention
-gate, a missing Gemma offset, rotating every coordinate and erased convolution
-history. We also ran the tiny model with two ranks on the same GPU. With the
-same 2,774-token prefill budget, PP=2 repeated the single-rank scores and greedy
-tokens exactly. TP=2 passed with a maximum error of 0.016 nats against HF.
-
-To study another chunk size, use `dump --engine hf --hf-prefill-length N`
-and the same `max_extend_tokens` in the Nano dump. Compare manifests before
-interpreting scores. The SGLang comparison below covers forced continuations.
-We have no 27B vLLM or physical multi-GPU results.
 
 ### Why V0 defaults to eager SDPA
 
@@ -261,18 +299,13 @@ prompts, exactly 4,096 and 8,192 tokens long. Transformers reads each prompt
 in one call. Nano processes 2,048 tokens per chunk. The final prompt row
 predicts the first target, then **512 cached steps** predict the rest.
 
-| 27B against cached HF | Prefill max | Decode max | Greedy | Dense limits |
-|---|---|---|---|---|
-| SDPA with overlap | 0.000 | 0.000 | 2/2 | Pass |
-| FA2 with graphs and overlap | 0.000 | 0.706 | 0/2 | **Fail** |
-
 With SDPA, all 13,312 forced scores matched to six decimals. Both free
 replies reached the length limit with identical tokens, even with Nano
 batching the two prompts and HF running them separately.
 
 **Which continuations are scored?** This test generates new targets with
 [whole-prompt HF](qwen3.8-27b/hf-long-whole.json). The default BF16,
-FP32 and SGLang tests keep the [original continuations](qwen3.8-27b/hf-long.json)
+FP32 and forced SGLang tests keep the [original continuations](qwen3.8-27b/hf-long.json)
 so the 8K regression still tests the space at step 377. The first different
 target IDs between these two sets occur at tokens 155 and 378, counting from
 one. The prompt IDs are identical. Each comparison uses the same target
@@ -280,8 +313,7 @@ history on both sides.
 
 The FA2 run matched every prefill score. On 8K at cached step 425,
 HF gave token 5561 a log probability of −0.726462 and Nano FA2 gave it
-−0.020643. This was the only cached gap over 0.20 nats. It also failed
-the KL checks. The free replies first differed at tokens 155 and 426.
+−0.020643. This was the largest cached gap on that replay. The free replies first differed at tokens 155 and 426.
 Paged decode remains opt-in.
 
 Reproduce the comparison in a fresh output directory. The last comparison
@@ -361,10 +393,18 @@ checkpoint and the same 4K and 8K token histories.
   96 GB card but makes generation slower. The vision encoder stays BF16.
 
 The [saved scores](qwen3.8-27b/fp32.json) cover all 1,024 cached steps,
-including the three remaining disagreements with SGLang. The largest
+including the positions selected for the forced SGLang diagnostic. The largest
 absolute difference between the six-decimal scores was **0.001037 nats**.
-Here are the five positions flagged
-before the [attention fix](#why-the-2048-token-budget-works).
+
+
+<!-- precision:start -->
+| FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |
+|---|---:|---:|
+| 4,096 tokens | 512 | 0.000363 |
+| 8,192 tokens | 512 | 0.001037 |
+<!-- precision:end -->
+
+Here are five positions investigated before the [attention fix](#why-the-2048-token-budget-works).
 
 | Prompt tokens | Cached step | HF FP32 | Nano FP32 |
 |---:|---:|---:|---:|
@@ -390,17 +430,45 @@ CUDA graphs disabled in this mode.
 
 ### Independent SGLang decode check
 
-[SGLang 0.5.23](qwen3.8-27b/sglang-decode.json) read the exact same prompt IDs
-and forced continuations on the same RTX PRO 6000. The [adapter](../../tests/sglang_decode.py)
-records the raw target log probability **before** forcing that token. Entry zero
-comes from prefill. Entries one onward measure cached decode. We checked the
-continuation scores only. This experiment does not measure free generation,
-all prompt rows, or visual parity with SGLang.
+[The stock run](qwen3.8-27b/sglang-default.json) uses SGLang 0.5.23
+with `sglang.Engine(model_path=...)` and no engine overrides. The
+[adapter](../../tests/sglang_default.py) verifies the checkpoint and
+passes the same token IDs. The first request asks for greedy generation
+and native log-probabilities over 32 or 513 new tokens, ignoring EOS for
+fixed coverage. The second respects EOS and records the finish reason
+and output length. See the [comparison](../../README.md#stock-sglang-0523).
 
-The [primary comparison](../../README.md#qwen38-27b-parity) uses whole
-prompts in HF and the default Nano scheduler. The table lists every cached
-step where **any pair** differed by more than 0.20 nats. Each entry is the
-raw log probability of the same target given identical preceding IDs.
+The first mismatch ends the score comparison for that sequence. A later
+matching token can have a different history. We also exclude two deliberately
+unlikely final targets. This leaves 201 of 217 standard, 511 of 512 4K and
+512 of 512 8K cached steps. On the 8K prompt, the largest decode gap is at
+step 425. SGLang scores ID 5561 at −0.006101. Nano and HF both give
+−0.726462. This measures an engine difference without assigning fault.
+
+To repeat, first download the checkpoint with the [default run](#default-bf16-reference).
+Mount the full Hub cache read-only so snapshot symlinks resolve. Use an
+NVIDIA-enabled Docker installation and the SGLang image to keep its PyTorch
+2.14.1+cu130 separate from the repository's single virtual environment.
+
+```bash
+hub=$(python -c 'from huggingface_hub.constants import HF_HUB_CACHE; print(HF_HUB_CACHE)')
+revision=37561816e66b5b9153b1b64c10968c18c1e6f4a0
+out=$(mktemp -d)
+docker run --rm --gpus all --network none --shm-size=8g \
+  -v "$PWD:/src:ro" -v "$hub:/hub:ro" -v "$out:/out" \
+  -e HF_HUB_OFFLINE=1 -e OMP_NUM_THREADS=4 -e PYTHONPATH=/src/tests \
+  --entrypoint python3 lmsysorg/sglang:v0.5.23 \
+  /src/tests/sglang_default.py "/hub/models--Qwen--Qwen3.8-27B/snapshots/$revision" /out/sglang-default.json
+python tests/parity.py summary --sglang "$out/sglang-default.json"
+```
+
+#### Forced SGLang diagnostic
+
+The following experiment uses different inputs after the first changed
+prediction. It isolates the space at cached step 377 by fixing the original
+continuation. The [configured adapter](../../tests/sglang_decode.py) forces
+one token after recording the raw score. Its [report](qwen3.8-27b/sglang-decode.json)
+is excluded from the stock table. These are three selected scores in nats.
 
 | Prompt tokens | Cached step | Target ID | HF default | Nano default | SGLang |
 |---:|---:|---:|---:|---:|---:|
@@ -409,7 +477,8 @@ raw log probability of the same target given identical preceding IDs.
 | 8,192 | 468 | 23 | -0.959949 | -0.959949 | -1.751838 |
 
 On 4K, step 204 is the first stop token. Both 8K misses precede any stop.
-The two SGLang runs agreed on all 1,026 long continuation scores to six decimals.
+Repeating the configured, forced SGLang run reproduced all 1,026 long
+continuation scores to six decimals. The stock run follows its own predictions.
 
 **Check the scorer.** The adapter repeats the 8K run, forces only the first
 377 tokens, then leaves the next logits untouched. SGLang's own
@@ -424,7 +493,7 @@ for attention, Triton GDN and FP32 state under PyTorch 2.14.1+cu130. It used
 **Change just decode attention.** In a separate diagnostic copy of SGLang,
 we gathered the same KV pages in sequence order and replaced the FlashInfer
 decode call with PyTorch SDPA. Prefill, GDN, the model and input IDs stayed
-fixed. These runs are separate from the stock SGLang report above.
+fixed. These runs are separate from both SGLang reports above.
 
 | Decode attention in SGLang | Step 377 log probability of the space |
 |---|---:|
@@ -442,21 +511,16 @@ and [SGLang's packed decode kernel](https://github.com/sgl-project/sglang/blob/v
 round that gate to the activation dtype. The attention experiments above
 produce large changes without changing the gate implementation.
 
-To repeat, run the standard 27B command first to cache the [pinned checkpoint](../qwen3.8-27b-plan.md#pinned-checkpoint-audit).
-Mount the Hub cache read-only so snapshot symlinks resolve. Docker needs GPU
-access and may download the image. The container runs offline. The final
-command compares the new SGLang scores with the published Nano and HF runs.
+To repeat the diagnostic, use the same shell variables defined in the
+stock SGLang command. This invocation explicitly selects the diagnostic
+script. Keep its output separate.
 
 ```bash
-hub=$(python -c 'from huggingface_hub.constants import HF_HUB_CACHE; print(HF_HUB_CACHE)')
-revision=37561816e66b5b9153b1b64c10968c18c1e6f4a0
-out=$(mktemp -d)
-docker run --rm --gpus all --network none --shm-size=4g \
+docker run --rm --gpus all --network none --shm-size=8g \
   -v "$PWD:/src:ro" -v "$hub:/hub:ro" -v "$out:/out" \
   -e HF_HUB_OFFLINE=1 -e SGLANG_ENABLE_JIT_DEEPGEMM=0 -e OMP_NUM_THREADS=4 \
   --entrypoint python3 lmsysorg/sglang:v0.5.23 \
   /src/tests/sglang_decode.py "/hub/models--Qwen--Qwen3.8-27B/snapshots/$revision" /out/sglang-decode.json
-python tests/parity.py summary --sglang "$out/sglang-decode.json"
 ```
 
 ## Earlier SGLang and Transformers reports

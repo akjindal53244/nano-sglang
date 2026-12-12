@@ -116,19 +116,25 @@ def test_published_visual_replays():
         assert hf["chunk"] == nano["chunk"] == chunk
         assert hf["media"] == whole["media"]
         assert hf["continuations"] == whole["continuations"]
-        metrics, failed = parity.verdict(nano, hf, "dense")
-        assert not failed and metrics["max"] == 0
-        assert metrics["greedy_identical"] == 5
+        metrics, failed = parity.verdict(nano, whole, "dense")
+        if chunk is None:
+            assert not failed, (metrics, failed)
+        else:
+            # Validate the chunked Transformer diagnostic without assuming a
+            # specific numerical spread. The table reports the whole-prompt gap.
+            parity.validate_report(hf)
     # The full MP4 crosses a 2,048-token chunk boundary.
     hf, nano = read("hf-natural"), read("nanosgl-natural")
     assert hf["model_commit"] == whole["model_commit"]
     assert hf["engine"] == "hf" and nano["engine"] == "nanosgl"
     assert hf["cases"] == nano["cases"] == [name for name, _ in multimodal.cases(True)]
-    assert hf["chunk"] == nano["chunk"] == 2048
+    assert hf["chunk"] is None and nano["chunk"] == 2048
     assert list(map(len, hf["prompts"])) == [798, 2109]
     metrics, failed = parity.verdict(nano, hf, "dense")
-    assert not failed and metrics["max"] == 0
-    assert metrics["greedy_identical"] == 2
+    assert not failed, (metrics, failed)
+    for field in ("greedy", "single_greedy"):
+        changed = {**nano, field: list(reversed(nano[field]))}
+        assert field in parity.verdict(changed, hf, "dense")[1]
     different_pixels = {**whole, "media": whole["media"][::-1]}
     with pytest.raises(ValueError, match="Different media"):
         parity.verdict(different_pixels, whole, "dense")

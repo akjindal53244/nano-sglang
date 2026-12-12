@@ -124,7 +124,7 @@ Qwen3.8 defaults to 32 request rows, a 2,048-token prefill budget and the naive
 cache. The shell uses one row. Prefix reuse would need a matching snapshot of
 every recurrent layer. The default uses eager PyTorch attention for both
 phases. Try `--attn sdpa,fi --cuda-graph-max-bs 4` to experiment with paged
-FA2 decode. **That variant exceeded the error limit on long continuations.**
+FA2 decode. **That variant changed both long greedy continuations.**
 
 Chat follows the checkpoint's thinking default. Use `--no-thinking` in the shell
 or `"enable_thinking": false` in an HTTP chat. With thinking enabled, choose
@@ -135,97 +135,89 @@ apply to chats. Raw prompts bypass the template.
 
 ## Qwen3.8-27B parity
 
-**Transformers 5.19.0 is the reference.** The [default BF16 test](tests/defaults.py)
-pins the Qwen checkpoint and lets Transformers choose the dtype, attention
-and cache. It reads each prompt in one call. Nano uses its own defaults,
-including 2,048-token prefill chunks. SGLang 0.5.23 provides an independent
-[configured replay](docs/parity/README.md#independent-sglang-decode-check)
-on the same RTX PRO 6000 Blackwell.
+The [nine text prompts and seven visual chats](docs/parity/inputs/) run on one
+RTX PRO 6000 Blackwell. Each comparison uses the same [checkpoint](docs/qwen3.8-27b-plan.md#pinned-checkpoint-audit).
+Transformers and SGLang choose their own engine settings. The default BF16
+regression requires exact agreement with Transformers on the measured values.
 
-**Has each pair demonstrated parity on both long prompts?** The limit is
-0.20 nats on every one of the 1,024 cached next-token scores at fixed
-histories. FP32 is a separate precision experiment.
+### Default BF16 text
 
-| Precision | Nano ↔ Transformers | Nano ↔ SGLang | Transformers ↔ SGLang |
-|---|---|---|---|
-| BF16 | Yes | No | No |
-| FP32 | Yes | No* | No* |
-
-\* SGLang FP32 was untested. Both BF16 “No” entries are measured failures.
-
-**The default 2,048-token budget passes.** Nano matched all 1,024 long
-cached scores to six decimals against whole-prompt Transformers. With an
-8,192-token budget it also matched the 217 standard scores exactly.
-These measurements cover one request at a time.
-
-### Measured scores
-
-The first table compares BF16 cached text scores with **whole-prompt
-Transformers**. Bold gaps exceed the limit. The other tables isolate
-precision and prefill effects.
+Transformers 5.19.0 reads each prompt in one pass. Nano uses eager SDPA,
+overlap and a 2,048-token prefill budget. We first score the same token
+histories one request at a time. Then we generate freely with EOS enabled,
+comparing Nano's single and batched outputs to Transformers' single-request
+outputs. A match requires every output token ID, including reasoning tokens.
 
 <!-- qwen:start -->
-| BF16 text | Cached steps | Nano vs HF | SGLang vs HF | Nano vs SGLang |
+| BF16 Nano vs Transformers | Standard | 4K | 8K | All |
 |---|---:|---:|---:|---:|
-| Standard | 217 | 0.044746 | 0.079406 | 0.079406 |
-| 4K | 512 | 0.000000 | **0.227355** | **0.227355** |
-| 8K | 512 | 0.000000 | **14.584130** | **14.584130** |
-
-| FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |
-|---|---:|---:|
-| 4,096 tokens | 512 | 0.000363 |
-| 8,192 tokens | 512 | 0.001037 |
-
-| Full BF16 replays, Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |
-|---|---:|---:|---:|---|
-| Standard text | 3,225 | 0.000000 | 6/7 | Pass |
-| 4K and 8K text | 13,312 | 0.000000 | 2/2 | Pass |
-| Controlled images and video | 665 | 0.000000 | 5/5 | Pass |
-| Photo and rover video | 2,937 | 0.000000 | 2/2 | Pass |
-| Standard text, FA2 | 3,225 | 0.267166 | 6/7 | Pass |
-| 4K and 8K text, FA2 | 13,312 | 0.705819 | 0/2 | **Fail** |
+| Prompt count | 7 | 1 | 1 | 9 |
+| Targets scored, prefill / decode | 3,008 / 217 | 4,096 / 512 | 8,192 / 512 | 15,296 / 1,241 |
+| Median absolute log-prob error | 0 | 0 | 0 | 0 |
+| Max prefill log-prob error | 0 | 0 | 0 | 0 |
+| Max decode log-prob error | 0 | 0 | 0 | 0 |
+| Top-1 token agreement | 739/739 | 288/288 | 288/288 | 1,315/1,315 |
+| Exact top-5 IDs and log-probs | 739/739 | 288/288 | 288/288 | 1,315/1,315 |
+| Shared top-5 log-prob error, mean / max | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| KL lower bound, mean / max | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Exact greedy token IDs, single | 7/7 | 1/1 | 1/1 | 9/9 |
+| Output length agreement, single | 7/7 | 1/1 | 1/1 | 9/9 |
+| Stop reason agreement, single | 7/7 | 1/1 | 1/1 | 9/9 |
+| Exact greedy token IDs, batched | 7/7 | 1/1 | 1/1 | 9/9 |
+| Output length agreement, batched | 7/7 | 1/1 | 1/1 | 9/9 |
+| Stop reason agreement, batched | 7/7 | 1/1 | 1/1 | 9/9 |
 <!-- qwen:end -->
 
-**What fixed the 8K discrepancy?** When a prompt resumed, a dense Boolean
-mask changed the PyTorch attention kernel. [Keeping the causal structure
-visible to PyTorch](docs/parity/README.md#why-the-2048-token-budget-works)
-restored the whole-prompt result without increasing Nano's budget. At
-step 377, Nano and HF now score a single space at −2.416034. [SGLang's
-native score](docs/parity/README.md#independent-sglang-decode-check)
-is −17.000164. The [FP32 decoder](docs/parity/README.md#checking-the-decoder-in-fp32)
-offers a slower, higher-precision comparison.
+Errors are absolute differences in nats measured **before rounding**.
+The top-five and KL rows cover the last 288 scored positions per sequence
+or the entire sequence if shorter. Stop reason distinguishes EOS from
+the output token limit. The [batch experiment](docs/parity/README.md#batch-composition)
+explains why the reference path keeps matrix and RMSNorm reductions
+independent of neighboring requests and what that costs.
 
-**What do the full replays measure?** They include prompt scores and
-separate greedy and stop checks. In the [long text run](docs/parity/README.md#why-v0-defaults-to-eager-sdpa),
-whole-prompt HF generated fresh targets. Nano processed 2,048 tokens at a
-time and matched both complete replies. The first table keeps the original
-targets so it still checks the disputed space. The standard eager run uses
-whole prompts. The visual runs use matched prefill schedules.
+```bash
+# Rebuild the table from the saved measurements on CPU.
+python tests/parity.py summary --defaults
+# Rerun both engines on GPU with the pinned checkpoint.
+python tests/defaults.py --out /tmp/defaults.json
+```
 
-### Reproduce the results
+### Stock SGLang 0.5.23
 
-From the repository root, print the tables using just Python and the
-[saved reports](docs/parity/qwen3.8-27b/). CI checks them against this README.
+SGLang generates its own continuation. Compare log-probabilities only
+while the entire history and target ID match. The two gap columns show
+maximum absolute differences in nats. The greedy columns compare fixed
+lengths of 32 or 513 tokens. A separate EOS-enabled call checks stop
+reason and output length.
+
+<!-- stock:start -->
+| Stock SGLang | Shared cached steps | vs HF prefill / cached | vs Nano prefill / cached | Greedy vs HF | Greedy vs Nano | Stops vs HF |
+|---|---:|---:|---:|---:|---:|---:|
+| Standard | 201/217 | 4.755256 / 0.079070 | 4.755256 / 0.079070 | 6/7 | 6/7 | 7/7 |
+| 4K | 511/512 | 5.018294 / 0.135709 | 5.018294 / 0.135709 | 1/1 | 1/1 | 1/1 |
+| 8K | 512/512 | 5.182316 / 0.720361 | 5.182316 / 0.720361 | 1/1 | 1/1 | 1/1 |
+<!-- stock:end -->
+
+SGLang differs from both engines on prefill and decode. The largest 8K
+decode difference occurs at step 425. See the [independent run](docs/parity/README.md#independent-sglang-decode-check)
+for the GPU command and the separate forced-token investigation.
 
 ```bash
 python tests/parity.py summary
 ```
 
-For fresh GPU runs, use the [root environment](#run-it). Run the first
-command for the default BF16 comparison. The rest are diagnostic checks.
+### Images, video and other execution modes
+
+[Visual checks](docs/parity/README.md#image-and-video-replays) compare
+the processor inputs, token scores and replies. The [full comparisons](docs/parity/README.md#replay-results)
+show where 17-token visual chunks and experimental FlashInfer decode
+differ from whole-prompt Transformers. The [FP32 decoder check](docs/parity/README.md#checking-the-decoder-in-fp32)
+is a separate precision experiment. Visual and FP32 SGLang runs are untested.
 
 ```bash
-python tests/defaults.py --out /tmp/defaults.json
-python tests/parity.py run tiny-qwen3-5 --faults
-python tests/parity.py run qwen3.8-27b
-python tests/hf_decode.py                     # Isolate the 8K discrepancy in HF
-python tests/precision.py --out /tmp/fp32.json # Check cached decode in FP32
+python -m pytest -q tests/test_multimodal_parity.py -k published_visual_replays
+python tests/precision.py --out /tmp/fp32.json
 ```
-
-The [parity guide](docs/parity/README.md) has the [long text](docs/parity/README.md#why-v0-defaults-to-eager-sdpa),
-[image and video](docs/parity/README.md#image-and-video-replays) and
-[SGLang](docs/parity/README.md#independent-sglang-decode-check) commands,
-the acceptance limits and the [original inputs](docs/parity/inputs/).
 
 ## Follow a single request
 

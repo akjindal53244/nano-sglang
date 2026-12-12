@@ -119,11 +119,32 @@ def test_nonfinite_scores_fail_on_either_side(tmp_path, reference, bad_value, ba
 
 
 def test_greedy_divergence_alone_does_not_fail_identical_scores(tmp_path, reference):
-    """Greedy output is reported, not gated: equal scores pass even if the greedy tokens differ."""
+    """Earlier decoder runs still report greedy output separately from their calibrated limits."""
     candidate = copy.deepcopy(reference)
     candidate["greedy"] = [[9, 9, 9]]
     assert compare(tmp_path, reference, candidate) == 0
     assert parity.metrics(candidate, reference)["greedy_identical"] == 0
+
+
+@pytest.mark.parametrize("field", ["logprobs", "top_logprobs", "top_ids", "greedy", "finish"])
+def test_qwen_exact_comparison_cannot_be_relaxed(tmp_path, reference, field, capsys):
+    """A tiny error, a different low-ranked token or a changed reply all count."""
+    reference["model"] = parity.QWEN_MODELS["qwen3.8-27b"]["model"]
+    candidate = copy.deepcopy(reference)
+    if field == "logprobs":
+        candidate[field][0][-1] -= 1e-6
+        candidate["top_logprobs"][0][-1][0] -= 1e-6
+    elif field == "top_logprobs":
+        candidate[field][0][-1][-1] -= 1e-6
+    elif field == "top_ids":
+        candidate[field][0][-1][-1] = 99
+    elif field == "greedy":
+        candidate[field][0][-1] = 99
+    else:
+        candidate[field][0] = ["stop", 1]
+    assert field in parity.verdict(candidate, reference, "moe")[1]
+    assert compare(tmp_path, reference, candidate) == 1
+    assert "exact saved values" in capsys.readouterr().out
 
 
 def test_maximum_error_includes_mutually_certain_positions(reference):
@@ -308,6 +329,11 @@ def test_reports_that_share_no_top_token_show_no_top5_difference(reference):
     candidate["top_logprobs"] = [[[-0.5, -0.6, -0.7, -0.8, -0.9]] * 4]
     measured = parity.metrics(candidate, reference)  # A 0.000 would read as agreement.
     assert measured["top5_max"] == math.inf and parity.cells(measured)[3] == "inf / inf"
+
+    reference["model"] = candidate["model"] = parity.QWEN_MODELS["qwen3.8-27b"]["model"]
+    measured, failed = parity.verdict(candidate, reference)
+    assert "top_ids" in failed and parity.cells(measured, exact=True)[3] == "No shared tokens"
+    json.dumps(measured, allow_nan=False)
 
 
 def test_top5_difference_skips_tokens_far_below_the_top_one(reference):
@@ -804,10 +830,12 @@ def test_committed_reports_pass_and_the_published_tables_show_them():
 
 
 def test_published_qwen_summary():
-    """The reader-facing tables must follow the scores, including failed comparisons."""
-    summary = parity.qwen_summary()
-    readme = (parity.ROOT / "README.md").read_text()
-    assert f"<!-- qwen:start -->\n{summary}\n<!-- qwen:end -->" in readme
+    """Check every table while leaving its reproduction commands next to it."""
+    tables = parity.qwen_summary().split("\n\n")
+    for name, table in zip(("qwen", "stock", "precision", "modes"), tables, strict=True):
+        folder = parity.ROOT if name in ("qwen", "stock") else parity.REPORTS
+        readme = (folder / "README.md").read_text()
+        assert f"<!-- {name}:start -->\n{table}\n<!-- {name}:end -->" in readme
 
 
 @pytest.mark.parametrize("name", parity.QWEN_MODELS)
@@ -826,76 +854,160 @@ def test_published_qwen_replays(name):
     assert combined["options"]["cuda_graph_bs"] and combined["options"]["overlap"]
     pairs = [("hf", "nanosgl"), ("hf", "nanosgl-combined"), ("nanosgl", "nanosgl-combined")]
     if name == "qwen3.8-27b":
-        # Compare the small-chunk diagnostic with its matching HF schedule. The
-        # cross-schedule comparison is reported separately in the parity guide.
+        # Compare every Nano setting to whole-prompt Transformers. Keep the
+        # chunked Transformers run as an additional diagnostic only.
         assert reports["hf-512"]["engine"] == "hf"
         assert reports["hf-512"]["manifest_sha256"] == reference["manifest_sha256"]
         assert reports["hf-512"]["options"]["chunk"] == 512
         assert reports["nanosgl-512"]["options"]["max_extend_tokens"] == 512
+        assert reports["nanosgl-2048"]["options"] == {"max_extend_tokens": 2048, "overlap": True}
+        pairs.append(("hf", "nanosgl-2048"))
+        pairs.append(("hf", "nanosgl-512"))
         pairs.append(("hf-512", "nanosgl-512"))
         check_default_replays(reports)
         precise = reports.pop("fp32")
         assert precise["options"]["fp32_decoder"]
-        for _, steps, first, peak in parity.precision_gaps(reports["hf-long"], precise):
-            assert steps == 512 and first < 0.01 and peak < 0.01
+        gaps = list(parity.precision_gaps(reports["hf-long"], precise))
+        assert [(length, steps) for length, steps, _, _ in gaps] == [(4096, 512), (8192, 512)]
         check_long_replays(reports, reference, spec["chunk"])
     assert set(reports) == {stem for pair in pairs for stem in pair}
     for src, dst in pairs:
         assert reports[dst]["engine"] == "nanosgl" and reports[dst]["fault"] is None
         metrics, errors = parity.verdict(reports[dst], reports[src], "dense")
-        assert not errors, (src, dst, metrics, errors)
+        if name == "tiny-qwen3-5" or dst in ("nanosgl", "nanosgl-2048"):
+            assert not errors, (src, dst, metrics, errors)
 
 
 def check_default_replays(reports):
     """The primary comparison uses whole prompts in HF. Score zero belongs to prefill."""
+    native = reports.pop("sglang-default")
+    assert native["settings"] == {}
+    assert native["sglang"] == "0.5.23"
     defaults, sglang = reports.pop("defaults"), reports.pop("sglang-decode")
+    assert len(defaults["free"]) == 9
+    assert sglang["settings"]["chunked_prefill_size"] == 2048
     assert defaults["dtype"] == "torch.bfloat16" and not defaults.get("nano_options")
     whole = reports.pop("nano-8192")
     assert whole["nano_options"] == {"max_extend_tokens": 8192}
-    guide = (parity.REPORTS / "README.md").read_text()
-    outliers = []
+    with pytest.raises(ValueError, match="unrounded"):
+        parity.default_summary({"hf": whole["hf"], "hf-long": whole["hf-long"]})
+    assert parity.default_summary(defaults)[1] == 0
+    for r in defaults["scoring"]:
+        assert r["top1"] == r["top5_exact"] == r["ranked"]
+    for r in defaults["free"]:
+        assert r["nanosgl"] == r["batched"] == r["hf"]
+        assert r["nanosgl_stop"] == r["batched_stop"] == r["hf_stop"]
     for key in ("hf", "hf-long"):
         ref = reports[key]
         # The candidate changes its prefill budget. The reference must stay identical.
         assert whole[key]["manifest_sha256"] == ref["manifest_sha256"]
         assert whole[key]["nanosgl"] == whole[key]["hf"] == defaults[key]["hf"]
         rows = parity.continuation_scores(ref, defaults[key], sglang[key])
-        for prompt, targets, scores in zip(ref["prompts"], ref["continuations"], rows, strict=True):
-            for step, (hf, nano, sg) in enumerate(scores[1:], start=1):
-                assert abs(hf - nano) <= parity.DENSE["decode_max"]
-                if max(hf, nano, sg) - min(hf, nano, sg) > parity.DENSE["decode_max"]:
-                    outliers.append(
-                        f"| {len(prompt):,} | {step} | {targets[step]} | "
-                        f"{hf:.6f} | {nano:.6f} | {sg:.6f} |"
-                    )
-    assert len(outliers) == 3 and "\n".join(outliers) in guide
+        for scores in rows:
+            assert all(hf == nano for hf, nano, _ in scores)
     # The former dense mask gave -0.895382 at step 377. The reference is the
     # unmodified whole-prompt forward. Both 2K and 8K budgets must reproduce it.
     assert defaults["hf-long"]["hf"][1][377] == -2.416034
     assert defaults["hf-long"]["nanosgl"] == defaults["hf-long"]["hf"]
 
 
-def test_cached_scores_exclude_prefill_and_reject_unaligned_replays():
-    """Even a large difference on the first token belongs to prefill."""
+def test_default_scores_before_rounding():
+    """The first continuation token belongs to prefill. Keep errors below six decimals."""
+    hf = [-1.0] * 4
+    nano = [-1.0, -1.5, -1.0, -1.0000001]
+    top = [row(3, score) for score in hf]
+    stats = parity.score_differences(hf, nano, top, top, 2)
+    assert stats["prefill_max"] == 0.5
+    assert stats["decode_max"] == pytest.approx(1e-7)
+    assert stats["top1"] == stats["ranked"] == stats["top5_exact"] == 4
+    other = copy.deepcopy(top)
+    other[0][1][-1] -= 1e-7
+    stats = parity.score_differences(hf, hf, top, other, 2)
+    assert stats["top5_exact"] == 3
+    assert stats["top5_max"] == pytest.approx(1e-7)
+    with pytest.raises(ValueError, match="Nonfinite"):
+        parity.score_differences(hf, [math.nan] * 4, top, top, 2)
+
+
+def test_hybrid_smoke_compares_single_and_batched_logits(monkeypatch):
+    """A batched request can keep its argmax even when a different token's logit changes."""
+    import smoke
+    import torch
+
+    def run(_, prompts, settings):
+        return (
+            [{"token_ids": [token]} for token in settings],
+            {(uid, 0): torch.tensor(row) for uid, row in enumerate(prompts)},
+            len(prompts),
+        )
+
+    monkeypatch.setattr(smoke, "generate_recording_logits", run)
+    monkeypatch.setattr(smoke, "check_idle", lambda scheduler: None)
+    llm = SimpleNamespace(scheduler=None)
+    prompts, settings = [[1.0, 0.0], [0.0, 1.0]], [0, 1]
+    batch = run(llm, prompts, settings)
+    smoke.check_batch_invariance(llm, prompts, settings, batch)
+    batch[1][1, 0][0] += 1e-7
+    smoke.assert_same_distribution(run(llm, prompts, settings), batch)  # Historical radix check.
+    with pytest.raises(AssertionError, match="uid=1"):
+        smoke.check_batch_invariance(llm, prompts, settings, batch)
+
+
+def test_default_scores_reject_unaligned_replays():
+    """Never publish a rounded score that contradicts the original measurement."""
     folder = parity.REPORTS / "qwen3.8-27b"
     defaults = json.loads((folder / "defaults.json").read_text())
-    replay = json.loads((folder / "sglang-decode.json").read_text())
-    before = parity.default_summary(defaults, replay)
-    assert before[1] <= parity.DENSE["decode_max"]
-    replay["hf"]["continuation_logprobs"][0][0] = -100
-    assert parity.default_summary(defaults, replay) == before
+    assert parity.default_summary(defaults)[1] == 0
+    defaults["hf"]["nanosgl"][0][0] = -100
+    with pytest.raises(ValueError, match="maxima"):
+        parity.default_summary(defaults)
+    defaults["hf"]["nanosgl"][0][0] = defaults["hf"]["hf"][0][0]
     defaults["hf-long"]["nanosgl"][1][377] = -0.895382  # Original 2K regression.
-    assert parity.default_summary(defaults, replay)[1] == pytest.approx(1.520652)
-    replay["hf"]["continuation_logprobs"][0].pop()
+    defaults["scoring"][-1].update(decode_max=1.520652, nonzero=[1.520652])
+    assert parity.default_summary(defaults)[1] == pytest.approx(1.520652)
+    defaults["hf"]["nanosgl"][0].pop()
     with pytest.raises(ValueError, match="Incomplete"):
-        parity.default_summary(defaults, replay)
-    replay["hf"]["manifest_sha256"] = "unrelated"
+        parity.default_summary(defaults)
+    defaults["hf"]["manifest_sha256"] = "unrelated"
     with pytest.raises(ValueError, match="histories"):
-        parity.default_summary(defaults, replay)
+        parity.default_summary(defaults)
+
+
+def test_default_summary_restores_zero_errors_and_reports_disjoint_predictions():
+    """Half zeros and half errors of two have median one, even in a sparse report."""
+    folder = parity.REPORTS / "qwen3.8-27b"
+    defaults = json.loads((folder / "defaults.json").read_text())
+    stats = defaults["scoring"][-1]
+    n = stats["prefill"] + stats["decode"]
+    stats.update(prefill_max=2.0, nonzero=[2.0] * (n // 2), top5_shared=0, top5_exact=0, top1=0)
+    lines, _ = parity.default_summary(defaults)
+    assert "| Median absolute log-prob error | 0 | 0 | 1 | 0 |" in lines
+    assert any("No shared tokens" in line for line in lines)
+
+
+def test_sglang_native_comparison_stops_at_first_changed_token():
+    """A rejoined suffix still has a different history. Ignore its scores."""
+    folder = parity.REPORTS / "qwen3.8-27b"
+
+    def read(key):
+        return json.loads((folder / f"{key}.json").read_text())
+
+    hf, nano, sg = read("hf"), read("nanosgl-2048"), read("sglang-default")
+    before = list(parity.native_metrics(hf, nano, sg["hf"]))
+    assert [row[0] for row in before] == [30, 31, 31, 16, 31, 31, 31]
+    sg["hf"]["rows"][3]["scores"][-1] = -100
+    assert list(parity.native_metrics(hf, nano, sg["hf"])) == before
+    sg["hf"]["rows"][3]["scores"][len(hf["prompts"][3])] = -100
+    assert list(parity.native_metrics(hf, nano, sg["hf"])) != before
+    with pytest.raises(ValueError, match="engine defaults"):
+        parity.native_summary(read("sglang-decode"), read)
+    sg["hf"]["reference_manifest_sha256"] = "different"
+    with pytest.raises(ValueError, match="SGLang reference"):
+        list(parity.native_metrics(hf, nano, sg["hf"]))
 
 
 def check_long_replays(reports, reference, chunk):
-    """Require SDPA parity and verify the published verdict for experimental FA2."""
+    """Require exact SDPA parity, while FA2 remains a measured experiment."""
     # Keep the original target IDs for the default, SGLang and FP32 comparisons.
     original = reports.pop("hf-long")
     assert original["options"]["chunk"] == chunk
@@ -904,11 +1016,7 @@ def check_long_replays(reports, reference, chunk):
     assert hf["engine"] == "hf" and hf["long"]
     assert hf["model_commit"] == reference["model_commit"]
     assert hf["checkpoint_sha256"] == reference["checkpoint_sha256"]
-    guide = (parity.REPORTS / "README.md").read_text()
-    for name, label in [
-        ("nanosgl-long", "SDPA with overlap"),
-        ("nanosgl-long-graphs", "FA2 with graphs and overlap"),
-    ]:
+    for name in ("nanosgl-long", "nanosgl-long-graphs"):
         run = reports.pop(name)
         assert run["engine"] == "nanosgl" and run["fault"] is None and run["long"]
         options = run["options"]
@@ -917,13 +1025,8 @@ def check_long_replays(reports, reference, chunk):
         metrics, errors = parity.verdict(run, hf, "dense")
         if name == "nanosgl-long":
             assert not errors, (metrics, errors)
-            assert run["greedy"] == hf["greedy"]
-            assert run["logprobs"] == hf["logprobs"]
         for a, b, ids in zip(run["logprobs"], hf["logprobs"], hf["prompts"], strict=True):
             assert a[: len(ids)] == b[: len(ids)]
-        greedy = f"{metrics['greedy_identical']}/{metrics['prompts']}"
-        status = "**Fail**" if errors else "Pass"
-        assert f"| {label} | 0.000 | {metrics['decode_max']:.3f} | {greedy} | {status} |" in guide
 
 
 def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):

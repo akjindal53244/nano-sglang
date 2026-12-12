@@ -87,7 +87,7 @@ QWEN_MODELS = {
     "qwen3.8-27b": {
         "model": "Qwen/Qwen3.8-27B",
         "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
-        "chunk": 2048,  # The deployed prefill budget. Smaller chunks need their own HF control.
+        "chunk": 2048,
     },
 }
 
@@ -132,8 +132,8 @@ MODELS = {
         "limits": "dense",
     },
 }
-# A report passes when no metric exceeds its limit. docs/parity/README.md shows how
-# far healthy and deliberately broken runs sit from each one.
+# These historical limits were measured on the earlier decoder suite only.
+# Qwen3.8 text and visual replays compare the recorded values directly.
 DENSE = {
     "median": 0.06,
     "max": 0.75,
@@ -218,12 +218,17 @@ def score_prompt(head, hidden, targets, scores, tops):
 
 
 def qwen_sampling_mask(model, tokenizer):
-    """Select from the same text IDs as Nano, including IDs above holes in the vocabulary."""
+    """Text-only scoring controls derive the output vocabulary from the HF tokenizer."""
     import torch
-    from nanosgl.scheduler import unsupported_text_ids
 
-    mask = torch.zeros(model.config.text_config.vocab_size, dtype=torch.bool)
-    mask[list(unsupported_text_ids(model.config, tokenizer))] = True
+    vocab = tokenizer.get_vocab()
+    mask = torch.ones(model.config.text_config.vocab_size, dtype=torch.bool)
+    mask[list(vocab.values())] = False
+    config = model.config
+    mask[[config.vision_start_token_id, config.vision_end_token_id]] = True
+    mask[[config.image_token_id, config.video_token_id]] = True
+    if "<|vision_pad|>" in vocab:
+        mask[vocab["<|vision_pad|>"]] = True
     return mask.to(model.device)
 
 
@@ -289,11 +294,10 @@ def dump_qwen_hf(model_path, dtype, chunk=None, long=False) -> dict:
     from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
 
     model, info = Qwen3_5ForConditionalGeneration.from_pretrained(
-        model_path,
-        dtype=getattr(torch, dtype),
-        attn_implementation="sdpa",
-        output_loading_info=True,
+        model_path, output_loading_info=True
     )
+    if model.dtype != getattr(torch, dtype):
+        raise ValueError("Reference checkpoint's default precision differs from the requested run")
     unexpected = [key for key in info["unexpected_keys"] if not key.startswith("mtp.")]
     if unexpected or info["missing_keys"] or info["mismatched_keys"] or info["error_msgs"]:
         raise ValueError(f"Failed to load Qwen reference weights: {info}")
@@ -771,6 +775,13 @@ def validate_report(report: dict) -> None:
             raise ValueError("Expected a scored target outside the top five")
 
 
+def exact_replay(report: dict) -> bool:
+    """Apply the Qwen3.8 policy to both Hub and local copies of the checkpoint."""
+    if report["format_version"] == QWEN_FORMAT:
+        return report["model"] != QWEN_MODELS["tiny-qwen3-5"]["model"]
+    return "media" in report or report["model"] == QWEN_MODELS["qwen3.8-27b"]["model"]
+
+
 def logprob_errors(report: dict, reference: dict) -> tuple[list[float], list[float], list[float]]:
     """Errors at all positions, at uncertain positions, and at decode positions."""
     validate_report(reference)
@@ -835,21 +846,18 @@ def kl_lower_bound(theirs: dict[int, float], ours: dict[int, float]) -> float:
     )
 
 
-def metrics(report: dict, reference: dict) -> dict:
-    """Every number of the parity table, for one report against its reference."""
-    errors, uncertain, decode = logprob_errors(report, reference)
-    same, flips, differences, divergences = 0, [0.0], [], []
-    rows = zip(
-        *(sum(r[key], []) for r in (report, reference) for key in ("top_ids", "top_logprobs")),
-        strict=True,
-    )
+def rank_metrics(rows, *, legacy=False):
+    """Compare next-token distributions on the rows with recorded top-five predictions."""
+    same, exact, flips, differences, divergences = 0, 0, [0.0], [], []
     for our_ids, our_values, their_ids, their_values in rows:
+        exact += our_ids == their_ids and our_values == their_values
         ours, theirs = dict(zip(our_ids, our_values)), dict(zip(their_ids, their_values))
         shared = ours.keys() & theirs.keys()
         differences += [
             abs(ours[token] - theirs[token])
-            for token in shared  # Far-tail tokens differ by whole nats and matter to nobody.
-            if max(ours[token] - our_values[0], theirs[token] - their_values[0]) >= LIKELY
+            for token in shared
+            if not legacy
+            or max(ours[token] - our_values[0], theirs[token] - their_values[0]) >= LIKELY
         ]
         if our_ids[0] == their_ids[0]:
             same += 1
@@ -864,20 +872,58 @@ def metrics(report: dict, reference: dict) -> dict:
                 - theirs.get(our_ids[0], their_values[-1])
             )
         divergences.append(kl_lower_bound(theirs, ours))
+    missing = math.inf if legacy else None  # No shared token means no error estimate.
+    return {
+        "same_top": same / len(divergences),
+        "top5_exact": exact,
+        "top5_shared": len(differences),
+        "flip_max": max(flips),
+        "top5_mean": statistics.fmean(differences) if differences else missing,
+        "top5_max": max(differences, default=missing),
+        "kl_mean": statistics.fmean(divergences),
+        "kl_max": max(divergences),
+    }
+
+
+def score_differences(hf, nano, hf_top, nano_top, prefill):
+    """Summarize a fixed-history replay before rounding any log-probabilities."""
+    errors = [abs(a - b) for a, b in zip(hf, nano, strict=True)]
+    if not all(map(math.isfinite, errors)):
+        raise ValueError("Nonfinite target log-probability")
+    if len(hf_top) != min(TOP_WINDOW, len(hf)):
+        raise ValueError("Incomplete top-five coverage")
+    top = list(zip(nano_top, hf_top, strict=True))
+    ranks = rank_metrics((*n, *h) for n, h in top)
+    return {
+        "prefill": prefill,
+        "decode": len(errors) - prefill,
+        "prefill_max": max(errors[:prefill]),
+        "decode_max": max(errors[prefill:]),
+        # The position counts above determine how many zeros to restore for the median.
+        "nonzero": [error for error in errors if error],
+        "ranked": len(top),
+        "top1": sum(n[0][0] == h[0][0] for n, h in top),
+        **ranks,
+    }
+
+
+def metrics(report: dict, reference: dict) -> dict:
+    """Every number of the parity table, for one report against its reference."""
+    errors, uncertain, decode = logprob_errors(report, reference)
+    legacy = not exact_replay(reference)
+    rows = zip(
+        *(sum(r[key], []) for r in (report, reference) for key in ("top_ids", "top_logprobs")),
+        strict=True,
+    )
     greedy = list(zip(report["greedy"], reference["greedy"], strict=True))
     stops = list(zip(report["finish"], reference["finish"], strict=True))
     tokenized = zip(report["tokenized"], reference["prompts"], strict=True)
     return {
         "prompts": len(greedy),
-        "median": statistics.median(uncertain) if uncertain else 0.0,
+        "median": statistics.median(uncertain or [0.0]) if legacy else statistics.median(errors),
         "max": max(errors),
         "decode_max": max(decode, default=0.0),
-        "same_top": same / len(divergences),
-        "flip_max": max(flips),
-        "top5_mean": statistics.fmean(differences) if differences else math.inf,
-        "top5_max": max(differences, default=math.inf),
-        "kl_mean": statistics.fmean(divergences),
-        "kl_max": max(divergences),
+        **rank_metrics(rows, legacy=legacy),
         "prompt_id_mismatches": sum(a != b for a, b in tokenized),
         "greedy_identical": sum(a == b for a, b in greedy),
         "stop_mismatches": sum(a != b for a, b in stops),
@@ -885,20 +931,36 @@ def metrics(report: dict, reference: dict) -> dict:
     }
 
 
-def verdict(report: dict, reference: dict, limits: str) -> tuple[dict, list[str]]:
-    """The metrics, and the names of those beyond their limit."""
+def verdict(report: dict, reference: dict, limits: str = "dense") -> tuple[dict, list[str]]:
+    """Compare the stored Qwen3.8 values exactly, even when a small error rounds to zero in a table."""
     measured = metrics(report, reference)
+    if exact_replay(reference):
+        fields = ("logprobs", "top_ids", "top_logprobs", "greedy", "finish")
+        different = [key for key in fields if report[key] != reference[key]]
+        if measured["prompt_id_mismatches"]:
+            different.append("tokenized")
+        if "media" in reference:
+            # The visual reference runs one request at a time. Check both Nano modes.
+            def single(r):
+                return r["single_greedy"] if r["engine"] == "nanosgl" else r["greedy"]
+
+            if single(report) != single(reference):
+                different.append("single_greedy")
+        return measured, different
     return measured, [name for name, limit in LIMITS[limits].items() if measured[name] > limit]
 
 
-def cells(m: dict) -> list[str]:
+def cells(m: dict, *, exact=False) -> list[str]:
     """One table cell per entry of COLUMNS."""
     n = m["prompts"]
+    fmt = ".6g" if exact else ".3f"
     return [
         f"{n - m['prompt_id_mismatches']}/{n}",
-        f"{m['median']:.3f} / {m['max']:.3f} / {m['decode_max']:.3f}",
-        f"{m['same_top']:.1%} (largest flip {m['flip_max']:.3f})",
-        f"{m['top5_mean']:.3f} / {m['top5_max']:.3f}",
+        f"{m['median']:{fmt}} / {m['max']:{fmt}} / {m['decode_max']:{fmt}}",
+        f"{m['same_top']:.1%} (largest flip {m['flip_max']:{fmt}})",
+        "No shared tokens"
+        if m["top5_mean"] is None
+        else f"{m['top5_mean']:{fmt}} / {m['top5_max']:{fmt}}",
         f"{m['kl_mean']:.1e} / {m['kl_max']:.1e}",
         f"{m['greedy_identical']}/{n}",
         f"{n - m['stop_mismatches']}/{n} ({m['stops_by_token']} at a stop token)",
@@ -910,12 +972,19 @@ def compare(paths: list[str], limits: str = "dense") -> int:
     if len(paths) < 2:
         raise ValueError("Provide a reference report and at least one candidate")
     reference = json.loads(Path(paths[0]).read_text())
-    print(f"reference: {paths[0]}, {limits} limits")
+    try:
+        validate_report(reference)
+    except (KeyError, TypeError, ValueError) as error:
+        print(f"{paths[0]}: FAIL {error}")
+        return 1
+    exact = exact_replay(reference)
+    mode = "exact saved values" if exact else f"{limits} limits"
+    print(f"reference: {paths[0]}, {mode}")
     failed = False
     for path in paths[1:]:
         try:
             measured, beyond = verdict(json.loads(Path(path).read_text()), reference, limits)
-            labelled = "; ".join(f"{a}: {b}" for a, b in zip(COLUMNS, cells(measured)))
+            labelled = "; ".join(f"{a}: {b}" for a, b in zip(COLUMNS, cells(measured, exact=exact)))
             print(f"{path}: {'FAIL on ' + ', '.join(beyond) if beyond else 'PASS'}\n  {labelled}")
             failed |= bool(beyond)
         except (OSError, KeyError, TypeError, ValueError) as error:
@@ -946,25 +1015,149 @@ def precision_gaps(ref, report):
         yield len(prompt), len(gaps) - 1, gaps[0], max(gaps[1:])
 
 
-def default_summary(defaults, sglang) -> tuple[list[str], float]:
-    """Return all three comparisons and the peak cached Nano error against whole-prompt HF."""
+def default_summary(defaults) -> tuple[list[str], float]:
+    """Evaluate fixed-token scores separately from EOS-aware free generation."""
+    if "scoring" not in defaults or "free" not in defaults:
+        raise ValueError(
+            "This report lacks unrounded score or generation data. Rerun tests/defaults.py."
+        )
+    inputs = []
+    for key in ("hf", "hf-long"):
+        ref = json.loads((REPORTS / "qwen3.8-27b" / f"{key}.json").read_text())
+        for prompt, scores in zip(
+            ref["prompts"], continuation_scores(ref, defaults[key]), strict=True
+        ):
+            inputs.append((len(prompt), scores))
 
-    def cached(name):
-        ref = json.loads((REPORTS / "qwen3.8-27b" / f"{name}.json").read_text())
-        return [rows[1:] for rows in continuation_scores(ref, defaults[name], sglang[name])]
+    rows = []
+    for (length, scores), stats, response in zip(
+        inputs, defaults["scoring"], defaults["free"], strict=True
+    ):
+        positions = length + len(scores) - 1
+        if (
+            stats["prefill"] != length
+            or stats["decode"] != len(scores) - 1
+            or stats["ranked"] != min(TOP_WINDOW, positions)
+        ):
+            raise ValueError("Incomplete prefill or decode coverage")
+        # Rounded scores can hide a difference, but an exact pair can never
+        # become different when both scores are rounded to six places.
+        gaps = [abs(h - n) for h, n in scores]
+        if (
+            (gaps[0] and not stats["prefill_max"])
+            or (any(gaps[1:]) and not stats["decode_max"])
+            or len(stats["nonzero"]) > positions
+            or max(stats["nonzero"], default=0) != max(stats["prefill_max"], stats["decode_max"])
+        ):
+            raise ValueError("Saved log-probabilities disagree with the measured maxima")
+        rows.append({**stats, **response})
 
+    def column(group):
+        def total(key):
+            return sum(r[key] for r in group)
+
+        def peak(key):
+            return max(r[key] for r in group)
+
+        def matches(key, field):
+            count = sum(field(r, "hf") == field(r, key) for r in group)
+            return f"{count}/{len(group)}"
+
+        errors = [gap for r in group for gap in r["nonzero"]]
+        errors += [0.0] * (total("prefill") + total("decode") - len(errors))
+        top5 = "No shared tokens on at least one prompt"
+        if all(r["top5_shared"] for r in group):
+            mean = sum(r["top5_mean"] * r["top5_shared"] for r in group) / total("top5_shared")
+            top5 = f"{mean:.6g} / {peak('top5_max'):.6g}"
+        kl = sum(r["kl_mean"] * r["ranked"] for r in group) / total("ranked")
+        metrics = {
+            "Prompt count": len(group),
+            "Targets scored, prefill / decode": f"{total('prefill'):,} / {total('decode'):,}",
+            "Median absolute log-prob error": f"{statistics.median(errors):.6g}",
+            "Max prefill log-prob error": f"{peak('prefill_max'):.6g}",
+            "Max decode log-prob error": f"{peak('decode_max'):.6g}",
+            "Top-1 token agreement": f"{total('top1'):,}/{total('ranked'):,}",
+            "Exact top-5 IDs and log-probs": f"{total('top5_exact'):,}/{total('ranked'):,}",
+            "Shared top-5 log-prob error, mean / max": top5,
+            "KL lower bound, mean / max": f"{kl:.6g} / {peak('kl_max'):.6g}",
+        }
+        for label, key in (("single", "nanosgl"), ("batched", "batched")):
+            metrics[f"Exact greedy token IDs, {label}"] = matches(key, lambda r, k: r[k])
+            metrics[f"Output length agreement, {label}"] = matches(key, lambda r, k: len(r[k]))
+            metrics[f"Stop reason agreement, {label}"] = matches(key, lambda r, k: r[k + "_stop"])
+        return metrics
+
+    columns = [column(group) for group in (rows[:-2], rows[-2:-1], rows[-1:], rows)]
     lines = [
-        "| BF16 text | Cached steps | Nano vs HF | SGLang vs HF | Nano vs SGLang |",
+        "| BF16 Nano vs Transformers | Standard | 4K | 8K | All |",
         "|---|---:|---:|---:|---:|",
+        *(
+            "| " + label + " | " + " | ".join(str(c[label]) for c in columns) + " |"
+            for label in columns[0]
+        ),
     ]
-    batches = [sum(cached("hf"), []), *cached("hf-long")]
-    worst = 0.0
-    for label, scores in zip(("Standard", "4K", "8K"), batches, strict=True):
-        peaks = [max(abs(row[i] - row[j]) for row in scores) for i, j in [(1, 0), (2, 0), (1, 2)]]
-        worst = max(worst, peaks[0])
-        gaps = [f"**{p:.6f}**" if p > DENSE["decode_max"] else f"{p:.6f}" for p in peaks]
-        lines.append(f"| {label} | {len(scores)} | " + " | ".join(gaps) + " |")
-    return lines, worst
+    return lines, max(max(r["prefill_max"], r["decode_max"]) for r in rows)
+
+
+def native_metrics(hf, nano, native):
+    """Compare only identical targets with identical preceding IDs, never a rejoined suffix."""
+    if native["reference_manifest_sha256"] != hf["manifest_sha256"]:
+        raise ValueError("Different SGLang reference inputs")
+    if nano["manifest_sha256"] != hf["manifest_sha256"]:
+        raise ValueError("Different Nano reference inputs")
+    for i, (prompt, targets, row) in enumerate(
+        zip(hf["prompts"], hf["continuations"], native["rows"], strict=True)
+    ):
+        tokens, scores = row["greedy"], row["scores"]
+        if len(tokens) != len(targets) or len(scores) != len(prompt) - 1 + len(tokens):
+            raise ValueError("Incomplete SGLang run")
+        if not all(map(math.isfinite, scores)):
+            raise ValueError("Non-finite SGLang score")
+        # The first generated token is predicted at prefill. In two cases the
+        # last forced ID is deliberately unlikely even if all greedy IDs match.
+        shared = next((j for j, (x, y) in enumerate(zip(tokens, targets)) if x != y), len(tokens))
+        end = len(prompt) - 1 + shared
+        peaks = []
+        for ref in (hf, nano):
+            errors = [
+                abs(a - b) for a, b in zip(scores[:end], ref["logprobs"][i][:end], strict=True)
+            ]
+            peaks.append((max(errors[: len(prompt)]), max(errors[len(prompt) :], default=None)))
+        yield (
+            max(0, shared - 1),
+            peaks,
+            tokens == hf["greedy"][i],
+            tokens == nano["greedy"][i],
+            row["finish"] == hf["finish"][i],
+        )
+
+
+def native_summary(sglang, read):
+    """Report stock SGLang separately from the adapter that forces a continuation."""
+    if sglang["settings"] != {}:
+        raise ValueError("The native table requires SGLang engine defaults")
+    lines = [
+        "| Stock SGLang | Shared cached steps | vs HF prefill / cached | vs Nano prefill / cached | Greedy vs HF | Greedy vs Nano | Stops vs HF |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for key, candidate in [("hf", "nanosgl-2048"), ("hf-long-whole", "nanosgl-long")]:
+        hf = read(key)
+        runs = list(native_metrics(hf, read(candidate), sglang[key]))
+        groups = [("Standard", runs)] if key == "hf" else [("4K", runs[:1]), ("8K", runs[1:])]
+        for label, group in groups:
+            n = len(group)
+            shared = sum(r[0] for r in group)
+            total = n * (len(hf["continuations"][0]) - 1)
+            cells = [label, f"{shared}/{total}"]
+            for i in (0, 1):
+                prefill = max(r[1][i][0] for r in group)
+                cached = max((r[1][i][1] for r in group if r[0]), default=None)
+                p = f"{prefill:.6f}"
+                c = f"{cached:.6f}" if cached is not None else "Untested"
+                cells.append(f"{p} / {c}")
+            cells.extend(f"{sum(r[i] for r in group)}/{n}" for i in (2, 3, 4))
+            lines.append("| " + " | ".join(cells) + " |")
+    return lines
 
 
 def qwen_summary(sglang_path: Path | None = None) -> str:
@@ -974,8 +1167,9 @@ def qwen_summary(sglang_path: Path | None = None) -> str:
     def read(stem):
         return json.loads((folder / f"{stem}.json").read_text())
 
-    sglang = json.loads(sglang_path.read_text()) if sglang_path else read("sglang-decode")
-    lines, _ = default_summary(read("defaults"), sglang)
+    sglang = json.loads(sglang_path.read_text()) if sglang_path else read("sglang-default")
+    lines, _ = default_summary(read("defaults"))
+    lines += ["", *native_summary(sglang, read)]
     lines += [
         "",
         "| FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |",
@@ -985,23 +1179,28 @@ def qwen_summary(sglang_path: Path | None = None) -> str:
         lines.append(f"| {length:,} tokens | {count} | {peak:.6f} |")
     lines += [
         "",
-        "| Full BF16 replays, Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |",
-        "|---|---:|---:|---:|---|",
+        "| BF16, Nano vs whole-prompt HF | Scores | Peak gap | Cached peak | Greedy | Stops | Different fields |",
+        "|---|---:|---:|---:|---:|---:|---|",
     ]
     for label, ref, candidate in [
-        ("Standard text", "hf", "nanosgl"),
+        ("Standard text, 2K", "hf", "nanosgl-2048"),
         ("4K and 8K text", "hf-long-whole", "nanosgl-long"),
         ("Controlled images and video", "multimodal/hf", "multimodal/nanosgl"),
         ("Photo and rover video", "multimodal/hf-natural", "multimodal/nanosgl-natural"),
-        ("Standard text, FA2", "hf", "nanosgl-combined"),
+        ("Visual stress, 17", "multimodal/hf", "multimodal/nanosgl-17"),
+        ("Standard text, FA2, 512", "hf", "nanosgl-512"),
+        ("Standard text, FA2, 2K", "hf", "nanosgl-combined"),
         ("4K and 8K text, FA2", "hf-long-whole", "nanosgl-long-graphs"),
     ]:
         nano = read(candidate)
-        metrics, failed = verdict(nano, read(ref), "dense")
+        metrics, failed = verdict(nano, read(ref))
         count = sum(map(len, nano["logprobs"]))
         greedy = f"{metrics['greedy_identical']}/{metrics['prompts']}"
-        result = "**Fail**" if failed else "Pass"
-        lines.append(f"| {label} | {count:,} | {metrics['max']:.6f} | {greedy} | {result} |")
+        result = ", ".join(failed) or "None"
+        stops = f"{metrics['prompts'] - metrics['stop_mismatches']}/{metrics['prompts']}"
+        lines.append(
+            f"| {label} | {count:,} | {metrics['max']:.6f} | {metrics['decode_max']:.6f} | {greedy} | {stops} | {result} |"
+        )
 
     return "\n".join(lines)
 
@@ -1103,19 +1302,31 @@ def run_qwen(name: str, faults: bool) -> int:
         path = folder / f"{stem}.json"
         subprocess.run([*nano, *args, "--out", path], check=True)
         result = json.loads(path.read_text())
-        measured, beyond = verdict(result, expected, "dense")
+        # Test a deliberate fault against the healthy Nano run with identical
+        # settings. A pre-existing difference from HF must never count as a catch.
+        control = json.loads(clean.read_text()) if stem.startswith("broken-") else expected
+        measured, beyond = verdict(result, control)
         if stem == "nanosgl-combined":
             failed |= bool(compare([str(clean), str(path)]))
         if stem.startswith("broken-"):
             # A crash, a malformed report, or a tokenizer mismatch never counts as a catch.
-            numeric = set(beyond) - {"prompt_id_mismatches", "stop_mismatches"}
+            numeric = set(beyond) - {
+                "prompt_id_mismatches",
+                "stop_mismatches",
+                "tokenized",
+                "greedy",
+                "finish",
+            }
             detected = bool(numeric) and result["fault"] == stem.removeprefix("broken-")
             status = f"caught on {', '.join(sorted(numeric))}" if detected else "NOT CAUGHT"
             failed |= not detected
         else:
             status = f"FAIL on {', '.join(beyond)}" if beyond else "PASS"
             failed |= bool(beyond)
-        print(f"{path}: {status}\n  {' | '.join(cells(measured))}", flush=True)
+        print(
+            f"{path}: {status}\n  {' | '.join(cells(measured, exact=exact_replay(expected)))}",
+            flush=True,
+        )
     return int(failed)
 
 
@@ -1271,11 +1482,24 @@ def main() -> int:
     runner.add_argument("names", nargs="*", help=f"Default: all of {', '.join(MODELS)}")
     runner.add_argument("--faults", action="store_true", help="Include deliberate Qwen faults")
     summary = commands.add_parser("summary", help="Print Qwen3.8 results from saved reports")
-    summary.add_argument("--sglang", type=Path, help="Use a fresh sglang_decode.py replay")
+    sources = summary.add_mutually_exclusive_group()
+    sources.add_argument("--sglang", type=Path, help="Use a fresh sglang_default.py run")
+    sources.add_argument(
+        "--defaults",
+        type=Path,
+        nargs="?",
+        const=REPORTS / "qwen3.8-27b/defaults.json",
+        help="Show the BF16 comparison from the saved report or a fresh defaults.py run",
+    )
     commands.add_parser("table", help="Rewrite the earlier models' tables from saved reports")
     comparer = commands.add_parser("compare", help="Check reports against a reference")
     comparer.add_argument("reports", nargs="+", help="The reference, then candidates")
-    comparer.add_argument("--limits", choices=list(LIMITS), default="dense")
+    comparer.add_argument(
+        "--limits",
+        choices=list(LIMITS),
+        default="dense",
+        help="Earlier models only. Qwen3.8 always checks exact saved values.",
+    )
     dumper = commands.add_parser("dump", help="Record one report; `run` calls this")
     dumper.add_argument("--engine", choices=["hf", "nanosgl", "sglang"], required=True)
     dumper.add_argument("--model", required=True)
@@ -1294,7 +1518,11 @@ def main() -> int:
         if args.command == "run":
             return run(args.names, faults=args.faults)
         if args.command == "summary":
-            print(qwen_summary(args.sglang))
+            if args.defaults:
+                lines, _ = default_summary(json.loads(args.defaults.read_text()))
+                print("\n".join(lines))
+            else:
+                print(qwen_summary(args.sglang))
             return 0
         if args.command == "table":
             return write_tables()

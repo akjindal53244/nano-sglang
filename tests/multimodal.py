@@ -2,12 +2,11 @@
 
     python tests/multimodal.py hf --out /tmp/hf.json
     python tests/multimodal.py nano --reference /tmp/hf.json --out /tmp/eager.json
-    python tests/multimodal.py hf --reference /tmp/hf.json --chunk 17 --out /tmp/hf-chunks.json
-    python tests/multimodal.py nano --reference /tmp/hf-chunks.json --chunk 17 --out /tmp/chunks.json
+    python tests/multimodal.py nano --reference /tmp/hf.json --chunk 17 --out /tmp/chunks.json
 
 Each run starts a new process so only one copy of the weights needs to fit.
-The third command saves the split reference before comparing against unsplit HF.
-That diagnostic exits 1 on the pinned checkpoint. Use the saved file for step four.
+The third command changes only Nano's chunk size. It saves the report and
+exits 1 on the pinned checkpoint because some scores differ from whole-prompt HF.
 """
 
 import argparse
@@ -169,13 +168,9 @@ def hf(path, chats, reference, chunk):
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
     proc = AutoProcessor.from_pretrained(path)
-    model = (
-        Qwen3_5ForConditionalGeneration.from_pretrained(
-            path, dtype=torch.bfloat16, attn_implementation="sdpa"
-        )
-        .eval()
-        .cuda()
-    )
+    model = Qwen3_5ForConditionalGeneration.from_pretrained(path).eval().cuda()
+    if model.dtype != torch.bfloat16:
+        raise ValueError("Expected the pinned model to load in BF16")
     excluded = parity.qwen_sampling_mask(model, proc.tokenizer)
     for i, (name, chat) in enumerate(chats.items()):
         inputs = hf_inputs(proc, chat)
@@ -230,11 +225,16 @@ def nano(path, chats, reference, chunk):
             scores, tops, _ = parity.replay_nanosgl(llm, p, targets)
             greedy = result["token_ids"]
             finish = ["stop" if len(greedy) < STEPS else "length", len(greedy)]
-            yield trace(p.input_ids, scores, tops, greedy, finish, features_i)
+            row = trace(p.input_ids, scores, tops, greedy, finish, features_i)
+            # The score replay runs one prompt at a time. Also generate freely
+            # with that batch size, so a tie in batched decode stays visible.
+            single = llm.generate([p], SamplingParams(max_tokens=STEPS))[0]
+            row["single_greedy"] = single["token_ids"]
+            yield row
 
 
 def report(rows, chats, reference, chunk, engine):
-    """Record the actual model, inputs and scores. Reuse the dense comparison limits."""
+    """Record the model, input fingerprints, scores and greedy token IDs."""
     data = {
         "model": SPEC["model"],
         "model_commit": SPEC["revision"],
@@ -264,7 +264,7 @@ def report(rows, chats, reference, chunk, engine):
 
 @torch.inference_mode()
 def main():
-    """Record one side of the comparison, returning nonzero for a failed gate."""
+    """Compare the saved scores and output IDs exactly when a reference is given."""
     from huggingface_hub import snapshot_download
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -308,6 +308,8 @@ def main():
     data = report(rows, chats, reference, args.chunk, engine)
     parity.write_report(args.out, data)
     if args.reference:
+        if reference["chunk"] is not None:
+            print("Diagnostic only. Transformers used chunked prefill for this reference.")
         return parity.compare([str(args.reference), str(args.out)])
     return 0
 

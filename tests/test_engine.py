@@ -578,17 +578,13 @@ def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length):
     batch.positions = batch.out_loc = slots[2048:]
     backend.prepare_metadata(batch)
 
-    def resume():
-        return backend.forward(q[2048:], k[2048:].flatten(1), v[2048:].flatten(1), 0, batch)
-
     query, keys, values = (x[None].transpose(1, 2) for x in (q, k, v))
-    if length == 2048:
-        # A dense mask would switch kernels under automatic dispatch.
+    # On small GPU partitions even one query block per head fills the device.
+    if length == 2048 or shape.num_qo_heads >= backend.min_flash_blocks:
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
             expected = F.scaled_dot_product_attention(
                 query, keys, values, is_causal=True, enable_gqa=True
             )[:, :, 2048:]
-            actual = resume()
     else:
         # A short query can split KV across blocks, changing BF16 reduction order.
         expected = F.scaled_dot_product_attention(
@@ -597,5 +593,6 @@ def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length):
             values.repeat_interleave(6, 1),
             attn_mask=slots <= slots[2048:, None],
         )
-        actual = resume()
+    # Leave Nano on automatic dispatch so a mask that changes kernels is visible.
+    actual = backend.forward(q[2048:], k[2048:].flatten(1), v[2048:].flatten(1), 0, batch)
     torch.testing.assert_close(actual, expected[0].transpose(0, 1), atol=0, rtol=0)

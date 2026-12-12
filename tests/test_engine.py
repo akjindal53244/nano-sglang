@@ -17,6 +17,7 @@ from nanosgl.engine import (
     prepare_sampling_args,
     resolve_engine_config,
     sample,
+    warmup_slots,
 )
 from nanosgl.kvcache import KVCacheManager
 from nanosgl.scheduler import Scheduler
@@ -107,6 +108,46 @@ def test_warmup_covers_the_largest_batch_the_scheduler_can_form(max_running_req,
     # Several short prompts can fill the prefill budget when one alone cannot.
     config = config_with_context(context, max_running_req=max_running_req, max_extend_tokens=2048)
     assert largest_prefill(config) == expected
+
+
+@pytest.mark.parametrize(
+    "pages,page_size,rows,budget,expected",
+    [
+        (512, 1, 256, 8192, [2] * 256),  # 512-token pool, even with an 8K prefill budget.
+        (2, 1, 256, 8192, [1, 1]),  # Fewer slots than request rows.
+        (2, 16, 256, 8192, [16, 16]),  # Two whole pages, one per request.
+        (5, 16, 3, 8192, [32, 32, 16]),  # The extra pages can extend only two prompts.
+        (512, 16, 3, 17, [6, 6, 5]),  # The prefill budget can still be the tighter limit.
+    ],
+)
+def test_warmup_fits_the_fixed_kv_pool(pages, page_size, rows, budget, expected):
+    """A page override bounds temporary KV before the permanent pool is allocated."""
+    config = config_with_context(
+        512,
+        num_page_override=pages,
+        page_size=page_size,
+        max_running_req=rows,
+        max_extend_tokens=budget,
+    )
+    lengths = largest_prefill(config)
+    assert lengths == expected
+    slots = warmup_slots(config, lengths)
+    assert len(set(slots)) == sum(lengths)
+    assert max(slots) < pages * page_size
+
+
+@pytest.mark.parametrize("pages", [None, 3])
+def test_whole_page_attention_reads_the_slots_written_by_warmup(pages):
+    """The first two prompts leave unused space before the next physical page."""
+    config = config_with_context(
+        64,
+        num_page_override=pages,
+        page_size=16,
+        attention_backend="trtllm",
+        max_running_req=3,
+        max_extend_tokens=5,
+    )
+    assert warmup_slots(config, largest_prefill(config)) == [0, 1, 16, 17, 32]
 
 
 @pytest.mark.parametrize("page_size,context", [(64, 990), (64, 32), (256, 2000), (16, 990), (1, 7)])

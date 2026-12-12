@@ -252,11 +252,34 @@ def largest_prefill(config: Config) -> list[int]:
     the whole prefill budget, spread over every request row, with each prompt
     leaving room for one output token.
     """
-    num_reqs = config.max_running_req
-    budget = max(config.max_extend_tokens, num_reqs)  # A full decode batch: a token per row.
-    total = min(budget, num_reqs * max(config.max_seq_len - 1, 1))
-    base, extra = divmod(total, num_reqs)
-    return [base + (i < extra) for i in range(num_reqs)]
+    pages = config.num_page_override
+    # Every admitted request needs at least one private page for its new tokens.
+    rows = config.max_running_req if pages is None else min(config.max_running_req, pages)
+    budget = max(config.max_extend_tokens, rows)  # A full decode batch: a token per row.
+    limit = max(config.max_seq_len - 1, 1)
+    lengths = []
+    for remaining in range(rows, 0, -1):
+        # Leave a fair share of both tokens and whole pages to each later row.
+        # For example, five 16-token pages can warm three rows of 16, 32, 32.
+        length = min(limit, budget // remaining)
+        if pages is not None:
+            length = min(length, (pages // remaining) * config.page_size)
+            pages -= div_ceil(length, config.page_size)
+        lengths.append(length)
+        budget -= length
+    return lengths[::-1]
+
+
+def warmup_slots(config: Config, lengths: list[int]) -> list[int]:
+    """Give each token a distinct KV slot, even when logical positions repeat."""
+    # TRT-LLM reads page numbers. Other prefill backends can address individual
+    # slots, so short warm-up rows can share a page to keep this allocation small.
+    alignment = config.page_size if config.attention_backend.startswith("trtllm") else 1
+    slots, start = [], 0
+    for length in lengths:
+        slots.extend(range(start, start + length))
+        start += align_ceil(length, alignment)
+    return slots
 
 
 def page_table_width(config: Config) -> int:
@@ -330,11 +353,12 @@ class Engine:
         )
         # Size KV last: first run the largest prefill on a small pool and measure it.
         warmup_lengths = largest_prefill(config)
+        slots = warmup_slots(config, warmup_lengths)
         self.kv_cache = MHAKVCache(
             num_kv_heads=config.model_config.num_kv_heads,
             num_layers=self.model.model.num_full_layers,
             head_dim=config.model_config.head_dim,
-            num_pages=div_ceil(sum(warmup_lengths), config.page_size),
+            num_pages=div_ceil(slots[-1] + 1, config.page_size),
             page_size=config.page_size,
             device=self.device,
             dtype=config.dtype,
@@ -346,7 +370,7 @@ class Engine:
             self.page_table,
             config.page_size,
         )
-        activation_memory = self._measure_prefill_memory(warmup_lengths)
+        activation_memory = self._measure_prefill_memory(warmup_lengths, slots)
         self.kv_cache.resize(0)  # Release the warm-up pool before measuring what is left.
         self.num_pages = self._determine_num_pages(init_free_memory, activation_memory, config)
         self.kv_cache.resize(self.num_pages + 1)  # +1 for the dummy page
@@ -392,7 +416,7 @@ class Engine:
         return torch.distributed.new_group(backend="gloo")
 
     @torch.inference_mode()
-    def _measure_prefill_memory(self, lengths: list[int]) -> int:
+    def _measure_prefill_memory(self, lengths: list[int], slots: list[int]) -> int:
         """Run the largest prefill and its sampling once; return the memory they needed."""
         # Stochastic settings with top-k and top-p take the sampler's largest path.
         params = SamplingParams(temperature=1.0, top_k=2, top_p=0.5, max_tokens=1)
@@ -400,10 +424,9 @@ class Engine:
             [Request(-1, [0] * n, params, row) for row, n in enumerate(lengths)], "prefill"
         )
         batch.padded_reqs = batch.reqs
-        # Give each token a distinct warm-up slot, even when positions repeat.
-        batch.out_loc = torch.arange(sum(lengths), dtype=torch.int32, device=self.device)
-        for row, slots in enumerate(batch.out_loc.split(lengths)):
-            self.page_table[row, : len(slots)] = slots
+        batch.out_loc = torch.tensor(slots, dtype=torch.int32, device=self.device)
+        for row, locations in enumerate(batch.out_loc.split(lengths)):
+            self.page_table[row, : len(locations)] = locations
         positions = torch.cat([torch.arange(n, dtype=torch.int32) for n in lengths])
         batch.positions = positions.to(self.device)
         batch.input_ids = torch.zeros_like(batch.positions)

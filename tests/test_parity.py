@@ -927,11 +927,26 @@ def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):
     changed["greedy"][0].pop()
     with pytest.raises(ValueError, match="Incomplete cached continuation"):
         parity.validate_report(changed)
+    changed = dict(report, long=True, stop_budget=parity.LONG_TARGETS)
+    changed["manifest_sha256"] = parity.replay_digest(changed)
+    with pytest.raises(ValueError, match="4K and 8K"):
+        parity.validate_report(changed)
     changed = copy.deepcopy(report)
     changed["checkpoint_sha256"] = "another-checkpoint"
     changed["manifest_sha256"] = parity.replay_digest(changed)
     with pytest.raises(ValueError, match="Different manifest"):
         parity.metrics(changed, report)
+
+
+def test_long_prompts_end_with_a_question_about_the_start():
+    """Each padding marker is one token, and the question counts toward the budget."""
+    tokenizer = SimpleNamespace(encode=lambda s: list(s.replace(" X", "X")), decode="".join)
+    for text, length, item in zip(
+        parity.long_prompts(tokenizer), (4096, 8192), (5, 17), strict=True
+    ):
+        assert len(tokenizer.encode(text)) == length
+        assert f"Item {item} has code" in text[:512]
+        assert text.endswith(f"item {item}?\nAnswer: The code is")
 
 
 @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])

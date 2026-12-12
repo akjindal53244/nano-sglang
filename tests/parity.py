@@ -73,6 +73,8 @@ TOP_K = 5
 TOP_WINDOW = 288  # Top-5 is kept for a sequence's last 288 positions: prompt tail + 32 new.
 SCORE_TILE = 64  # Keep the FP32 vocabulary projection bounded, even for 248k rows.
 QWEN_STOP_BUDGET = 64  # Bound the first hybrid runs even when chats keep thinking.
+LONG_TARGETS = 1 + 512  # The last prompt row predicts one target, then 512 cached steps.
+LONG_LENGTHS = (4096, 8192)
 CERTAIN_LOGPROB = -0.05
 LIKELY = math.log(0.01)  # Top-5 differences skip tokens under 1% of the top token's chance.
 FORMAT_VERSION = 3
@@ -156,11 +158,30 @@ COLUMNS = [
 ]
 
 
+def facts(count):
+    """Numbered facts with distinct codes for long-range retrieval."""
+    return " ".join(f"Item {i} has code {i * 7919 % 10007}." for i in range(count))
+
+
 def long_text() -> str:
     """220 numbered facts, then a question whose answer is near the start."""
-    # Low RoPE frequencies need long-range evidence; short prompts hide base errors.
-    facts = " ".join(f"Item {i} has code {i * 7919 % 10007}." for i in range(220))
-    return f"{facts} Question: what code does item 5 have? Answer: Item 5 has code"
+    return f"{facts(220)} Question: what code does item 5 have? Answer: Item 5 has code"
+
+
+def long_prompts(tokenizer):
+    """Place the question exactly at the end of a 4K or 8K token prompt."""
+    ids = tokenizer.encode(facts(900))
+    prompts = []
+    for size, item in zip(LONG_LENGTHS, (5, 17), strict=True):
+        question = f"\nQuestion: which code belongs to item {item}?\nAnswer: The code is"
+        # Decoding a partial fact may change how its last token joins the newline.
+        prefix = tokenizer.decode(ids[: size - len(tokenizer.encode(question)) - 3])
+        padding = " X" * (size - len(tokenizer.encode(prefix + question)))
+        prompt = prefix + padding + question
+        if len(tokenizer.encode(prompt)) != size:
+            raise ValueError("Long prompts require the Qwen3.8 tokenizer")
+        prompts.append(prompt)
+    return prompts
 
 
 def prompt_texts(tokenizer) -> list[str | list[dict]]:
@@ -202,7 +223,7 @@ def score_prompt(head, hidden, targets, scores, tops):
         score_rows(raw_scores(head(hidden[tile])), targets[tile], scores, tops)
 
 
-def qwen_trace(model, prompt, vocab_size, stop_ids, unlikely=False, chunk=None):
+def qwen_trace(model, prompt, vocab_size, stop_ids, unlikely=False, chunk=None, long=False):
     """Score one prompt with a fresh cache, followed by one real decode per new input.
 
     The last target of one case is deliberately outside the top five. Substituting
@@ -223,22 +244,22 @@ def qwen_trace(model, prompt, vocab_size, stop_ids, unlikely=False, chunk=None):
     score_prompt(model.lm_head, hidden[:-1], ids[0, 1:], scores, tops)
     logits = model.lm_head(hidden[-1:])
     stop = None
-    for index in range(QWEN_STOP_BUDGET):
+    targets = LONG_TARGETS if long else MAX_NEW_TOKENS
+    budget = LONG_TARGETS if long else QWEN_STOP_BUDGET
+    for index in range(budget):
         logprobs = raw_scores(logits)
         token = logits[:, :vocab_size].argmax(-1)
         greedy.append(token.item())
         if stop is None and greedy[-1] in stop_ids:
             stop = index
-        if index < MAX_NEW_TOKENS:
+        if index < targets:
             # Choose among ordinary low IDs, away from reserved visual and padding rows.
             target = (
-                logits[:, 20:128].argmin(-1) + 20
-                if (unlikely and index == MAX_NEW_TOKENS - 1)
-                else token
+                logits[:, 20:128].argmin(-1) + 20 if (unlikely and index == targets - 1) else token
             )
             forced.append(target.item())
             score_rows(logprobs, target, scores, tops)
-        if (stop is not None and len(greedy) >= MAX_NEW_TOKENS) or len(greedy) == QWEN_STOP_BUDGET:
+        if (stop is not None and len(greedy) >= targets) or len(greedy) == budget:
             break
         step = model(token[:, None], past_key_values=cache, use_cache=True, logits_to_keep=1)
         cache, logits = step.past_key_values, step.logits[0]
@@ -248,14 +269,14 @@ def qwen_trace(model, prompt, vocab_size, stop_ids, unlikely=False, chunk=None):
         "logprobs": scores,
         "top_ids": [tokens for tokens, _ in tops[-TOP_WINDOW:]],
         "top_logprobs": [values for _, values in tops[-TOP_WINDOW:]],
-        "greedy": greedy[:MAX_NEW_TOKENS],
+        "greedy": greedy[:targets],
         "continuations": forced,
         "natural": greedy if stop is None else greedy[: stop + 1],
         "finish": ["length", len(greedy)] if stop is None else ["stop", stop],
     }
 
 
-def dump_qwen_hf(model_path, dtype, chunk=None) -> dict:
+def dump_qwen_hf(model_path, dtype, chunk=None, long=False) -> dict:
     """Use the conditional model's text path and score raw logits with cached decode."""
     import torch
     from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
@@ -273,7 +294,8 @@ def dump_qwen_hf(model_path, dtype, chunk=None) -> dict:
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     stop_ids = model.generation_config.eos_token_id
     stop_ids = stop_ids if isinstance(stop_ids, list) else [stop_ids]
-    prompts = [tokenize(tokenizer, prompt) for prompt in prompt_texts(tokenizer)]
+    texts = long_prompts(tokenizer) if long else prompt_texts(tokenizer)
+    prompts = [tokenize(tokenizer, prompt) for prompt in texts]
     report = {
         "format_version": QWEN_FORMAT,
         "tokenized": prompts,
@@ -281,13 +303,15 @@ def dump_qwen_hf(model_path, dtype, chunk=None) -> dict:
     }
     with torch.inference_mode():
         for i, prompt in enumerate(prompts):
-            row = qwen_trace(model, prompt, len(tokenizer), stop_ids, unlikely=i == 0, chunk=chunk)
+            row = qwen_trace(
+                model, prompt, len(tokenizer), stop_ids, unlikely=i == 0, chunk=chunk, long=long
+            )
             for name, values in row.items():
                 report.setdefault(name, []).append(values)
     return report
 
 
-def dump_hf(model_path, dtype, chunk=None) -> dict:
+def dump_hf(model_path, dtype, chunk=None, long=False) -> dict:
     """Record a reference report with Transformers, as for the tiny random checkpoints.
 
     Legacy fixtures recompute the whole sequence. Hybrid fixtures also test cached decode.
@@ -296,9 +320,9 @@ def dump_hf(model_path, dtype, chunk=None) -> dict:
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     if AutoConfig.from_pretrained(model_path).model_type == "qwen3_5":
-        return dump_qwen_hf(model_path, dtype, chunk)
-    if chunk is not None:
-        raise ValueError("HF chunking requires Qwen3.5")
+        return dump_qwen_hf(model_path, dtype, chunk, long)
+    if chunk is not None or long:
+        raise ValueError("HF chunking and long replay require Qwen3.5")
 
     model = AutoModelForCausalLM.from_pretrained(model_path, dtype=getattr(torch, dtype))
     model = model.cuda().eval()
@@ -462,10 +486,12 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
     from nanosgl.llm import LLM
     from nanosgl.server import tokenize as server_tokenize
 
+    long = reference.get("long", False)
+    targets = LONG_TARGETS if long else MAX_NEW_TOKENS
     options = {
         "num_page_override": 32768,
         "max_running_req": 8,
-        "max_seq_len_override": 8192,
+        "max_seq_len_override": 16384 if long else 8192,
         "cuda_graph_bs": [],
         "overlap": False,
         "cache_type": "naive",
@@ -521,13 +547,14 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
                 if hasattr(module, "renormalize"):
                     module.renormalize = False  # Expert weights no longer sum to one.
         tokenizer = llm.tokenizer
-        report["tokenized"] = [server_tokenize(tokenizer, p) for p in prompt_texts(tokenizer)]
+        texts = long_prompts(tokenizer) if long else prompt_texts(tokenizer)
+        report["tokenized"] = [server_tokenize(tokenizer, p) for p in texts]
         hook = model.model.register_forward_hook(score_prefill)
         engine.Engine.forward_batch, engine.sample = forward_batch, sample
         try:
-            params = SamplingParams(temperature=0, max_tokens=MAX_NEW_TOKENS, ignore_eos=True)
+            params = SamplingParams(temperature=0, max_tokens=targets, ignore_eos=True)
             report["greedy"] = [result["token_ids"] for result in llm.generate(prompts, params)]
-            if any(len(ids) != MAX_NEW_TOKENS for ids in report["greedy"]):
+            if any(len(ids) != targets for ids in report["greedy"]):
                 raise ValueError("Generation was clipped: increase the context limit or KV pool")
             given = zip(prompts, reference["continuations"], reference["natural"], strict=True)
             for prompt, forced, natural in given:
@@ -706,16 +733,21 @@ def validate_report(report: dict) -> None:
     if report["format_version"] == QWEN_FORMAT:
         if report["manifest_sha256"] != replay_digest(report):
             raise ValueError("Qwen replay manifest does not match the scored history")
-        if report["score_domain"] != "raw_checkpoint" or report["stop_budget"] != QWEN_STOP_BUDGET:
+        long = report.get("long", False)
+        budget = LONG_TARGETS if long else QWEN_STOP_BUDGET
+        if report["score_domain"] != "raw_checkpoint" or report["stop_budget"] != budget:
             raise ValueError("Wrong score domain or stop budget")
+        if long and tuple(map(len, prompts)) != LONG_LENGTHS:
+            raise ValueError("Long replay requires both 4K and 8K prompts")
+        targets = LONG_TARGETS if long else MAX_NEW_TOKENS
         if report["engine"] == "hf" and report["stop_histories"] != report["natural"]:
             raise ValueError("Stop replay differs from the reference's natural run")
         for greedy, forced, natural in zip(
             report["greedy"], report["continuations"], report["stop_histories"], strict=True
         ):
-            if len(greedy) != MAX_NEW_TOKENS or len(forced) != MAX_NEW_TOKENS:
+            if len(greedy) != targets or len(forced) != targets:
                 raise ValueError("Incomplete cached continuation")
-            if not 0 < len(natural) <= QWEN_STOP_BUDGET:
+            if not 0 < len(natural) <= budget:
                 raise ValueError("Missing or excessive stop history")
         if report["continuations"][0][-1] in report["top_ids"][0][-1]:
             raise ValueError("Expected a scored target outside the top five")
@@ -1054,6 +1086,10 @@ def dump(args) -> None:
     if reference and revision != pinned:
         raise ValueError("The checkpoint is not the revision that the reference scored")
     options = json.loads(args.options)
+    if getattr(args, "long", False):
+        if args.engine != "hf":
+            raise ValueError("--long selects HF inputs. Nano follows its --reference.")
+        options["long"] = True
     if getattr(args, "hf_prefill_length", None) is not None:
         if args.engine != "hf" or args.hf_prefill_length < 1:
             raise ValueError("--hf-prefill-length requires a positive HF chunk size")
@@ -1095,10 +1131,12 @@ def dump(args) -> None:
         **measured,
     }
     if (reference or report)["format_version"] == QWEN_FORMAT:
+        long = (reference or options).get("long", False)
         report.update(
             format_version=QWEN_FORMAT,
             score_domain="raw_checkpoint",
-            stop_budget=QWEN_STOP_BUDGET,
+            long=long,
+            stop_budget=LONG_TARGETS if long else QWEN_STOP_BUDGET,
             stop_histories=(reference or report)["natural"],
             checkpoint_sha256=checkpoint_digest(model_path),
         )
@@ -1133,6 +1171,9 @@ def main() -> int:
     dumper.add_argument("--out", required=True)
     dumper.add_argument("--reference", help="nanosgl: the report whose token IDs to score")
     dumper.add_argument("--hf-prefill-length", type=int, help="Diagnostic HF prompt chunk size")
+    dumper.add_argument(
+        "--long", action="store_true", help="HF: 4K and 8K prompts, 512 decode steps"
+    )
     dumper.add_argument("--options", default="{}", help="nanosgl LLM options as JSON")
     dumper.add_argument("--fault", choices=["decode-rope-shift", "no-topk-renorm", *QWEN_FAULTS])
     dumper.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")

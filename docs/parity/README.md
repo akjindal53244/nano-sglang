@@ -68,7 +68,13 @@ python tests/parity.py summary --defaults /tmp/defaults.json
 The first [chat](inputs/text/chats.json) asks `What is 2+2? Answer briefly.`
 Nano originally returned 28 tokens alone and 30 in a batch. The first
 different generated ID was token 21. Both runs ended at EOS with the
-same final answer. Comparing decoded answer text alone missed the bug.
+same final answer, `4`. The wording in the model's thinking section changed.
+
+Why would another question affect this one? When we put several requests
+in a larger matrix, the GPU can add the same numbers in a different order.
+Rounding after each addition can then give a slightly different result.
+When two words have similar scores, that small change can decide which one
+the model picks. The model then uses that word to choose the next one.
 
 We held the weights, input IDs and checkpoint fixed and varied only Nano.
 
@@ -94,8 +100,11 @@ The packed run changed 243,321 logits at prefill. Separating projections
 alone brought that to zero but still changed 242,027 logits on the first
 cached step. With both fixes every logit agreed through prediction 21.
 
-**Cost on this GPU.** Four short chats generating 24 tokens each took
-1.34 seconds packed and 3.99 seconds with independent reductions.
+**Cost on this GPU.** The GPU now repeats some work for each request.
+We timed a separate batch of four short chats with 24 tokens each.
+Finishing all four took 1.34 seconds before the fix and 3.99 seconds after.
+This test measures the time to finish the group. It says nothing about
+the speed of a single request.
 These are medians of three timed batches after one warm-up per mode,
 alternating the order and excluding model loading and logit recording.
 

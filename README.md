@@ -180,6 +180,8 @@ independent of neighboring requests and what that costs.
 python tests/parity.py summary --defaults
 # Rerun both engines on GPU with the pinned checkpoint.
 python tests/defaults.py --out /tmp/defaults.json
+# Isolate the batch difference and measure the cost of the fix.
+python tests/batch.py
 ```
 
 ### Stock SGLang 0.5.23
@@ -208,8 +210,10 @@ python tests/parity.py summary
 
 ### Images, video and other execution modes
 
-[Visual checks](docs/parity/README.md#image-and-video-replays) compare
-the processor inputs, token scores and replies. The [full comparisons](docs/parity/README.md#replay-results)
+The [seven visual chats](docs/parity/README.md#image-and-video-replays)
+matched whole-prompt Transformers on processor inputs, all 3,602 target
+log-probabilities at six decimals and all greedy replies, alone and batched.
+The [full comparisons](docs/parity/README.md#replay-results)
 show where 17-token visual chunks and experimental FlashInfer decode
 differ from whole-prompt Transformers. The [FP32 decoder check](docs/parity/README.md#checking-the-decoder-in-fp32)
 is a separate precision experiment. Visual and FP32 SGLang runs are untested.

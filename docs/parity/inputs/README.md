@@ -45,8 +45,9 @@ from nanosgl.core import SamplingParams
 from nanosgl.llm import LLM
 
 os.chdir("docs/parity/inputs/media")
-with LLM("Qwen/Qwen3.8-27B", max_running_req=8, num_page_override=8192,
-         max_seq_len_override=4096) as llm:
+with LLM(
+    "Qwen/Qwen3.8-27B", max_running_req=8, num_page_override=8192, max_seq_len_override=4096
+) as llm:
     for filename, budget in [("natural.json", 96), ("smoke.json", 24)]:
         chats = json.loads(Path(filename).read_text())
         replies = llm.chat(chats, SamplingParams(max_tokens=budget), enable_thinking=False)

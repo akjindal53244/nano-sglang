@@ -22,20 +22,32 @@ import torch
 from PIL import Image
 
 SPEC = parity.QWEN_MODELS["qwen3.8-27b"]
+MEDIA = parity.REPORTS / "inputs" / "media"
 STEPS = 16
 
 
-def cases():
-    """Two identical prompts differ only in the pixels. Non-square grids expose axis swaps."""
-    red = Image.new("RGB", (320, 224), "red")
-    blue = Image.new("RGB", (320, 224), "blue")
-    frames = [Image.new("RGB", (160, 128), color) for color in ("red", "red", "blue", "blue")]
-    color = "Name the color in this image. Answer in one word."
-    yield "red", [red], color
-    yield "blue", [blue], color
-    yield "pair", [red, blue.rotate(90, expand=True)], "List the image colors in order."
-    yield "video", [frames], "Describe how the color changes during this video."
-    yield "mixed", [blue, frames], "Does the image match the start or end of the video? Explain."
+def cases(natural=False):
+    """Load the published inputs. A frame list preserves the exact sampled RGB values."""
+
+    if natural:
+        for chat in json.loads((MEDIA / "natural.json").read_text()):
+            part = chat[0]["content"][0]
+            kind = part["type"]
+            path = MEDIA / part[kind]
+            part[kind] = str(path)
+            yield path.stem, chat
+        return
+
+    def image(path):
+        with Image.open(MEDIA / path) as source:
+            return source.convert("RGB")
+
+    for name, case in json.loads((MEDIA / "cases.json").read_text()).items():
+        items = [
+            [image(frame) for frame in item] if isinstance(item, list) else image(item)
+            for item in case["attachments"]
+        ]
+        yield name, messages(items, case["text"])
 
 
 def messages(items, question):
@@ -120,7 +132,39 @@ def hf_scores(model, inputs, vocab_size, chunk, targets=None):
     return scores, tops, generated
 
 
-def hf(path, reference=None, chunk=None):
+def hf_inputs(proc, chat):
+    """Use HF's own video loader and the same pixel budget as the server."""
+    from transformers.video_utils import load_video
+
+    kwargs = {}
+    for part in chat[0]["content"]:
+        if part["type"] != "video":
+            continue
+        video = part["video"]
+        if isinstance(video, list):
+            meta = {"total_num_frames": 4, "fps": 24, "frames_indices": [0, 1, 2, 3]}
+        else:
+            # This case has one MP4. Use explicit PyAV to avoid torchvision's
+            # legacy video decoder, and sample once at the original frame rate.
+            vp = proc.video_processor
+            part["video"], meta = load_video(
+                video, backend="pyav", sample_indices_fn=vp.sample_frames
+            )
+            size = dict(vp.size, longest_edge=8192 * vp.patch_size**2 * vp.temporal_patch_size)
+            kwargs["videos_kwargs"] = {"size": size}
+        kwargs.update(do_sample_frames=False, video_metadata=[meta])
+    return proc.apply_chat_template(
+        chat,
+        add_generation_prompt=True,
+        enable_thinking=False,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+        processor_kwargs=kwargs,
+    )
+
+
+def hf(path, chats, reference, chunk):
     """Let Transformers render and encode the whole prompt, then advance its cache one step at a time."""
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
@@ -132,28 +176,8 @@ def hf(path, reference=None, chunk=None):
         .eval()
         .cuda()
     )
-    for i, (name, items, question) in enumerate(cases()):
-        kwargs = {}
-        if any(isinstance(x, list) for x in items):
-            kwargs = {
-                "do_sample_frames": False,
-                "video_metadata": [
-                    {
-                        "total_num_frames": 4,
-                        "fps": 24,
-                        "frames_indices": [0, 1, 2, 3],
-                    }
-                ],
-            }
-        inputs = proc.apply_chat_template(
-            messages(items, question),
-            add_generation_prompt=True,
-            enable_thinking=False,
-            tokenize=True,
-            return_dict=True,
-            return_tensors="pt",
-            processor_kwargs=kwargs,
-        )
+    for i, (name, chat) in enumerate(chats.items()):
+        inputs = hf_inputs(proc, chat)
         positions, delta = model.model.get_rope_index(**inputs)
         features = signature(inputs, positions[:, 0], delta)
         ids = inputs.input_ids[0].tolist()
@@ -221,17 +245,14 @@ def replay(llm, prompt, targets):
     return scores, tops
 
 
-def nano(path, reference, chunk):
-    """First let all five requests run freely together. Then compare on identical histories."""
+def nano(path, chats, reference, chunk):
+    """First let the requests run freely together. Then compare on identical histories."""
     from nanosgl.core import SamplingParams
     from nanosgl.llm import LLM
     from nanosgl.media import MediaProcessor
 
     proc = MediaProcessor(path)
-    prompts = [
-        proc.prepare(messages(items, question), enable_thinking=False)
-        for _, items, question in cases()
-    ]
+    prompts = [proc.prepare(chat, enable_thinking=False) for chat in chats.values()]
     features = [signature(p.inputs, p.positions, p.delta) for p in prompts]
     if features != reference["media"] or [p.input_ids for p in prompts] != reference["prompts"]:
         raise ValueError("Processor mismatch in pixels, grids, positions, deltas or token IDs")
@@ -240,7 +261,7 @@ def nano(path, reference, chunk):
         max_running_req=8,
         num_page_override=4096,
         max_seq_len_override=4096,
-        max_extend_tokens=chunk or 2048,
+        max_extend_tokens=chunk or 4096,
         cuda_graph_bs=[],
         overlap=bool(chunk),
     ) as llm:
@@ -254,7 +275,7 @@ def nano(path, reference, chunk):
             yield trace(p.input_ids, scores, tops, greedy, finish, features_i)
 
 
-def report(rows, reference=None, chunk=None, engine="hf"):
+def report(rows, chats, reference, chunk, engine):
     """Record the actual model, inputs and scores. Reuse the dense comparison limits."""
     data = {
         "model": SPEC["model"],
@@ -268,7 +289,7 @@ def report(rows, reference=None, chunk=None, engine="hf"):
             for n in ("torch", "transformers", "torchvision", "fla-core")
         },
         "chunk": chunk,
-        "cases": [name for name, _, _ in cases()],
+        "cases": list(chats),
     }
     for row in rows:
         for key, value in row.items():
@@ -292,12 +313,18 @@ def main():
     parser.add_argument("engine", choices=["hf", "nano"])
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--chunk", type=int)
+    parser.add_argument(
+        "--natural", action="store_true", help="Use the mallard photo and Mars rover MP4"
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.chunk is not None and args.chunk < 1:
         parser.error("--chunk must be positive")
-    if (args.engine == "nano" or args.chunk is not None) != bool(args.reference):
-        parser.error("Use --reference for Nano and for the matched-chunk HF diagnostic")
+    if args.engine == "nano" and not args.reference:
+        parser.error("Nano requires --reference")
+    if args.engine == "hf" and args.reference and not args.chunk:
+        parser.error("Use --chunk with an existing HF reference")
+    chats = dict(cases(args.natural))
     reference = None
     if args.reference:
         if args.reference.resolve() == args.out.resolve():
@@ -309,7 +336,7 @@ def main():
             reference["engine"] != "hf"
             or reference["model"] != SPEC["model"]
             or reference["model_commit"] != SPEC["revision"]
-            or reference.get("cases") != [name for name, _, _ in cases()]
+            or reference.get("cases") != list(chats)
             or reference["chunk"] not in (None, expected_chunk)
         ):
             parser.error("--reference must be this experiment's HF report")
@@ -318,10 +345,9 @@ def main():
         revision=SPEC["revision"],
         allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.model", "*.txt", "*.tiktoken"],
     )
-    if args.engine == "hf":
-        data = report(hf(path, reference, args.chunk), reference, args.chunk)
-    else:
-        data = report(nano(path, reference, args.chunk), reference, args.chunk, "nanosgl")
+    run, engine = (hf, "hf") if args.engine == "hf" else (nano, "nanosgl")
+    rows = run(path, chats, reference, args.chunk)
+    data = report(rows, chats, reference, args.chunk, engine)
     args.out.write_text(json.dumps(data, allow_nan=False) + "\n")
     if args.reference:
         return parity.compare([str(args.reference), str(args.out)])

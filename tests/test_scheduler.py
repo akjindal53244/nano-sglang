@@ -342,3 +342,33 @@ def test_stop_tokens_come_from_every_config(tmp_path):
     # A multimodal checkpoint may name its stop token only in the text decoder's config.
     config = SimpleNamespace(eos_token_id=None, text_config=SimpleNamespace(eos_token_id=2))
     assert load_eos_token_ids(str(tmp_path), config) == {2, 151645, 151643}
+
+
+def test_text_token_policy_distinguishes_eos_media_and_padding(scheduler):
+    """An added EOS is usable even when the model has spare logits past the tokenizer."""
+    from nanosgl.engine import BatchSamplingArgs, sample
+    from nanosgl.scheduler import unsupported_text_ids
+
+    hf = SimpleNamespace(text_config=SimpleNamespace(vocab_size=8), image_token_id=3)
+    tokenizer = SimpleNamespace(
+        get_vocab=lambda: {
+            "hello": 0,
+            "there": 1,
+            "<|vision_pad|>": 2,
+            "<image>": 3,
+            "<end>": 5,
+        }
+    )
+    excluded = unsupported_text_ids(hf, tokenizer)
+    assert excluded == {2, 3, 4, 6, 7}
+    scheduler.excluded_ids = frozenset(excluded)
+    for uid, token in enumerate(sorted(excluded)):
+        scheduler.submit(uid, [token], SamplingParams())
+    assert not scheduler.pending
+    assert all("media" in result.error for result in scheduler.rejected)
+    scheduler.submit(99, [5], SamplingParams())
+    assert scheduler.pending[0].input_ids == [5]
+    logits = torch.arange(8).float().view(1, 8)
+    mask = torch.tensor([i in excluded for i in range(8)])
+    assert sample(logits, BatchSamplingArgs(None, excluded=mask)).item() == 5
+    assert logits.argmax().item() == 7  # Parity still sees the raw distribution.

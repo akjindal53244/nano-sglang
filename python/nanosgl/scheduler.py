@@ -22,7 +22,26 @@ from nanosgl.engine import (
     prepare_sampling_args,
 )
 from nanosgl.kvcache import KVCacheManager
-from nanosgl.utils import align_ceil, load_eos_token_ids
+from nanosgl.utils import align_ceil, load_eos_token_ids, load_tokenizer
+
+
+def unsupported_text_ids(hf_config, tokenizer) -> set[int]:
+    """Separate tokenizer IDs from the extra embedding rows and vision placeholders."""
+    vocab = tokenizer.get_vocab()
+    size = hf_config.text_config.vocab_size
+    excluded = set(range(size)).difference(vocab.values())
+    for name in (
+        "image_token_id",
+        "video_token_id",
+        "vision_start_token_id",
+        "vision_end_token_id",
+    ):
+        token = getattr(hf_config, name, None)
+        if token is not None and 0 <= token < size:
+            excluded.add(token)
+    if "<|vision_pad|>" in vocab:
+        excluded.add(vocab["<|vision_pad|>"])
+    return excluded
 
 
 class Scheduler:
@@ -33,7 +52,10 @@ class Scheduler:
     reached the CPU yet.
     """
 
-    def __init__(self, config: Config):
+    excluded_ids: frozenset[int] = frozenset()
+    sampling_mask: torch.Tensor | None = None
+
+    def __init__(self, config: Config, tokenizer=None):
         """Build the engine, then the bookkeeping around it: rows, KV allocator, and queues."""
         self.engine = Engine(config)
         self.config = config = self.engine.config  # Resolved backend and allocation page size.
@@ -50,11 +72,19 @@ class Scheduler:
         self.cache_manager = KVCacheManager(
             self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type
         )
+        self.eos_token_ids = load_eos_token_ids(config.model_path, config.hf_config)
+        if getattr(config.hf_config, "model_type", None) == "qwen3_5":
+            tokenizer = tokenizer if tokenizer is not None else load_tokenizer(config.model_path)
+            self.excluded_ids = frozenset(unsupported_text_ids(config.hf_config, tokenizer))
+            if self.eos_token_ids & self.excluded_ids:
+                raise ValueError("A stop token is outside the text tokenizer vocabulary")
+            mask = torch.zeros(config.model_config.vocab_size, dtype=torch.bool)
+            mask[list(self.excluded_ids)] = True
+            self.sampling_mask = mask.to(self.device)
         if config.overlap:
             # Startup created the page table and free list on the engine stream.
             # Wait once before the scheduler takes ownership of both.
             self.stream.wait_stream(self.engine.stream)
-        self.eos_token_ids = load_eos_token_ids(config.model_path, config.hf_config)
         self.pending: list[Request] = []  # Waiting, or partway through a chunked prefill.
         self.running: list[Request] = []  # Decoding. Lists keep the same order on every rank.
         self.in_flight: tuple[Batch, ForwardOutput] | None = None
@@ -90,6 +120,10 @@ class Scheduler:
                 ids.append(token_id)
         except (TypeError, ValueError):
             error = f"Prompt token IDs must be integers in [0, {vocab_size})."
+            self.rejected.append(Output(uid, None, error=error))
+            return
+        if not self.excluded_ids.isdisjoint(ids):
+            error = "Text prompts cannot contain media placeholders or unassigned token IDs."
             self.rejected.append(Output(uid, None, error=error))
             return
         # Clip a copy: callers often share one SamplingParams between prompts.
@@ -224,6 +258,7 @@ class Scheduler:
             prepare_linear_metadata(batch, self.engine.state_pool)
         vocab_size = self.config.model_config.vocab_size
         batch.sampling_args = prepare_sampling_args(batch, device, vocab_size)
+        batch.sampling_args.excluded = self.sampling_mask
         batch.emits = [not r.is_prefill_chunk for r in batch.reqs]
 
     def _run_batch(self, batch: Batch) -> ForwardOutput:

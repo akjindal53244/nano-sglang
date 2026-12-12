@@ -19,7 +19,7 @@ class LLM:
         """Load the tokenizer and the engine. Other keyword arguments are Config fields."""
         model_path = download_hf_weight(model_path)
         self.tokenizer = load_tokenizer(model_path)
-        self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs))
+        self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs), self.tokenizer)
 
     def generate(
         self,

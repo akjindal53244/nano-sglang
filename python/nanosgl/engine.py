@@ -47,6 +47,7 @@ class BatchSamplingArgs:
     top_k: torch.Tensor | None = None
     top_p: torch.Tensor | None = None
     greedy_mask: torch.Tensor | None = None
+    excluded: torch.Tensor | None = None  # [vocab] unusable tokens for this model.
 
 
 def make_device_tensor(data: list, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -98,6 +99,9 @@ def prepare_sampling_args(batch: Batch, device: torch.device, vocab_size: int) -
 @torch.cuda.nvtx.range("Sampler")
 def sample(logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
     """logits [B, vocab] -> token IDs [B]."""
+    if args.excluded is not None:
+        # Keep raw checkpoint scores intact for parity and reusable graph buffers.
+        logits = logits.masked_fill(args.excluded, -torch.inf)
     if args.temperatures is None:
         return logits.argmax(dim=-1)
     import flashinfer.sampling as sampling

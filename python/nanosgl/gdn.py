@@ -199,7 +199,7 @@ def gated_delta(raw, weight, g, beta, history, state, meta):
         return y, window[:, :, -3:], matrix
 
     if meta.prefill is not None:
-        # Ragged prompts are independent. Projections still batch all their tokens.
+        # Each prompt has its own length, convolution history and recurrent matrix.
         outputs = []
         for slot, rows, resume in meta.prefill:
             one = slice(slot, slot + 1)

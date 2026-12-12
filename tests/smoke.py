@@ -4,9 +4,9 @@ Exercise repeated prompts, chunked prefill, graph padding, cancellation, and gre
 generation. Use --cache naive for the Qwen hybrid decoder and --cache radix to
 verify prefix hits on a compatible model.
 
-A cache hit must reproduce the cold distribution, but not always its argmax: only
-the uncached suffix is recomputed, so bf16 rounding can differ and break an exact
-tie between two logits. Compare logits, which separates that from corrupted KV.
+Qwen's hybrid decoder recomputes every input, so each cold run must give exactly
+the same logits. A radix cache hit recomputes only the uncached suffix and can
+change BF16 rounding. The earlier radix tests allow that shift.
 """
 
 import argparse
@@ -56,7 +56,7 @@ def generate_recording_logits(llm, prompts, settings):
         engine.Engine.forward_batch, engine.sample = original_forward, original_sample
 
 
-def assert_same_distribution(cold, cached):
+def assert_same_distribution(cold, cached, *, exact=False):
     """Compare each step up to the first differing token; inputs differ after that.
 
     Returns the worst step's mean |logit shift|, largest |logit shift|, and cosine.
@@ -69,7 +69,12 @@ def assert_same_distribution(cold, cached):
         for step in range(min(same + 1, len(ids_a))):
             x, y = cold_logits[uid, step], cached_logits[uid, step]  # [vocab] each
             shift = (x - y).abs().mean().item()
-            assert shift < MAX_MEAN_LOGIT_SHIFT, f"KV reuse changed logits: {uid=} {step=} {shift=}"
+            if exact:
+                assert x.equal(y) and x.isfinite().all(), f"Cold logits changed: {uid=} {step=}"
+            else:
+                assert shift < MAX_MEAN_LOGIT_SHIFT, (
+                    f"KV reuse changed logits: {uid=} {step=} {shift=}"
+                )
             worst_mean = max(worst_mean, shift)
             worst_max = max(worst_max, (x - y).abs().max().item())
             worst_cosine = min(worst_cosine, (x @ y / (x.norm() * y.norm())).item())
@@ -83,6 +88,19 @@ def check_idle(scheduler):
         "Lost or duplicate request rows"
     )
     scheduler.cache_manager.check_integrity()
+
+
+def check_batch_invariance(llm, prompts, settings, batch):
+    """A request's neighbours must not change its greedy output or any logit."""
+    outputs, logits = [], {}
+    for uid, (prompt, params) in enumerate(zip(prompts, settings, strict=True)):
+        (output,), rows, _ = generate_recording_logits(llm, [prompt], [params])
+        outputs.append(output)
+        # Each standalone call assigns request ID zero. Restore its batch ID.
+        logits.update({(uid, step): row for (_, step), row in rows.items()})
+        check_idle(llm.scheduler)
+    assert_same_distribution((outputs, logits, None), batch, exact=True)
+    assert outputs == batch[0], "Batching changed greedy generation"
 
 
 def check_cancellation(scheduler, prompt, settings):
@@ -185,7 +203,14 @@ def main():
         else:
             assert prefill_work == [all_tokens] * 3, "A cold request skipped input tokens"
             assert outputs[0] == outputs[1], "Reused request slots changed cold generation"
-        worst_mean, worst_max, worst_cosine = assert_same_distribution(runs[0], runs[1])
+        hybrid = llm.scheduler.config.model_config.is_qwen3_5
+        worst_mean, worst_max, worst_cosine = assert_same_distribution(
+            runs[0], runs[1], exact=hybrid
+        )
+        if hybrid:
+            assert_same_distribution(runs[1], runs[2], exact=True)
+            if backend == "sdpa":
+                check_batch_invariance(llm, prompts, settings, runs[0])
         # The second and third runs recompute the same suffix from the same KV.
         assert outputs[1] == outputs[2], "Identical repeated runs diverged"
         assert all(result["token_ids"] for result in outputs[0])

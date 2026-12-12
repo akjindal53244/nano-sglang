@@ -338,12 +338,14 @@ def test_bf16_reductions_keep_single_request_shapes():
         for lengths in ([62, 60, 59, 62], [1] * 7):
             x = torch.randn(sum(lengths), 5120, device="cuda", dtype=torch.bfloat16)
             residual = torch.randn_like(x)
-            before, after = norm(x, residual, lengths)
-            expected = torch.cat(
-                [norm(a, b)[0] for a, b in zip(x.split(lengths), residual.split(lengths))]
-            )
-            assert torch.equal(after, x + residual)
-            assert torch.equal(before, expected)
-            assert torch.equal(
-                per_request(gate, x, lengths), torch.cat([gate(a) for a in x.split(lengths)])
-            )
+            # Place the same standalone request first and last in the batch.
+            n = lengths[0]
+            expected, _ = norm(x[:n], residual[:n])
+            for offset in (0, -n):
+                inputs, skip = x.roll(offset, 0), residual.roll(offset, 0)
+                sizes = lengths if not offset else lengths[1:] + lengths[:1]
+                rows = slice(0, n) if not offset else slice(-n, None)
+                normalized, total = norm(inputs, skip, sizes)
+                assert torch.equal(total, inputs + skip)
+                assert torch.equal(normalized[rows], expected)
+                assert torch.equal(per_request(gate, normalized, sizes)[rows], gate(expected))

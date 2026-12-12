@@ -17,7 +17,8 @@ jobs:
         # CPU wheel lacks the NVTX profiler ranges the model is annotated with.
         run: |
           uv venv --python 3.12
-          uv pip install -e '.[dev]' -c constraints.txt --torch-backend cu128
+          uv pip install -e '.[dev,benchmark]' -c constraints.txt --torch-backend cu128
+          uv pip check
       - name: Lint
         run: |
           .venv/bin/ruff check .

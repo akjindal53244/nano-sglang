@@ -10,7 +10,9 @@ import torch
 if TYPE_CHECKING:
     from nanosgl.attention import AttentionMetadata
     from nanosgl.engine import BatchSamplingArgs
+    from nanosgl.gdn import RecurrentStatePool
     from nanosgl.kvcache import CacheHandle
+    from nanosgl.media import MediaPrompt
 
 
 @dataclass
@@ -68,11 +70,18 @@ class Request:
     scheduled_len: int = field(init=False)
     max_total_len: int = field(init=False)  # Prompt plus the whole output budget.
     is_finished: bool = field(default=False, init=False)
+    media: MediaPrompt | None = field(default=None, repr=False)
+    # Only an unfinished prefill retains visual features. A completed prompt
+    # needs just one offset to position each subsequent text token.
+    visual_features: dict[int, torch.Tensor] = field(default_factory=dict, repr=False)
+    rope_delta: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         """Start from the prompt: its length, all of it scheduled, and the total budget."""
         self.prompt_len = self.scheduled_len = len(self.input_ids)
         self.max_total_len = self.prompt_len + self.sampling_params.max_tokens
+        if self.media is not None:
+            self.rope_delta = self.media.delta
 
     @property
     def is_prefill_chunk(self) -> bool:
@@ -89,6 +98,9 @@ class Request:
         self.cached_len = self.scheduled_len
         if not self.is_prefill_chunk:  # The sampled token is real: the next forward computes it.
             self.scheduled_len += 1
+            if self.media is not None:
+                self.media = None
+                self.visual_features.clear()
 
     @property
     def num_output_tokens(self) -> int:
@@ -103,8 +115,17 @@ class Request:
 
 
 @dataclass
+class LinearMetadata:
+    """One slot per request. Decode advances every live slot by exactly one token."""
+
+    slots: torch.Tensor | None = None  # Decode slot IDs on device. Padding uses -1.
+    # Each prefill slice carries its slot, token range and whether to continue an old prefix.
+    prefill: list[tuple[int, slice, bool]] | None = None
+
+
+@dataclass
 class Batch:
-    """Ragged tokens flattened across requests, with padding only for decode graphs.
+    """Ragged tokens flattened across requests. Decode graphs can add dummy requests.
 
     input_ids/positions/out_loc have one entry per newly processed token.
     ``positions`` are logical sequence offsets; ``out_loc`` are physical KV
@@ -120,6 +141,10 @@ class Batch:
     # Filled by the scheduler before submitting GPU work.
     input_ids: torch.Tensor = field(init=False)
     positions: torch.Tensor = field(init=False)
+    # The KV cache always counts tokens. M-RoPE counts time, rows and columns.
+    rotary_positions: torch.Tensor | None = field(init=False, default=None)
+    # Extra rows for BF16 projections on a short final chunk. They own no cache slots.
+    prefill_padding: int = field(init=False, default=0)
     last_token_indices: torch.Tensor = field(init=False)  # Prefill rows selected for logits.
     out_loc: torch.Tensor = field(init=False)
     padded_reqs: list[Request] = field(init=False)
@@ -130,6 +155,8 @@ class Batch:
     emits: list[bool] = field(init=False)
     # Filled by the selected attention backend.
     attn_metadata: AttentionMetadata = field(init=False)
+    state_pool: RecurrentStatePool | None = field(init=False, default=None, repr=False)
+    linear_metadata: LinearMetadata | None = field(init=False, default=None)
 
     @property
     def is_prefill(self) -> bool:

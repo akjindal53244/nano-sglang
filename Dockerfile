@@ -30,7 +30,8 @@ COPY python/ ./python/
 RUN uv venv --python=python${PYTHON_VERSION} /app/.venv \
     && . /app/.venv/bin/activate \
     && uv pip install -e . -c constraints.txt --torch-backend cu128 \
-    && uv pip install torch-c-dlpack-ext==0.1.5
+    && uv pip install torch-c-dlpack-ext==0.1.5 \
+    && uv pip check
 
 # Runtime stage
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS runtime

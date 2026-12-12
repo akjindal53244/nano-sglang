@@ -99,6 +99,30 @@ def test_prepared_batch_owns_its_flattened_inputs_kv_slots_and_sampling_tensors(
     assert batch.sampling_args.greedy_mask.tolist() == [False, True]
 
 
+def test_mixed_batch_keeps_logical_and_rotary_positions_separate(scheduler):
+    """A visual prefix shortens only its own rotary coordinates on the next step."""
+    scheduler.device = torch.device("cpu")
+    scheduler.engine.graph_runner = SimpleNamespace(
+        pad_batch=lambda b: setattr(b, "padded_reqs", b.reqs)
+    )
+    scheduler.engine.attn_backend = SimpleNamespace(prepare_metadata=lambda b: None)
+    coords = torch.tensor([[0, 0, 0, 0], [0, 0, 1, 1], [0, 1, 0, 1]])
+    media = SimpleNamespace(positions=coords, delta=-2)
+    visual = Request(0, [5] * 4, SamplingParams(), table_idx=0, media=media)
+    text = Request(1, [8, 9], SamplingParams(), table_idx=1)
+    batch = Batch([visual, text], "prefill")
+    scheduler._prepare_batch(batch)
+    assert batch.positions.tolist() == [0, 1, 2, 3, 0, 1]
+    assert torch.equal(batch.rotary_positions[:, :4], coords)
+    assert batch.rotary_positions[:, 4:].tolist() == [[0, 1]] * 3
+    visual.advance_after_forward()
+    text.advance_after_forward()
+    decode = Batch([text, visual], "decode")
+    scheduler._prepare_batch(decode)
+    assert decode.positions.tolist() == [2, 4]
+    assert decode.rotary_positions.tolist() == [2, 2]
+
+
 def test_graph_padding_rows_write_only_to_the_dummy_page(scheduler):
     """A decode graph pads its batch with dummy requests, whose KV writes must miss live rows.
 
@@ -141,6 +165,23 @@ def test_chunked_prefill_splits_the_prompt_and_keeps_one_row(scheduler):
     assert intermediate == [True, True, False]
     assert len(set(rows)) == 1
     scheduler._free_request(request)
+    assert_everything_is_released(scheduler)
+
+
+def test_hybrid_prefill_keeps_chunk_boundaries_independent_of_neighbours(scheduler):
+    """Two short prompts share a batch. A long one keeps its own 5 + 1 split."""
+    object.__setattr__(scheduler.config, "attention_backend", "sdpa")
+    object.__setattr__(scheduler.config, "max_extend_tokens", 5)
+    for uid, length in enumerate([2, 1, 6, 2]):
+        scheduler.submit(uid, [uid] * length, SamplingParams(max_tokens=1))
+    for widths, padding in [([2, 1], 0), ([5], 0), ([1], 4), ([2], 0)]:
+        batch = scheduler._prefill_batch()
+        assert [r.num_new_tokens for r in batch.reqs] == widths
+        assert batch.prefill_padding == padding
+        for req in batch.reqs:
+            forward(scheduler, req)
+            if not req.is_prefill_chunk:
+                scheduler._free_request(req)
     assert_everything_is_released(scheduler)
 
 
@@ -342,3 +383,33 @@ def test_stop_tokens_come_from_every_config(tmp_path):
     # A multimodal checkpoint may name its stop token only in the text decoder's config.
     config = SimpleNamespace(eos_token_id=None, text_config=SimpleNamespace(eos_token_id=2))
     assert load_eos_token_ids(str(tmp_path), config) == {2, 151645, 151643}
+
+
+def test_text_token_policy_distinguishes_eos_media_and_padding(scheduler):
+    """An added EOS is usable even when the model has spare logits past the tokenizer."""
+    from nanosgl.engine import BatchSamplingArgs, sample
+    from nanosgl.scheduler import unsupported_text_ids
+
+    hf = SimpleNamespace(text_config=SimpleNamespace(vocab_size=8), image_token_id=3)
+    tokenizer = SimpleNamespace(
+        get_vocab=lambda: {
+            "hello": 0,
+            "there": 1,
+            "<|vision_pad|>": 2,
+            "<image>": 3,
+            "<end>": 5,
+        }
+    )
+    excluded = unsupported_text_ids(hf, tokenizer)
+    assert excluded == {2, 3, 4, 6, 7}
+    scheduler.excluded_ids = frozenset(excluded)
+    for uid, token in enumerate(sorted(excluded)):
+        scheduler.submit(uid, [token], SamplingParams())
+    assert not scheduler.pending
+    assert all("media" in result.error for result in scheduler.rejected)
+    scheduler.submit(99, [5], SamplingParams())
+    assert scheduler.pending[0].input_ids == [5]
+    logits = torch.arange(8).float().view(1, 8)
+    mask = torch.tensor([i in excluded for i in range(8)])
+    assert sample(logits, BatchSamplingArgs(None, excluded=mask)).item() == 5
+    assert logits.argmax().item() == 7  # Parity still sees the raw distribution.

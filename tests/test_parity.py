@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -118,11 +119,32 @@ def test_nonfinite_scores_fail_on_either_side(tmp_path, reference, bad_value, ba
 
 
 def test_greedy_divergence_alone_does_not_fail_identical_scores(tmp_path, reference):
-    """Greedy output is reported, not gated: equal scores pass even if the greedy tokens differ."""
+    """Earlier decoder runs still report greedy output separately from their calibrated limits."""
     candidate = copy.deepcopy(reference)
     candidate["greedy"] = [[9, 9, 9]]
     assert compare(tmp_path, reference, candidate) == 0
     assert parity.metrics(candidate, reference)["greedy_identical"] == 0
+
+
+@pytest.mark.parametrize("field", ["logprobs", "top_logprobs", "top_ids", "greedy", "finish"])
+def test_qwen_exact_comparison_cannot_be_relaxed(tmp_path, reference, field, capsys):
+    """A tiny error, a different low-ranked token or a changed reply all count."""
+    reference["model"] = parity.QWEN_MODELS["qwen3.8-27b"]["model"]
+    candidate = copy.deepcopy(reference)
+    if field == "logprobs":
+        candidate[field][0][-1] -= 1e-6
+        candidate["top_logprobs"][0][-1][0] -= 1e-6
+    elif field == "top_logprobs":
+        candidate[field][0][-1][-1] -= 1e-6
+    elif field == "top_ids":
+        candidate[field][0][-1][-1] = 99
+    elif field == "greedy":
+        candidate[field][0][-1] = 99
+    else:
+        candidate[field][0] = ["stop", 1]
+    assert field in parity.verdict(candidate, reference, "moe")[1]
+    assert compare(tmp_path, reference, candidate) == 1
+    assert "exact saved values" in capsys.readouterr().out
 
 
 def test_maximum_error_includes_mutually_certain_positions(reference):
@@ -307,6 +329,11 @@ def test_reports_that_share_no_top_token_show_no_top5_difference(reference):
     candidate["top_logprobs"] = [[[-0.5, -0.6, -0.7, -0.8, -0.9]] * 4]
     measured = parity.metrics(candidate, reference)  # A 0.000 would read as agreement.
     assert measured["top5_max"] == math.inf and parity.cells(measured)[3] == "inf / inf"
+
+    reference["model"] = candidate["model"] = parity.QWEN_MODELS["qwen3.8-27b"]["model"]
+    measured, failed = parity.verdict(candidate, reference)
+    assert "top_ids" in failed and parity.cells(measured, exact=True)[3] == "No shared tokens"
+    json.dumps(measured, allow_nan=False)
 
 
 def test_top5_difference_skips_tokens_far_below_the_top_one(reference):
@@ -603,7 +630,7 @@ def test_sglang_adapter_reads_prefill_and_decode_scores_from_one_request(monkeyp
 
     monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace(Engine=Engine))
     report = parity.dump_sglang("unused", "float16")
-    count = len(parity.RAW) + 1
+    count = len(parity.prompt_texts(tokenizer))
     assert report["tokenized"] == [prompt] * count and requests[-1] == "shutdown"
     assert requests[0][0] == prompt and requests[0][1]["ignore_eos"] is True
     assert requests[0][2] == {"return_logprob": True, "logprob_start_len": 0, "top_logprobs_num": 5}
@@ -626,12 +653,12 @@ def test_chat_prompts_are_added_only_with_a_template_and_as_plain_id_lists():
 
     tokenizer = SimpleNamespace(chat_template="{{ x }}", apply_chat_template=apply_chat_template)
     texts = parity.prompt_texts(tokenizer)
-    assert len(texts) == len(parity.RAW) + 1 + len(parity.CHAT)
-    assert len(parity.prompt_texts(SimpleNamespace(chat_template=None))) == len(parity.RAW) + 1
+    assert len(texts) == 7
+    assert parity.prompt_texts(SimpleNamespace(chat_template=None)) == texts[:3]
     assert parity.tokenize(tokenizer, texts[-1]) == [7, 8]
     assert calls == [
         (
-            [{"role": "user", "content": parity.CHAT[-1]}],
+            [{"role": "user", "content": "List the planets of the solar system in order."}],
             {"tokenize": True, "add_generation_prompt": True, "return_dict": False},
         )
     ]
@@ -708,7 +735,7 @@ def test_tables_show_each_report_and_demand_that_faults_are_caught(
 def test_run_reuses_a_committed_reference_and_records_every_configuration(
     monkeypatch, repository, reference
 ):
-    """run records every configuration, and the reference too when SGLang is installed."""
+    """The active interpreter runs each Nano case against the saved SGLang report."""
     commands = []
 
     def record(command, **kwargs):
@@ -736,20 +763,13 @@ def test_run_reuses_a_committed_reference_and_records_every_configuration(
         ],
     ]
 
-    python = repository.parents[2] / ".parity/sglang/bin/python"
-    python.parent.mkdir(parents=True)
-    python.touch()  # With the SGLang environment, the reference is recorded again first.
-    commands.clear()
-    parity.run([])
-    sglang = [str(python), script, "dump", "--model", "same-model", "--engine", "sglang"]
-    sglang += ["--out", str(repository / "sglang.json"), "--dtype", "bfloat16"]
-    assert commands[0] == [*sglang, "--revision", "same-revision"] and len(commands) == 4
     with pytest.raises(ValueError, match="Not in MODELS: other"):
         parity.run(["other"])
     (repository / "sglang.json").unlink()
-    python.unlink()
-    with pytest.raises(SystemExit, match="install SGLang"):
+    commands.clear()
+    with pytest.raises(SystemExit, match="dump --engine sglang"):
         parity.run(["toy"])
+    assert not commands
 
 
 def test_run_makes_a_tiny_checkpoint_and_records_its_transformers_reference(
@@ -799,7 +819,7 @@ def test_committed_reports_pass_and_the_published_tables_show_them():
         expected = {model.get("reference", "sglang"), *parity.candidates(model)}
         assert {path.stem for path in (parity.REPORTS / name).glob("*.json")} == expected, name
     folders = {path.name for path in parity.REPORTS.iterdir() if path.is_dir()}
-    assert folders == set(parity.MODELS)
+    assert folders == set(parity.MODELS) | set(parity.QWEN_MODELS) | {"inputs"}
     # Pipeline stages only hand the hidden state on: PP=2 repeats the one-process numbers.
     for name, single in (("qwen3-0.6b", "nanosgl-graphs"), ("qwen3-30b-a3b", "nanosgl")):
         one, two = (
@@ -807,3 +827,448 @@ def test_committed_reports_pass_and_the_published_tables_show_them():
             for stem in (single, "nanosgl-pp2")
         )
         assert all(one[key] == two[key] for key in ("logprobs", "top_logprobs", "greedy")), name
+
+
+def test_published_qwen_summary():
+    """Check every table while leaving its reproduction commands next to it."""
+    tables = parity.qwen_summary().split("\n\n")
+    for name, table in zip(("qwen", "stock", "precision", "modes"), tables, strict=True):
+        folder = parity.ROOT if name in ("qwen", "stock") else parity.REPORTS
+        readme = (folder / "README.md").read_text()
+        assert f"<!-- {name}:start -->\n{table}\n<!-- {name}:end -->" in readme
+
+
+@pytest.mark.parametrize("name", parity.QWEN_MODELS)
+def test_published_qwen_replays(name):
+    """Check each V0 pair on identical checkpoint, target and stop histories."""
+    folder = parity.REPORTS / name
+    reports = {path.stem: json.loads(path.read_text()) for path in folder.glob("*.json")}
+    spec = parity.QWEN_MODELS[name]
+    reference = reports["hf"]
+    assert reference["engine"] == "hf"
+    assert reference["format_version"] == parity.QWEN_FORMAT
+    assert reference["model"] == spec["model"]
+    assert reference["model_commit"] == spec.get("revision")
+    combined = reports["nanosgl-combined"]
+    assert combined["options"]["max_extend_tokens"] == spec["chunk"]
+    assert combined["options"]["cuda_graph_bs"] and combined["options"]["overlap"]
+    pairs = [("hf", "nanosgl"), ("hf", "nanosgl-combined"), ("nanosgl", "nanosgl-combined")]
+    if name == "qwen3.8-27b":
+        # Compare every Nano setting to whole-prompt Transformers. Keep the
+        # chunked Transformers run as an additional diagnostic only.
+        assert reports["hf-512"]["engine"] == "hf"
+        assert reports["hf-512"]["manifest_sha256"] == reference["manifest_sha256"]
+        assert reports["hf-512"]["options"]["chunk"] == 512
+        assert reports["nanosgl-512"]["options"]["max_extend_tokens"] == 512
+        assert reports["nanosgl-2048"]["options"] == {"max_extend_tokens": 2048, "overlap": True}
+        pairs.append(("hf", "nanosgl-2048"))
+        pairs.append(("hf", "nanosgl-512"))
+        pairs.append(("hf-512", "nanosgl-512"))
+        check_default_replays(reports)
+        precise = reports.pop("fp32")
+        assert precise["options"]["fp32_decoder"]
+        gaps = list(parity.precision_gaps(reports["hf-long"], precise))
+        assert [(length, steps) for length, steps, _, _ in gaps] == [(4096, 512), (8192, 512)]
+        check_long_replays(reports, reference, spec["chunk"])
+    assert set(reports) == {stem for pair in pairs for stem in pair}
+    for src, dst in pairs:
+        assert reports[dst]["engine"] == "nanosgl" and reports[dst]["fault"] is None
+        metrics, errors = parity.verdict(reports[dst], reports[src], "dense")
+        if name == "tiny-qwen3-5" or dst in ("nanosgl", "nanosgl-2048"):
+            assert not errors, (src, dst, metrics, errors)
+
+
+def check_default_replays(reports):
+    """The primary comparison uses whole prompts in HF. Score zero belongs to prefill."""
+    native = reports.pop("sglang-default")
+    assert native["settings"] == {}
+    assert native["sglang"] == "0.5.23"
+    defaults, sglang = reports.pop("defaults"), reports.pop("sglang-decode")
+    assert len(defaults["free"]) == 9
+    assert sglang["settings"]["chunked_prefill_size"] == 2048
+    assert defaults["dtype"] == "torch.bfloat16" and not defaults.get("nano_options")
+    whole = reports.pop("nano-8192")
+    assert whole["nano_options"] == {"max_extend_tokens": 8192}
+    with pytest.raises(ValueError, match="unrounded"):
+        parity.default_summary({"hf": whole["hf"], "hf-long": whole["hf-long"]})
+    assert parity.default_summary(defaults)[1] == 0
+    for r in defaults["scoring"]:
+        assert r["top1"] == r["top5_exact"] == r["ranked"]
+    for r in defaults["free"]:
+        assert r["nanosgl"] == r["batched"] == r["hf"]
+        assert r["nanosgl_stop"] == r["batched_stop"] == r["hf_stop"]
+    for key in ("hf", "hf-long"):
+        ref = reports[key]
+        # The candidate changes its prefill budget. The reference must stay identical.
+        assert whole[key]["manifest_sha256"] == ref["manifest_sha256"]
+        assert whole[key]["nanosgl"] == whole[key]["hf"] == defaults[key]["hf"]
+        rows = parity.continuation_scores(ref, defaults[key], sglang[key])
+        for scores in rows:
+            assert all(hf == nano for hf, nano, _ in scores)
+    # The former dense mask gave -0.895382 at step 377. The reference is the
+    # unmodified whole-prompt forward. Both 2K and 8K budgets must reproduce it.
+    assert defaults["hf-long"]["hf"][1][377] == -2.416034
+    assert defaults["hf-long"]["nanosgl"] == defaults["hf-long"]["hf"]
+
+
+def test_default_scores_before_rounding():
+    """The first continuation token belongs to prefill. Keep errors below six decimals."""
+    hf = [-1.0] * 4
+    nano = [-1.0, -1.5, -1.0, -1.0000001]
+    top = [row(3, score) for score in hf]
+    stats = parity.score_differences(hf, nano, top, top, 2)
+    assert stats["prefill_max"] == 0.5
+    assert stats["decode_max"] == pytest.approx(1e-7)
+    assert stats["top1"] == stats["ranked"] == stats["top5_exact"] == 4
+    other = copy.deepcopy(top)
+    other[0][1][-1] -= 1e-7
+    stats = parity.score_differences(hf, hf, top, other, 2)
+    assert stats["top5_exact"] == 3
+    assert stats["top5_max"] == pytest.approx(1e-7)
+    with pytest.raises(ValueError, match="Nonfinite"):
+        parity.score_differences(hf, [math.nan] * 4, top, top, 2)
+
+
+def test_hybrid_smoke_compares_single_and_batched_logits(monkeypatch):
+    """A batched request can keep its argmax even when a different token's logit changes."""
+    import smoke
+    import torch
+
+    def run(_, prompts, settings):
+        return (
+            [{"token_ids": [token]} for token in settings],
+            {(uid, 0): torch.tensor(row) for uid, row in enumerate(prompts)},
+            len(prompts),
+        )
+
+    monkeypatch.setattr(smoke, "generate_recording_logits", run)
+    monkeypatch.setattr(smoke, "check_idle", lambda scheduler: None)
+    llm = SimpleNamespace(scheduler=None)
+    prompts, settings = [[1.0, 0.0], [0.0, 1.0]], [0, 1]
+    batch = run(llm, prompts, settings)
+    smoke.check_batch_invariance(llm, prompts, settings, batch)
+    batch[1][1, 0][0] += 1e-7
+    smoke.assert_same_distribution(run(llm, prompts, settings), batch)  # Historical radix check.
+    with pytest.raises(AssertionError, match="uid=1"):
+        smoke.check_batch_invariance(llm, prompts, settings, batch)
+
+
+def test_default_scores_reject_unaligned_replays():
+    """Never publish a rounded score that contradicts the original measurement."""
+    folder = parity.REPORTS / "qwen3.8-27b"
+    defaults = json.loads((folder / "defaults.json").read_text())
+    assert parity.default_summary(defaults)[1] == 0
+    defaults["hf"]["nanosgl"][0][0] = -100
+    with pytest.raises(ValueError, match="maxima"):
+        parity.default_summary(defaults)
+    defaults["hf"]["nanosgl"][0][0] = defaults["hf"]["hf"][0][0]
+    defaults["hf-long"]["nanosgl"][1][377] = -0.895382  # Original 2K regression.
+    defaults["scoring"][-1].update(decode_max=1.520652, nonzero=[1.520652])
+    assert parity.default_summary(defaults)[1] == pytest.approx(1.520652)
+    defaults["hf"]["nanosgl"][0].pop()
+    with pytest.raises(ValueError, match="Incomplete"):
+        parity.default_summary(defaults)
+    defaults["hf"]["manifest_sha256"] = "unrelated"
+    with pytest.raises(ValueError, match="histories"):
+        parity.default_summary(defaults)
+
+
+def test_default_summary_restores_zero_errors_and_reports_disjoint_predictions():
+    """Half zeros and half errors of two have median one, even in a sparse report."""
+    folder = parity.REPORTS / "qwen3.8-27b"
+    defaults = json.loads((folder / "defaults.json").read_text())
+    stats = defaults["scoring"][-1]
+    n = stats["prefill"] + stats["decode"]
+    stats.update(prefill_max=2.0, nonzero=[2.0] * (n // 2), top5_shared=0, top5_exact=0, top1=0)
+    lines, _ = parity.default_summary(defaults)
+    assert "| Median absolute log-prob error | 0 | 0 | 1 | 0 |" in lines
+    assert any("No shared tokens" in line for line in lines)
+
+
+def test_sglang_native_comparison_stops_at_first_changed_token():
+    """A rejoined suffix still has a different history. Ignore its scores."""
+    folder = parity.REPORTS / "qwen3.8-27b"
+
+    def read(key):
+        return json.loads((folder / f"{key}.json").read_text())
+
+    hf, nano, sg = read("hf"), read("nanosgl-2048"), read("sglang-default")
+    before = list(parity.native_metrics(hf, nano, sg["hf"]))
+    assert [row[0] for row in before] == [30, 31, 31, 16, 31, 31, 31]
+    sg["hf"]["rows"][3]["scores"][-1] = -100
+    assert list(parity.native_metrics(hf, nano, sg["hf"])) == before
+    sg["hf"]["rows"][3]["scores"][len(hf["prompts"][3])] = -100
+    assert list(parity.native_metrics(hf, nano, sg["hf"])) != before
+    with pytest.raises(ValueError, match="engine defaults"):
+        parity.native_summary(read("sglang-decode"), read)
+    sg["hf"]["reference_manifest_sha256"] = "different"
+    with pytest.raises(ValueError, match="SGLang reference"):
+        list(parity.native_metrics(hf, nano, sg["hf"]))
+
+
+def check_long_replays(reports, reference, chunk):
+    """Require exact SDPA parity, while FA2 remains a measured experiment."""
+    # Keep the original target IDs for the default, SGLang and FP32 comparisons.
+    original = reports.pop("hf-long")
+    assert original["options"]["chunk"] == chunk
+    hf = reports.pop("hf-long-whole")
+    assert hf["prompts"] == original["prompts"] and "chunk" not in hf["options"]
+    assert hf["engine"] == "hf" and hf["long"]
+    assert hf["model_commit"] == reference["model_commit"]
+    assert hf["checkpoint_sha256"] == reference["checkpoint_sha256"]
+    for name in ("nanosgl-long", "nanosgl-long-graphs"):
+        run = reports.pop(name)
+        assert run["engine"] == "nanosgl" and run["fault"] is None and run["long"]
+        options = run["options"]
+        assert options["overlap"] and options["max_extend_tokens"] == chunk
+        assert bool(options.get("cuda_graph_bs")) == name.endswith("-graphs")
+        metrics, errors = parity.verdict(run, hf, "dense")
+        if name == "nanosgl-long":
+            assert not errors, (metrics, errors)
+        for a, b, ids in zip(run["logprobs"], hf["logprobs"], hf["prompts"], strict=True):
+            assert a[: len(ids)] == b[: len(ids)]
+
+
+def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):
+    """An offline BF16 fixture must reload, tokenize, and preserve state at every seam."""
+    import inspect
+
+    import torch
+    from make_tiny_checkpoints import make_qwen3_5
+    from safetensors import safe_open
+    from safetensors.torch import load_file
+    from transformers import AutoTokenizer, GenerationConfig, Qwen3_5ForConditionalGeneration
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
+
+    # Use HF's CPU reference even in environments that also have FLA installed.
+    for name in (
+        "causal_conv1d_fn",
+        "causal_conv1d_update",
+        "torch_chunk_gated_delta_rule",
+        "torch_recurrent_gated_delta_rule",
+    ):
+        monkeypatch.setattr(hf, name, inspect.unwrap(getattr(hf, name)))
+    make_qwen3_5(tmp_path)
+    with safe_open(tmp_path / "model.safetensors", framework="pt") as weights:
+        assert any(key.startswith("model.visual.") for key in weights.keys())
+        assert all(weights.get_slice(key).get_dtype() == "BF16" for key in weights.keys())
+        first = "model.language_model.layers.0."
+        assert weights.get_tensor(first + "linear_attn.A_log").shape == (12,)
+        assert weights.get_tensor(first + "input_layernorm.weight").count_nonzero()
+    tokenizer = AutoTokenizer.from_pretrained(tmp_path)
+    assert len(tokenizer) == 512
+    prompts = parity.prompt_texts(tokenizer)
+    assert tokenizer.decode(tokenizer.encode(prompts[0])) == prompts[0]
+    published = json.loads((parity.REPORTS / "tiny-qwen3-5/hf.json").read_text())
+    for prompt, expected in zip(prompts, published["prompts"], strict=True):
+        ids = parity.tokenize(tokenizer, prompt)
+        assert ids == expected
+        assert 0 < len(ids) <= 4096 - parity.STOP_BUDGET
+        assert all(0 <= token <= 500 for token in ids)
+    # Loading via the meta device while conftest replaces torch.tensor can leave
+    # non-persistent RoPE buffers uninitialized. Build directly on the CPU here.
+    config = hf.Qwen3_5Config.from_pretrained(tmp_path)
+    model = Qwen3_5ForConditionalGeneration(config).eval()
+    model.load_state_dict(load_file(tmp_path / "model.safetensors"))
+    expected_freq = 1.0 / 10_000_000 ** (torch.arange(0, 16, 2).float() / 16)
+    torch.testing.assert_close(model.model.language_model.rotary_emb.inv_freq, expected_freq)
+    assert GenerationConfig.from_pretrained(tmp_path).eos_token_id == [3, 2]
+    with torch.inference_mode():
+        ids = torch.arange(20, 62)[None]
+        expected = model(ids, use_cache=False).logits
+        cache, chunks = None, []
+        for chunk in ids.split([5, 17, 19, 1], dim=1):
+            output = model(chunk, past_key_values=cache, use_cache=True)
+            cache = output.past_key_values
+            chunks.append(output.logits)
+        torch.testing.assert_close(torch.cat(chunks, dim=1), expected, atol=1e-5, rtol=1e-5)
+
+        # A five-token prompt and three fixed targets exercise four input
+        # scores, one final prefill score and exactly two cached decode scores.
+        monkeypatch.setattr(parity, "SCORE_TILE", 2)
+        monkeypatch.setattr(parity, "MAX_NEW_TOKENS", 3)
+        monkeypatch.setattr(parity, "QWEN_STOP_BUDGET", 3)
+        prompt = ids[0, :5].tolist()
+        excluded = parity.qwen_sampling_mask(model, tokenizer)
+        row = parity.qwen_trace(model, prompt, excluded, [3, 2], unlikely=True)
+        assert row["continuations"][-1] not in row["top_ids"][-1]
+        sequence = torch.tensor(prompt + row["continuations"])
+        logits = model(sequence[None, :-1], use_cache=False).logits[0]
+        expected = logits.log_softmax(-1).gather(1, sequence[1:, None])[:, 0]
+        torch.testing.assert_close(torch.tensor(row["logprobs"]), expected, atol=1e-5, rtol=1e-5)
+
+    report = {key: [value] for key, value in row.items()}
+    report.update(
+        format_version=parity.QWEN_FORMAT,
+        engine="hf",
+        model="tiny",
+        model_commit=None,
+        dtype="bfloat16",
+        prompts=[prompt],
+        tokenized=[prompt],
+        score_domain="raw_checkpoint",
+        checkpoint_sha256=parity.checkpoint_digest(tmp_path),
+        stop_histories=[row["natural"]],
+        stop_budget=parity.QWEN_STOP_BUDGET,
+    )
+    report["manifest_sha256"] = parity.replay_digest(report)
+    parity.validate_report(report)
+    changed = copy.deepcopy(report)
+    changed["prompts"][0][0] += 1
+    with pytest.raises(ValueError, match="replay manifest"):
+        parity.validate_report(changed)
+    changed = copy.deepcopy(report)
+    changed["greedy"][0].pop()
+    with pytest.raises(ValueError, match="Incomplete cached continuation"):
+        parity.validate_report(changed)
+    changed = dict(report, long=True, stop_budget=parity.LONG_TARGETS)
+    changed["manifest_sha256"] = parity.replay_digest(changed)
+    with pytest.raises(ValueError, match="4K and 8K"):
+        parity.validate_report(changed)
+    changed = copy.deepcopy(report)
+    changed["checkpoint_sha256"] = "another-checkpoint"
+    changed["manifest_sha256"] = parity.replay_digest(changed)
+    with pytest.raises(ValueError, match="Different manifest"):
+        parity.metrics(changed, report)
+
+
+def test_long_prompts_end_with_a_question_about_the_start():
+    """Each question counts toward the budget, including its three padding markers."""
+    for length, item in [(4096, 5), (8192, 17)]:
+        text = parity.long_text(length)
+        assert f"Item {item} has code {item * 7919 % 10007}." in text[:512]
+        assert " X X X\nQuestion:" in text
+        assert text.endswith(f"item {item}?\nAnswer: The code is")
+    with pytest.raises(ValueError, match="tokenizer"):
+        parity.long_prompts(SimpleNamespace(encode=list))
+
+
+@pytest.mark.skipif(not os.getenv("NANOSGL_QWEN_PATH"), reason="requires local Qwen3.8 tokenizer")
+def test_published_qwen_text_inputs():
+    """Both the raw files and the rendered chats must recover every original prompt ID."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        os.environ["NANOSGL_QWEN_PATH"], local_files_only=True
+    )
+    prompts = parity.prompt_texts(tokenizer)
+    standard = [parity.tokenize(tokenizer, p) for p in prompts]
+    chats = json.loads((parity.TEXT_INPUTS / "chats.json").read_text())
+    assert [tokenizer.encode(c["rendered"]) for c in chats] == standard[3:]
+    long = [tokenizer.encode(p) for p in parity.long_prompts(tokenizer)]
+    folder = parity.REPORTS / "qwen3.8-27b"
+    for name, expected in [("hf", standard), ("hf-512", standard), ("hf-long", long)]:
+        report = json.loads((folder / f"{name}.json").read_text())
+        assert expected == report["tokenized"] == report["prompts"]
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_qwen_rejects_invalid_logits_outside_the_scored_tokens(bad):
+    """A hidden nonfinite tail token fails even if its own target was never requested."""
+    import torch
+
+    with pytest.raises(ValueError, match="Nonfinite raw logits"):
+        parity.raw_scores(torch.tensor([[2.0, 0.0, -3.0, -5.0, -10.0, bad]]))
+
+
+def test_qwen_fault_hooks_are_scoped_and_have_to_run(tmp_path, monkeypatch):
+    """Each mutation changes just its intended operation and expires with the context."""
+    import torch
+    from make_tiny_checkpoints import make_qwen3_5
+    from nanosgl.config import Config
+    from nanosgl.model import GemmaRMSNorm, RotaryEmbedding
+
+    make_qwen3_5(tmp_path)
+    config = Config(str(tmp_path), cuda_graph_bs=[])
+    model = torch.nn.Identity()
+    model.rope = RotaryEmbedding(config.model_config, 5)
+    pool = SimpleNamespace(conv=torch.ones(3, 4, 5, 3))
+    engine = SimpleNamespace(
+        config=config, device="cpu", max_seq_len=5, model=model, state_pool=pool
+    )
+
+    gate = torch.full((2, 6, 64), 2.0)
+    original = gate.sigmoid()
+    with parity.qwen_fault(engine, "silu-gate"):
+        assert torch.equal(gate.sigmoid(), torch.nn.functional.silu(gate))
+        assert torch.equal(gate[0].sigmoid(), original[0])
+    assert torch.equal(gate.sigmoid(), original)
+    norm = GemmaRMSNorm(64, 1e-6)
+    norm.weight.data.zero_()
+    with parity.qwen_fault(engine, "no-gemma-offset"):
+        assert not norm(gate).count_nonzero()
+    assert norm(gate).count_nonzero() == gate.numel()
+
+    def width(rope, *args):
+        """Observe only the table passed to the CUDA call."""
+        return rope.cos_sin_cache.shape[1]
+
+    monkeypatch.setattr(RotaryEmbedding, "forward", width)
+    with parity.qwen_fault(engine, "full-rope"):
+        assert model.rope.forward(None, None, None) == 64
+    assert model.rope.forward(None, None, None) == 16
+    metadata = SimpleNamespace(slots=torch.tensor([2, 0, -1]))
+    batch = SimpleNamespace(size=2, linear_metadata=metadata, is_decode=True)
+    with parity.qwen_fault(engine, "reset-conv"):
+        model(batch)
+    assert pool.conv[:, [1, 3]].eq(1).all() and pool.conv[:, [0, 2]].eq(0).all()
+    pool.conv.fill_(1)
+    model(batch)
+    assert pool.conv.eq(1).all()
+    with pytest.raises(ValueError, match="never executed"):
+        with parity.qwen_fault(engine, "reset-conv"):
+            pass
+
+
+def test_qwen_run_stages_pinned_and_local_inputs_and_requires_numeric_faults(
+    tmp_path, monkeypatch, reference
+):
+    """Run staged commands offline and prove a labelled yet undetected fault fails the run."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(parity, "ROOT", tmp_path)
+    monkeypatch.setattr(parity, "MAX_NEW_TOKENS", 3)
+    reference["continuations"][0][-1] = 100
+    reference["logprobs"][0][-1] = -25
+    reference.update(
+        engine="hf",
+        format_version=parity.QWEN_FORMAT,
+        checkpoint_sha256="checkpoint",
+        stop_histories=reference["natural"],
+        stop_budget=parity.QWEN_STOP_BUDGET,
+        score_domain="raw_checkpoint",
+    )
+    reference["manifest_sha256"] = parity.replay_digest(reference)
+    commands = []
+    perturb = True
+
+    def record(command, **kwargs):
+        """Simulate each engine and change only the unlikely token's log-probability."""
+        assert kwargs["check"]
+        args = list(map(str, command))
+        commands.append(args)
+        if "--qwen3-5" in args:
+            return
+        output = Path(args[args.index("--out") + 1])
+        assert output.parent.parent == tmp_path / ".parity"
+        report = copy.deepcopy(reference)
+        report["engine"] = args[args.index("--engine") + 1]
+        if "--fault" in args:
+            report["fault"] = args[-3]
+            if perturb:
+                report["logprobs"][0][-1] -= 1.0
+        output.write_text(json.dumps(report))
+
+    monkeypatch.setattr(parity.subprocess, "run", record)
+    assert parity.run(["tiny-qwen3-5"], faults=True) == 0
+    assert commands[0][-1] == "--qwen3-5"
+    assert sum("--fault" in command for command in commands) == len(parity.QWEN_FAULTS)
+    for args in commands:
+        if "--fault" in args:
+            assert json.loads(args[args.index("--options") + 1]) == {
+                "max_extend_tokens": max(map(len, reference["prompts"]))
+            }
+    perturb = False
+    commands.clear()
+    assert parity.run(["qwen3.8-27b"], faults=True) == 1
+    assert commands[0][-2:] == ["--revision", parity.QWEN_MODELS["qwen3.8-27b"]["revision"]]
+    assert not (tmp_path / "docs").exists()

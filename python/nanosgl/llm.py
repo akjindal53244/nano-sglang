@@ -5,8 +5,9 @@ from __future__ import annotations
 import torch
 from nanosgl.config import Config
 from nanosgl.core import SamplingParams
+from nanosgl.media import MediaPrompt, PromptEncoder
 from nanosgl.scheduler import Scheduler
-from nanosgl.utils import load_tokenizer
+from nanosgl.utils import download_hf_weight, load_tokenizer
 
 
 class LLM:
@@ -17,12 +18,26 @@ class LLM:
 
     def __init__(self, model_path: str, dtype: torch.dtype = torch.bfloat16, **kwargs):
         """Load the tokenizer and the engine. Other keyword arguments are Config fields."""
+        model_path = download_hf_weight(model_path)
         self.tokenizer = load_tokenizer(model_path)
-        self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs))
+        self.encoder = PromptEncoder(model_path, self.tokenizer)
+        self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs), self.tokenizer)
+
+    def chat(
+        self,
+        conversations: list[list[dict]],
+        sampling_params: list[SamplingParams] | SamplingParams,
+        **template_options,
+    ) -> list[dict]:
+        """Render chats with optional image and video blocks, then generate in a batch."""
+        if self.scheduler is None:
+            raise RuntimeError("LLM is closed")
+        prompts = [self.encoder.encode(chat, **template_options) for chat in conversations]
+        return self._generate(prompts, sampling_params)
 
     def generate(
         self,
-        prompts: list[str] | list[list[int]],
+        prompts: list[str | list[int] | MediaPrompt],
         sampling_params: list[SamplingParams] | SamplingParams,
     ) -> list[dict]:
         """Generate for every prompt at once: one {"text", "token_ids"} dict per prompt.
@@ -32,14 +47,27 @@ class LLM:
         """
         if self.scheduler is None:
             raise RuntimeError("LLM is closed")
+        # chat() already validated the processor output. Here the caller
+        # can also supply a MediaPrompt built or modified by hand.
+        prepared = []
+        for prompt in prompts:
+            if isinstance(prompt, MediaPrompt):
+                prompt.validate(self.scheduler.config.hf_config)
+            elif isinstance(prompt, str):
+                prompt = self.tokenizer.encode(prompt)
+            else:
+                prompt = list(prompt)
+            prepared.append(prompt)
+        return self._generate(prepared, sampling_params)
+
+    def _generate(self, prompts, sampling_params):
+        """Submit only after every prompt has been prepared successfully."""
         if not self.scheduler.idle:  # An interrupted call left requests numbered like ours.
             raise RuntimeError("An earlier generate() did not finish; create a new LLM")
         if isinstance(sampling_params, SamplingParams):
             sampling_params = [sampling_params] * len(prompts)
         if len(sampling_params) != len(prompts):
             raise ValueError("Provide exactly one SamplingParams per prompt")
-        # Tokenize every prompt first: one that fails must not leave the others queued.
-        prompts = [self.tokenizer.encode(p) if isinstance(p, str) else list(p) for p in prompts]
         for uid, (ids, params) in enumerate(zip(prompts, sampling_params)):
             self.scheduler.submit(uid, ids, params)
         outputs, errors = [[] for _ in prompts], []

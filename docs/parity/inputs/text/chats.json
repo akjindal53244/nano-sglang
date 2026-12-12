@@ -1,0 +1,38 @@
+[
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "What is 2+2? Answer briefly."
+      }
+    ],
+    "rendered": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWhat is 2+2? Answer briefly.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Explain KV caching in one sentence."
+      }
+    ],
+    "rendered": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nExplain KV caching in one sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Write a haiku about GPUs."
+      }
+    ],
+    "rendered": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nWrite a haiku about GPUs.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+    "messages": [
+      {
+        "role": "user",
+        "content": "List the planets of the solar system in order."
+      }
+    ],
+    "rendered": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nList the planets of the solar system in order.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  }
+]

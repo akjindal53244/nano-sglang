@@ -1,4 +1,4 @@
-"""Engine decisions on a CPU: memory sizing, graph sizes, sampling, and the attention glue."""
+"""Engine decisions, memory sizing, graph sizes, sampling, and the attention glue."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,11 +13,14 @@ from nanosgl.engine import (
     GraphRunner,
     largest_prefill,
     page_table_width,
+    prepare_linear_metadata,
     prepare_sampling_args,
     resolve_engine_config,
     sample,
+    warmup_slots,
 )
 from nanosgl.kvcache import KVCacheManager
+from nanosgl.media import MAX_PATCHES
 from nanosgl.scheduler import Scheduler
 
 
@@ -108,6 +111,46 @@ def test_warmup_covers_the_largest_batch_the_scheduler_can_form(max_running_req,
     assert largest_prefill(config) == expected
 
 
+@pytest.mark.parametrize(
+    "pages,page_size,rows,budget,expected",
+    [
+        (512, 1, 256, 8192, [2] * 256),  # 512-token pool, even with an 8K prefill budget.
+        (2, 1, 256, 8192, [1, 1]),  # Fewer slots than request rows.
+        (2, 16, 256, 8192, [16, 16]),  # Two whole pages, one per request.
+        (5, 16, 3, 8192, [32, 32, 16]),  # The extra pages can extend only two prompts.
+        (512, 16, 3, 17, [6, 6, 5]),  # The prefill budget can still be the tighter limit.
+    ],
+)
+def test_warmup_fits_the_fixed_kv_pool(pages, page_size, rows, budget, expected):
+    """A page override bounds temporary KV before the permanent pool is allocated."""
+    config = config_with_context(
+        512,
+        num_page_override=pages,
+        page_size=page_size,
+        max_running_req=rows,
+        max_extend_tokens=budget,
+    )
+    lengths = largest_prefill(config)
+    assert lengths == expected
+    slots = warmup_slots(config, lengths)
+    assert len(set(slots)) == sum(lengths)
+    assert max(slots) < pages * page_size
+
+
+@pytest.mark.parametrize("pages", [None, 3])
+def test_whole_page_attention_reads_the_slots_written_by_warmup(pages):
+    """The first two prompts leave unused space before the next physical page."""
+    config = config_with_context(
+        64,
+        num_page_override=pages,
+        page_size=16,
+        attention_backend="trtllm",
+        max_running_req=3,
+        max_extend_tokens=5,
+    )
+    assert warmup_slots(config, largest_prefill(config)) == [0, 1, 16, 17, 32]
+
+
 @pytest.mark.parametrize("page_size,context", [(64, 990), (64, 32), (256, 2000), (16, 990), (1, 7)])
 def test_the_longest_request_fits_its_page_table_row(page_size, context):
     """Allocating the longest request stays inside its page-table row.
@@ -141,6 +184,79 @@ def test_automatic_kv_sizing_shares_device_memory_once(ranks_per_gpu):
     remaining = current_free - pages * page_bytes * ranks_per_gpu
     reserved = (1 - config.memory_ratio) * initial_free + activations * ranks_per_gpu
     assert 0 <= remaining - reserved < page_bytes * ranks_per_gpu
+
+
+@pytest.mark.parametrize(
+    "tp,pp,ranks_per_gpu,text_peak",
+    [
+        (1, 1, 1, 8 << 20),  # One large image needs more space than text.
+        (1, 1, 1, 64 << 20),  # Decoder scratch covers vision, but features still live.
+        (2, 1, 2, 8 << 20),  # Two complete vision towers share the device.
+        (1, 2, 2, 8 << 20),  # Only the first pipeline stage owns the tower.
+    ],
+)
+def test_automatic_kv_sizing_keeps_space_for_vision(monkeypatch, tp, pp, ranks_per_gpu, text_peak):
+    """Each visual forward is serial. All merged features can coexist with the decoder."""
+    config = config_with_context(
+        4096,
+        tp_info=DistributedInfo(0, tp),
+        pp_info=DistributedInfo(0, pp),
+        memory_ratio=1.0,
+        max_extend_tokens=64,
+        max_running_req=3,
+    )
+    model = config.model_config
+    model.head_dim, model.num_kv_heads, model.num_layers = 64, 2, 4
+    model.vision_config = SimpleNamespace(
+        in_channels=3, temporal_patch_size=2, patch_size=4, spatial_merge_size=2
+    )
+    features = torch.empty(MAX_PATCHES // 4, 256, dtype=config.dtype)
+    visual = Mock(return_value=SimpleNamespace(pooler_output=features))
+    engine = object.__new__(Engine)
+    engine.model = SimpleNamespace(model=SimpleNamespace(visual=visual))
+    engine.device, engine.cpu_group = torch.device("cpu"), None
+    engine.ranks_per_gpu = ranks_per_gpu
+    free, before, peak = 256 << 20, 128 << 20, 48 << 20
+    engine._sync_get_memory = lambda: free
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: before)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: before + peak)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+
+    pages = engine._determine_num_pages(free, text_peak, config)
+    visual.assert_called_once()
+    pixels = visual.call_args.args[0]
+    assert pixels.shape == (MAX_PATCHES, 3 * 2 * 4**2) and pixels.dtype == config.dtype
+    assert visual.call_args.kwargs["grid_thw"].tolist() == [[1, 64, 128]]
+    embeddings = 64 * 256 * config.dtype.itemsize
+    per_tower = max(peak + embeddings, text_peak) + 3 * features.nbytes
+    # A PP stage without a vision tower needs only its decoder activations.
+    reserved = tp * per_tower + (pp - 1) * text_peak
+    page_bytes = 2 * (4 // pp) * (2 // tp) * 64 * config.dtype.itemsize
+    assert pages == (free - reserved) // (page_bytes * ranks_per_gpu)
+
+
+def test_later_pipeline_stages_use_first_stages_vision_budget():
+    """No encoder on stage one, but its KV capacity must match stage zero."""
+    config = Config("unused", pp_info=DistributedInfo(1, 2))
+    engine = object.__new__(Engine)
+    engine.model = SimpleNamespace(model=SimpleNamespace(visual=None))
+    engine.ranks_per_gpu = 1
+    engine._max_over_ranks = Mock(return_value=128 << 20)
+    assert engine._measure_vision_memory(config, 1 << 20) == 128 << 20
+    engine._max_over_ranks.assert_called_once_with(0)
+
+
+def test_fixed_kv_pool_skips_vision_profiling():
+    """A page override should not allocate a full-size image during startup."""
+    config = config_with_context(4096, num_page_override=64)
+    model = config.model_config
+    model.head_dim, model.num_kv_heads, model.num_layers = 64, 2, 4
+    model.vision_config = object()
+    engine = object.__new__(Engine)
+    engine._measure_vision_memory = Mock()
+    assert engine._determine_num_pages(0, 0, config) == 64
+    engine._measure_vision_memory.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -334,3 +450,150 @@ def test_graph_page_table_keeps_a_partial_final_page():
     backend.page_size, backend.capture = 64, None
     backend.init_capture_graph(max_seq_len=32, bs_list=[1, 4])
     assert backend.capture.page_table.shape == (4, 1)
+
+
+@pytest.mark.parametrize("precise", [False, True])
+def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage(precise):
+    """Two full layers on stage one determine page capacity even for a linear-only stage."""
+    config = Config(
+        "unused",
+        pp_info=DistributedInfo(0, 2),
+        memory_ratio=1.0,
+        max_extend_tokens=512,
+        fp32_decoder=precise,
+    )
+    layers = ("linear_attention",) * 4 + ("full_attention",) * 2
+    model = SimpleNamespace(
+        head_dim=256,
+        num_kv_heads=4,
+        num_qo_heads=24,
+        num_layers=6,
+        layer_types=layers,
+        max_position=2048,
+    )
+    object.__setattr__(config, "model_config", model)
+    engine = object.__new__(Engine)
+    engine.ranks_per_gpu = 1
+    engine._sync_get_memory = lambda: 1 << 30
+    width = 4 if precise else 2
+    scratch = 2048 * ((2 * 24 + 4) * 256 * width + 512 * (1 + width))
+    assert engine._determine_num_pages(2 << 30, 0, config) == ((1 << 30) - scratch) // (
+        2 * 2 * 4 * 256 * width
+    )
+
+
+def test_chunk_and_decode_capture_freeze_slot_ownership():
+    """A continuing prompt and a new owner of a dirty row can share the same prefill."""
+    pool = SimpleNamespace(conv=torch.empty(0))
+    params = SamplingParams(max_tokens=4)
+    a = Request(1, [5, 6, 7, 8, 9], params, table_idx=2, cached_len=3)
+    b = Request(2, [5, 6, 7], params, table_idx=0)
+    batch = Batch([a, b], "prefill")
+    batch.padded_reqs = batch.reqs
+    prepare_linear_metadata(batch, pool)
+    a.advance_after_forward()
+    b.advance_after_forward()
+    assert batch.state_pool is pool
+    assert batch.linear_metadata.prefill == [(2, slice(0, 2), True), (0, slice(2, 5), False)]
+
+    # Replay a one-row batch over four formerly active rows.
+    decode = Batch([a], "decode")
+    decode.padded_reqs = [a] + [Request(-1, [0], params, table_idx=4)] * 3
+    prepare_linear_metadata(decode, pool)
+    runner = object.__new__(GraphRunner)
+    runner.state_slots = torch.arange(4, dtype=torch.int32)
+    for name in ("input_ids", "positions", "out_loc"):
+        setattr(runner, name, torch.zeros(4))
+        setattr(decode, name, torch.ones(4))
+    runner.attn_backend = Mock()
+    runner.graph_map = {4: Mock()}
+    runner.logits = None
+    decode.positions[0] = 10
+    decode.rotary_positions = torch.tensor([7, 1, 1, 1])
+    runner.replay(decode)
+    assert runner.state_slots.tolist() == [2, -1, -1, -1]
+    assert runner.positions.tolist() == [7, 1, 1, 1]
+    assert decode.positions[0] == 10  # KV still counts all visual tokens.
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch, dtype):
+    """After two cached tokens, query 2 sees tokens 0..2. A second prompt starts at zero."""
+    from nanosgl.attention import SDPABackend
+
+    monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, 1))
+    shape = SimpleNamespace(head_dim=2, num_qo_heads=2, num_kv_heads=1)
+    # Zero keys make attention a uniform mean. Physical slots hold values in reverse order.
+    values = torch.tensor([4, 3, 2, 1], dtype=dtype).view(1, 2, 2, 1, 1).expand(-1, -1, -1, -1, 2)
+    cache = SimpleNamespace(k=torch.zeros_like(values), v=values, store_kv=Mock())
+    table = torch.tensor([[3, 2, 1, 0], [4, 5, -1, -1]])
+    backend = SDPABackend(shape, cache, table)
+    a = Request(1, [1, 2, 3, 4], SamplingParams(), table_idx=0, cached_len=2)
+    b = Request(2, [8, 6], SamplingParams(), table_idx=1)
+    batch = Batch([a, b], "prefill")
+    batch.out_loc = torch.tensor([1, 0, 4, 5])
+    backend.prepare_metadata(batch)
+    batch.positions = torch.tensor([2, 3, 0, 1])
+    q, k = torch.zeros(4, 2, 2, dtype=dtype), torch.zeros(4, 2, dtype=dtype)
+    v = torch.tensor([3, 4, 8, 6], dtype=dtype)[:, None].expand(4, 2)
+    result = backend.forward(q, k, v, 0, batch)
+    expected = torch.tensor([2.0, 2.5, 8.0, 7.0], dtype=dtype)[:, None, None].expand_as(result)
+    torch.testing.assert_close(result, expected)
+
+    # A one-token continuation sees every key, even if the table row has
+    # already been reassigned on the scheduler stream.
+    a.cached_len = 3
+    decode = Batch([a], "decode")
+    decode.out_loc = torch.tensor([0])
+    backend.prepare_metadata(decode)
+    table.fill_(-1)
+    result = backend.forward(q[:1], k[:1], v[1:2], 0, decode)
+    torch.testing.assert_close(result, torch.full_like(result, 2.5))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("length,padding", [(2048, 0), (17, 0), (61, 1987), (1, 2047)])
+def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length, padding):
+    """Compare a full second chunk to whole-prompt FlashAttention and a short tail to masked SDPA."""
+    from nanosgl.attention import SDPABackend
+    from torch.nn import functional as F
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    if (
+        not torch.backends.cuda.is_flash_attention_available()
+        or torch.cuda.get_device_capability()[0] < 8
+    ):
+        pytest.skip("BF16 FlashAttention required")
+    monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, 1))
+    shape = SimpleNamespace(head_dim=256, num_qo_heads=24, num_kv_heads=4)
+    total = 2048 + length
+    q = torch.randn(total, 24, 256, device="cuda", dtype=torch.bfloat16)
+    k, v = torch.randn(2, total, 4, 256, device="cuda", dtype=torch.bfloat16)
+    # The cache already contains the prefix and the current KV rows.
+    cache = SimpleNamespace(k=k[None, :, None], v=v[None, :, None], store_kv=Mock())
+    slots = torch.arange(total, device="cuda")
+    backend = SDPABackend(shape, cache, slots[None])
+    req = Request(1, [0] * total, SamplingParams(), table_idx=0, cached_len=2048)
+    batch = Batch([req], "prefill")
+    batch.positions = batch.out_loc = slots[2048:]
+    batch.prefill_padding = padding
+    backend.prepare_metadata(batch)
+
+    query, keys, values = (x[None].transpose(1, 2) for x in (q, k, v))
+    # On small GPU partitions even one query block per head fills the device.
+    if length + padding == 2048 or shape.num_qo_heads >= backend.min_flash_blocks:
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            expected = F.scaled_dot_product_attention(
+                query, keys, values, is_causal=True, enable_gqa=True
+            )[:, :, 2048:]
+    else:
+        # A short query can split KV across blocks, changing BF16 reduction order.
+        expected = F.scaled_dot_product_attention(
+            query[:, :, 2048:],
+            keys.repeat_interleave(6, 1),
+            values.repeat_interleave(6, 1),
+            attn_mask=slots <= slots[2048:, None],
+        )
+    # Leave Nano on automatic dispatch so a mask that changes kernels is visible.
+    actual = backend.forward(q[2048:], k[2048:].flatten(1), v[2048:].flatten(1), 0, batch)
+    torch.testing.assert_close(actual, expected[0].transpose(0, 1), atol=0, rtol=0)

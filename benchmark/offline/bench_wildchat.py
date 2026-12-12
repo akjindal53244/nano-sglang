@@ -30,7 +30,10 @@ def prompt_ids(tokenizer):
             if not text or turn.get("redacted") or turn.get("toxic"):
                 continue
             yield tokenizer.apply_chat_template(
-                [{"role": "user", "content": text}], tokenize=True, add_generation_prompt=True
+                [{"role": "user", "content": text}],
+                tokenize=True,
+                add_generation_prompt=True,
+                return_dict=False,
             )
 
 

@@ -1,18 +1,32 @@
-r"""Measure how closely nano-sglang reproduces SGLang, and keep the README table current.
+r"""Compare scores on the same token history in Nano-SGLang and a reference engine.
 
-    python tests/parity.py run                # Every model in MODELS; rewrites the tables.
+    python tests/parity.py summary            # Print the Qwen3.8 table on CPU.
+    python tests/parity.py run                # Earlier models in MODELS. Rewrites their tables.
     python tests/parity.py run qwen3-0.6b     # One model.
-    python tests/parity.py table              # Rewrite the tables only; needs no GPU.
+    python tests/parity.py run tiny-qwen3-5  # Stage hybrid reports under .parity.
+    python tests/parity.py run qwen3.8-27b --faults
+    python tests/parity.py table              # Rewrite the earlier tables on CPU.
     python tests/parity.py compare docs/parity/qwen3-0.6b/sglang.json \
         docs/parity/qwen3-0.6b/nanosgl.json
 
-To add a model, add an entry to MODELS and run it. Commit its reports and the tables.
+QWEN_MODELS uses cached Transformers decode. Stage each run separately so an
+experiment never overwrites the published data. The last scored token of one
+case is deliberately unlikely. This checks that we can score a given token
+even when it falls outside the top five. See docs/parity/README.md.
 
-SGLang needs its own environment. Without it, `run` reuses the committed reference:
+MODELS feeds the earlier tables. To add a row, run it and commit its reports.
 
-    uv venv .parity/sglang --python 3.12
-    uv pip install --python .parity/sglang/bin/python 'sglang==0.5.23' \
-        --prerelease=allow --torch-backend cu130
+Use the repository's .venv for Nano and Transformers. For the earlier SGLang
+cases, `run` reads the committed reference. To refresh one, run this command
+in an SGLang 0.5.23 container with the checkout mounted as the working directory:
+
+    mkdir -p .parity
+    SGLANG_ENABLE_JIT_DEEPGEMM=0 python tests/parity.py dump --engine sglang \
+        --model Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca \
+        --out .parity/qwen3-0.6b-sglang.json
+
+Review the new report before replacing docs/parity/qwen3-0.6b/sglang.json
+and running the Nano cases again.
 
 The reference tokenizes the prompts and generates 32 greedy tokens for each. Its request
 returns a log-probability for every prompt token after the first and for every generated
@@ -30,12 +44,13 @@ final token as the reference did, as a stop token or as an ordinary one.
 Prefix caching stays off so that every prompt position is computed; tests/smoke.py
 checks cache reuse.
 
-Keep imports independent of nanosgl so this script also runs in the reference venv.
+Keep Nano imports local so the reference adapter can run independently.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import math
@@ -45,25 +60,36 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORTS = ROOT / "docs/parity"
-CHAT = [
-    "What is 2+2? Answer briefly.",
-    "Explain KV caching in one sentence.",
-    "Write a haiku about GPUs.",
-    "List the planets of the solar system in order.",
-]
-RAW = ["The capital of France is", "def fibonacci(n):\n    if n < 2:\n        return n\n"]
+TEXT_INPUTS = REPORTS / "inputs/text"
 MAX_NEW_TOKENS = 32
 STOP_BUDGET = 512  # Tokens the reference may generate while it looks for a stop token.
 TOP_K = 5
 TOP_WINDOW = 288  # Top-5 is kept for a sequence's last 288 positions: prompt tail + 32 new.
+SCORE_TILE = 64  # Keep the FP32 vocabulary projection bounded, even for 248k rows.
+QWEN_STOP_BUDGET = 64  # Bound the first hybrid runs even when chats keep thinking.
+LONG_TARGETS = 1 + 512  # The last prompt row predicts one target, then 512 cached steps.
+LONG_LENGTHS = (4096, 8192)
 CERTAIN_LOGPROB = -0.05
 LIKELY = math.log(0.01)  # Top-5 differences skip tokens under 1% of the top token's chance.
 FORMAT_VERSION = 3
+QWEN_FORMAT = 4  # Explicit cached history, raw scores, and an unlikely-token control.
+QWEN_FAULTS = ("silu-gate", "no-gemma-offset", "full-rope", "reset-conv")
+# Keep provisional runs separate from the evidence used to publish the README.
+QWEN_MODELS = {
+    "tiny-qwen3-5": {"model": ".parity/tiny/qwen3_5", "chunk": 17},
+    "qwen3.8-27b": {
+        "model": "Qwen/Qwen3.8-27B",
+        "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+        "chunk": 2048,
+    },
+}
 
 # 128-token prefill chunks, every decode batch padded into a captured graph, overlap.
 CHUNKED = {
@@ -106,8 +132,8 @@ MODELS = {
         "limits": "dense",
     },
 }
-# A report passes when no metric exceeds its limit. docs/parity/README.md shows how
-# far healthy and deliberately broken runs sit from each one.
+# These historical limits were measured on the earlier decoder suite only.
+# Qwen3.8 text and visual replays compare the recorded values directly.
 DENSE = {
     "median": 0.06,
     "max": 0.75,
@@ -133,17 +159,29 @@ COLUMNS = [
 ]
 
 
-def long_text() -> str:
-    """220 numbered facts, then a question whose answer is near the start."""
-    # Low RoPE frequencies need long-range evidence; short prompts hide base errors.
-    facts = " ".join(f"Item {i} has code {i * 7919 % 10007}." for i in range(220))
-    return f"{facts} Question: what code does item 5 have? Answer: Item 5 has code"
+def long_text(length=2743) -> str:
+    """Keep the exact retrieval question, whitespace and padding used by the reference."""
+    return (TEXT_INPUTS / f"retrieval-{length}.txt").read_text(encoding="utf-8")
+
+
+def long_prompts(tokenizer):
+    """A different tokenizer must not move the question across a chunk boundary."""
+    prompts = [long_text(size) for size in LONG_LENGTHS]
+    if tuple(len(tokenizer.encode(p)) for p in prompts) != LONG_LENGTHS:
+        raise ValueError("Long prompts require the Qwen3.8 tokenizer")
+    return prompts
 
 
 def prompt_texts(tokenizer) -> list[str | list[dict]]:
-    """Raw strings, and one-message chats if the tokenizer has a chat template."""
-    chats = [[{"role": "user", "content": text}] for text in CHAT]
-    return [*RAW, long_text(), *(chats if tokenizer.chat_template else [])]
+    """Every model sees the same messages, rendered by its own chat template."""
+    texts = [
+        (TEXT_INPUTS / name).read_text(encoding="utf-8") for name in ("france.txt", "fibonacci.txt")
+    ]
+    texts.append(long_text())
+    if tokenizer.chat_template:
+        chats = json.loads((TEXT_INPUTS / "chats.json").read_text(encoding="utf-8"))
+        texts.extend(chat["messages"] for chat in chats)
+    return texts
 
 
 def tokenize(tokenizer, prompt) -> list[int]:
@@ -156,13 +194,147 @@ def tokenize(tokenizer, prompt) -> list[int]:
     )
 
 
-def dump_hf(model_path, dtype) -> dict:
-    """Record a reference report with Transformers, as for the tiny random checkpoints.
+def raw_scores(logits):
+    """Compute log-probabilities before any policy mask and reject invalid raw rows."""
+    import torch
 
-    Every step recomputes the whole sequence, so no KV cache is involved.
+    if not torch.isfinite(logits).all():
+        raise ValueError("Nonfinite raw logits in the parity run")
+    return logits.float().log_softmax(-1)
+
+
+def score_rows(logprobs, targets, scores, tops):
+    """Append unmodified target scores and independent top-five rows to this sequence."""
+    scores.extend(logprobs.gather(1, targets[:, None])[:, 0].tolist())
+    values, tokens = logprobs.topk(TOP_K)
+    tops.extend(zip(tokens.tolist(), values.tolist(), strict=True))
+
+
+def score_prompt(head, hidden, targets, scores, tops):
+    """Project prompt rows in tiles, including a chunk's last row if it predicts more input."""
+    for start in range(0, len(targets), SCORE_TILE):
+        tile = slice(start, start + SCORE_TILE)
+        score_rows(raw_scores(head(hidden[tile])), targets[tile], scores, tops)
+
+
+def qwen_sampling_mask(model, tokenizer):
+    """Text-only scoring controls derive the output vocabulary from the HF tokenizer."""
+    import torch
+
+    vocab = tokenizer.get_vocab()
+    mask = torch.ones(model.config.text_config.vocab_size, dtype=torch.bool)
+    mask[list(vocab.values())] = False
+    config = model.config
+    mask[[config.vision_start_token_id, config.vision_end_token_id]] = True
+    mask[[config.image_token_id, config.video_token_id]] = True
+    if "<|vision_pad|>" in vocab:
+        mask[vocab["<|vision_pad|>"]] = True
+    return mask.to(model.device)
+
+
+def qwen_trace(model, prompt, excluded, stop_ids, unlikely=False, chunk=None, long=False):
+    """Score one prompt with a fresh cache, followed by one real decode per new input.
+
+    The last target of one case is deliberately outside the top five. Substituting
+    it only at the last score keeps the greedy and scored histories identical.
     """
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    ids = torch.tensor([prompt], device=model.device)
+    # A different GEMM shape can change BF16 results before the first seam.
+    # Keep single-shot HF as the baseline and allow a matched-chunk diagnostic.
+    parts, cache = [], None
+    for tokens in ids.split(chunk or len(prompt), dim=1):
+        prefill = model.model(tokens, use_cache=True, past_key_values=cache)
+        parts.append(prefill.last_hidden_state[0])
+        cache = prefill.past_key_values
+    hidden = torch.cat(parts)
+    scores, tops, greedy, forced = [], [], [], []
+    score_prompt(model.lm_head, hidden[:-1], ids[0, 1:], scores, tops)
+    logits = model.lm_head(hidden[-1:])
+    stop = None
+    targets = LONG_TARGETS if long else MAX_NEW_TOKENS
+    budget = LONG_TARGETS if long else QWEN_STOP_BUDGET
+    for index in range(budget):
+        logprobs = raw_scores(logits)
+        token = logits.masked_fill(excluded, -torch.inf).argmax(-1)
+        greedy.append(token.item())
+        if stop is None and greedy[-1] in stop_ids:
+            stop = index
+        if index < targets:
+            target = token
+            if unlikely and index == targets - 1:
+                # Keep the low-ID control in the text vocabulary too.
+                choices = (~excluded).nonzero().flatten()
+                if len(choices) > 20:
+                    choices = choices[20:128]
+                target = choices[logits[:, choices].argmin(-1)]
+            forced.append(target.item())
+            score_rows(logprobs, target, scores, tops)
+        if (stop is not None and len(greedy) >= targets) or len(greedy) == budget:
+            break
+        step = model(token[:, None], past_key_values=cache, use_cache=True, logits_to_keep=1)
+        cache, logits = step.past_key_values, step.logits[0]
+    if unlikely and forced[-1] in tops[-1][0]:
+        raise ValueError("The unlikely-token control must be outside the top five")
+    return {
+        "logprobs": scores,
+        "top_ids": [tokens for tokens, _ in tops[-TOP_WINDOW:]],
+        "top_logprobs": [values for _, values in tops[-TOP_WINDOW:]],
+        "greedy": greedy[:targets],
+        "continuations": forced,
+        "natural": greedy if stop is None else greedy[: stop + 1],
+        "finish": ["length", len(greedy)] if stop is None else ["stop", stop],
+    }
+
+
+def dump_qwen_hf(model_path, dtype, chunk=None, long=False) -> dict:
+    """Use the conditional model's text path and score raw logits with cached decode."""
+    import torch
+    from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+
+    model, info = Qwen3_5ForConditionalGeneration.from_pretrained(
+        model_path, output_loading_info=True
+    )
+    if model.dtype != getattr(torch, dtype):
+        raise ValueError("Reference checkpoint's default precision differs from the requested run")
+    unexpected = [key for key in info["unexpected_keys"] if not key.startswith("mtp.")]
+    if unexpected or info["missing_keys"] or info["mismatched_keys"] or info["error_msgs"]:
+        raise ValueError(f"Failed to load Qwen reference weights: {info}")
+    model = model.cuda().eval()
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    excluded = qwen_sampling_mask(model, tokenizer)
+    stop_ids = model.generation_config.eos_token_id
+    stop_ids = stop_ids if isinstance(stop_ids, list) else [stop_ids]
+    texts = long_prompts(tokenizer) if long else prompt_texts(tokenizer)
+    prompts = [tokenize(tokenizer, prompt) for prompt in texts]
+    report = {
+        "format_version": QWEN_FORMAT,
+        "tokenized": prompts,
+        "attention": model.config.text_config._attn_implementation,
+    }
+    with torch.inference_mode():
+        for i, prompt in enumerate(prompts):
+            row = qwen_trace(
+                model, prompt, excluded, stop_ids, unlikely=i == 0, chunk=chunk, long=long
+            )
+            for name, values in row.items():
+                report.setdefault(name, []).append(values)
+    return report
+
+
+def dump_hf(model_path, dtype, chunk=None, long=False) -> dict:
+    """Record a reference report with Transformers, as for the tiny random checkpoints.
+
+    Legacy fixtures recompute the whole sequence. Hybrid fixtures also test cached decode.
+    """
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    if AutoConfig.from_pretrained(model_path).model_type == "qwen3_5":
+        return dump_qwen_hf(model_path, dtype, chunk, long)
+    if chunk is not None or long:
+        raise ValueError("HF chunking and long replay require Qwen3.5")
 
     model = AutoModelForCausalLM.from_pretrained(model_path, dtype=getattr(torch, dtype))
     model = model.cuda().eval()
@@ -242,23 +414,141 @@ def dump_sglang(model_path, dtype) -> dict:
     return report
 
 
-def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
-    """Record nano-sglang's report on the reference's prompt IDs and forced tokens.
+@contextmanager
+def qwen_fault(engine, fault):
+    """Install one deliberately wrong operation for an eager run, then restore it."""
+    if fault not in QWEN_FAULTS:
+        yield
+        return
 
-    Three taps are placed on the engine and removed afterwards: forward_batch notes the
-    current batch, a hook scores the prompt positions, and sample scores the logits
-    and returns the forced token. ``fault`` plants a known bug.
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    import torch
+    from nanosgl.model import GemmaRMSNorm, RotaryEmbedding
+    from torch.nn import functional as F
+
+    config = engine.config
+    shape = config.model_config
+    if not shape.is_qwen3_5 or config.world.size != 1 or config.cuda_graph_bs != []:
+        raise ValueError("Qwen fault controls require one eager hybrid model")
+    applied = False
+    if fault == "silu-gate":
+        sigmoid = torch.Tensor.sigmoid
+
+        def wrong_gate(x):
+            """Target only the per-head output gate. The GDN beta has two dimensions."""
+            nonlocal applied
+            if x.ndim == 3 and x.shape[1:] == (shape.num_qo_heads, shape.head_dim):
+                applied = True
+                return F.silu(x)
+            return sigmoid(x)
+
+        change = patch.object(torch.Tensor, "sigmoid", wrong_gate)
+    elif fault == "no-gemma-offset":
+
+        def plain_norm(layer, x):
+            """Leave every zero-centered scale uncorrected, preserving the GDN norm."""
+            nonlocal applied
+            applied = True
+            return F.rms_norm(x.float(), layer.weight.shape, layer.weight.float(), layer.eps).to(
+                x.dtype
+            )
+
+        change = patch.object(GemmaRMSNorm, "forward", plain_norm)
+    elif fault == "full-rope":
+        with torch.device(engine.device):
+            wrong = RotaryEmbedding(replace(shape, partial_rotary_factor=1.0), engine.max_seq_len)
+
+        def rotate_all(positions, query, key):
+            """Rotate even the coordinates normally left untouched."""
+            nonlocal applied
+            applied = True
+            return wrong.forward(positions, query, key)
+
+        change = patch.object(engine.model.rope, "forward", rotate_all)
+    else:
+
+        def reset_history(_module, inputs):
+            """Erase just the active requests' convolution history before each decode."""
+            nonlocal applied
+            batch = inputs[0]
+            if batch.is_decode:
+                applied = True
+                slots = batch.linear_metadata.slots[: batch.size].long()
+                engine.state_pool.conv.index_fill_(1, slots, 0)
+
+        change = engine.model.register_forward_pre_hook(reset_history)
+    with change:
+        yield
+    if not applied:
+        raise ValueError(f"Fault {fault} never executed")
+
+
+def replay_nanosgl(llm, prompt, targets, *, ignore_eos=True):
+    """Score one text or visual prompt, then feed back the reference tokens in order.
+
+    A prefill chunk's last row predicts the next prompt token. Only the final
+    chunk starts the continuation. Decode graphs skip the hook but still call
+    the sampler, so scoring continues there.
     """
+    from unittest.mock import patch
+
     import nanosgl.engine as engine
+    import torch
+    from nanosgl.core import SamplingParams
+
+    model = llm.scheduler.engine.model
+    world = llm.scheduler.engine.config.world
+    scores, tops = [], []
+    unfinished = False
+    original = engine.sample
+    continuation = iter(targets)
+
+    def score_chunk(_module, inputs, hidden):
+        nonlocal unfinished
+        batch = inputs[0]
+        if hidden is None or not batch.is_prefill:  # Earlier PP stages have no head.
+            return
+        req = batch.reqs[0]
+        unfinished = req.is_prefill_chunk
+        ids = req.input_ids[req.cached_len + 1 : min(req.scheduled_len + 1, len(prompt))]
+        if ids:  # Every TP rank participates in the vocabulary projection.
+            labels = torch.tensor(ids, device=hidden.device)
+            score_prompt(model.lm_head, hidden[: len(ids)], labels, scores, tops)
+
+    def force(logits, args):
+        if unfinished:
+            return original(logits, args)  # The scheduler discards this sample.
+        token = torch.tensor([next(continuation)], device=logits.device)
+        score_rows(raw_scores(logits), token, scores, tops)
+        return token
+
+    params = SamplingParams(max_tokens=len(targets), ignore_eos=ignore_eos)
+    with model.model.register_forward_hook(score_chunk), patch.object(engine, "sample", force):
+        (output,) = llm.generate([prompt], params)
+    if ignore_eos and output["token_ids"] != targets:
+        raise ValueError("The engine did not consume the complete forced continuation")
+    if world.rank == world.size - 1 and len(scores) != len(prompt) - 1 + len(targets):
+        raise ValueError("Incomplete scoring: check the context limit and KV pool")
+    return scores, tops, output["token_ids"]
+
+
+def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
+    """Run freely as a batch, then replay each score and stop history separately."""
+    from unittest.mock import patch
+
     import torch
     from nanosgl.core import SamplingParams
     from nanosgl.llm import LLM
     from nanosgl.server import tokenize as server_tokenize
 
+    long = reference.get("long", False)
+    targets = LONG_TARGETS if long else MAX_NEW_TOKENS
     options = {
         "num_page_override": 32768,
         "max_running_req": 8,
-        "max_seq_len_override": 8192,
+        "max_seq_len_override": 16384 if long else 8192,
         "cuda_graph_bs": [],
         "overlap": False,
         "cache_type": "naive",
@@ -268,85 +558,49 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
         raise ValueError("Parity needs cache_type='naive' to score every prompt position")
     prompts = reference["prompts"]
     report = {key: [] for key in ("logprobs", "top_ids", "top_logprobs", "finish")}
-    scores, tops = [], []  # One sequence at a time: forced-token scores and top-5 rows.
-    current = prompt = forced = None  # forced is None while the engine samples freely.
-    original_forward, original_sample = engine.Engine.forward_batch, engine.sample
-
-    def forward_batch(self, batch, args):
-        """Note the batch that is about to run, and plant the RoPE fault if asked."""
-        nonlocal current
-        current = batch  # Also runs for decode graphs, outside the captured forward.
-        if fault == "decode-rope-shift" and not batch.is_prefill:
-            batch.positions = batch.positions + 1  # RoPE rotates each new token too far.
-        return original_forward(self, batch, args)
-
-    def keep(logprobs, targets):  # logprobs: [N, V]. targets: [N] token IDs.
-        """Record each target's score, and each row's top five."""
-        scores.extend(logprobs.gather(1, targets[:, None])[:, 0].tolist())
-        values, tokens = logprobs.topk(TOP_K)
-        tops.extend(zip(tokens.tolist(), values.tolist()))
-
-    def score_prefill(_module, inputs, hidden):
-        """Forward hook: score the prompt tokens that a prefill chunk's hidden states predict."""
-        batch = inputs[0]
-        if forced is None or hidden is None or not batch.is_prefill:
-            return
-        request = batch.reqs[0]  # Scoring sends one prompt at a time.
-        end = min(request.scheduled_len, len(prompt) - 1)
-        count = end - request.cached_len
-        if count > 0:
-            # The engine projects only the last row. Project the others here, and stay
-            # on the GPU: a [prompt_len, vocab] matrix is too large to copy.
-            targets = torch.tensor(prompt[request.cached_len + 1 : end + 1], device=hidden.device)
-            keep(model.lm_head(hidden[:count]).float().log_softmax(-1), targets)
-
-    def sample(logits, args):  # logits: [1, V] while scoring, which sends one request.
-        """While scoring, record the logits' scores and return the forced token, not a sample."""
-        if forced is None or current.reqs[0].is_prefill_chunk:
-            return original_sample(logits, args)  # The scheduler discards a chunk's token.
-        token = forced[len(scores) - (len(prompt) - 1)]  # Prompt scores come first.
-        keep(logits.float().log_softmax(-1), torch.tensor([token], device=logits.device))
-        return logits.new_full((1,), token, dtype=torch.int32)
-
-    with LLM(model_path, dtype=getattr(torch, dtype), **options) as llm:
-        model = llm.scheduler.engine.model
-        world = llm.scheduler.engine.config.world
+    with (
+        LLM(model_path, dtype=getattr(torch, dtype), **options) as llm,
+        qwen_fault(llm.scheduler.engine, fault),
+        ExitStack() as controls,
+    ):
+        engine = llm.scheduler.engine
         if fault == "no-topk-renorm":
-            for module in model.modules():
+            for module in engine.model.modules():
                 if hasattr(module, "renormalize"):
-                    module.renormalize = False  # Expert weights no longer sum to one.
+                    controls.enter_context(patch.object(module, "renormalize", False))
+        if fault == "decode-rope-shift":
+            forward = engine.forward_batch
+
+            def shift_decode(batch, args):
+                """Shift every decode token one position too far, including graph replays."""
+                if batch.is_decode:
+                    batch.positions = batch.positions + 1
+                return forward(batch, args)
+
+            controls.enter_context(patch.object(engine, "forward_batch", shift_decode))
+
         tokenizer = llm.tokenizer
-        report["tokenized"] = [server_tokenize(tokenizer, p) for p in prompt_texts(tokenizer)]
-        hook = model.model.register_forward_hook(score_prefill)
-        engine.Engine.forward_batch, engine.sample = forward_batch, sample
-        try:
-            params = SamplingParams(temperature=0, max_tokens=MAX_NEW_TOKENS, ignore_eos=True)
-            report["greedy"] = [result["token_ids"] for result in llm.generate(prompts, params)]
-            if any(len(ids) != MAX_NEW_TOKENS for ids in report["greedy"]):
-                raise ValueError("Generation was clipped: increase the context limit or KV pool")
-            given = zip(prompts, reference["continuations"], reference["natural"], strict=True)
-            for prompt, forced, natural in given:
-                scores.clear(), tops.clear()
-                llm.generate([prompt], SamplingParams(max_tokens=len(forced), ignore_eos=True))
-                complete = len(scores) == len(prompt) - 1 + len(forced)
-                if world.rank == world.size - 1 and not complete:  # Only the last rank samples.
-                    raise ValueError("Incomplete scoring: check the context limit and KV pool")
-                report["logprobs"].append(list(scores))
-                report["top_ids"].append([tokens for tokens, _ in tops[-TOP_WINDOW:]])
-                report["top_logprobs"].append([values for _, values in tops[-TOP_WINDOW:]])
-                # The reference's free run: prefill all but its last token, then emit that
-                # token with stop tokens active. A token that stops is not returned. An
-                # earlier token that stops only us ends the run there: a different row.
-                stops = llm.scheduler.eos_token_ids
-                end = next((i for i, t in enumerate(natural) if t in stops), len(natural) - 1)
-                prompt, forced = prompt + natural[:end], natural[end : end + 1]
-                scores.clear(), tops.clear()
-                kept = len(llm.generate([prompt], SamplingParams(max_tokens=1))[0]["token_ids"])
-                report["finish"].append(["length" if kept else "stop", end + kept])
-            forced = None
-        finally:
-            engine.Engine.forward_batch, engine.sample = original_forward, original_sample
-            hook.remove()
+        texts = long_prompts(tokenizer) if long else prompt_texts(tokenizer)
+        report["tokenized"] = [server_tokenize(tokenizer, p) for p in texts]
+        params = SamplingParams(temperature=0, max_tokens=targets, ignore_eos=True)
+        report["greedy"] = [result["token_ids"] for result in llm.generate(prompts, params)]
+        if any(len(ids) != targets for ids in report["greedy"]):
+            raise ValueError("Generation was clipped: increase the context limit or KV pool")
+        given = zip(prompts, reference["continuations"], reference["natural"], strict=True)
+        for prompt, forced, natural in given:
+            scores, tops, _ = replay_nanosgl(llm, prompt, forced)
+            report["logprobs"].append(scores)
+            report["top_ids"].append([tokens for tokens, _ in tops[-TOP_WINDOW:]])
+            report["top_logprobs"].append([values for _, values in tops[-TOP_WINDOW:]])
+
+            # Replay through the first token Nano would stop on, or the last
+            # reference token. A stopping token is consumed but never returned.
+            stops = llm.scheduler.eos_token_ids
+            end = next((i for i, t in enumerate(natural) if t in stops), len(natural) - 1)
+            _, _, emitted = replay_nanosgl(
+                llm, prompt + natural[:end], [natural[end]], ignore_eos=False
+            )
+            report["finish"].append(["length" if emitted else "stop", end + len(emitted)])
     return report
 
 
@@ -414,9 +668,50 @@ def dump_nanosgl_ranks(model_path, dtype, reference, kind, size, **settings) -> 
         results.join_thread()
 
 
+def checkpoint_digest(model_path) -> str:
+    """Fingerprint tokenizer, config and index, or the tiny fixture's whole weight file."""
+    folder = Path(model_path)
+    files = [
+        "config.json",
+        "generation_config.json",
+        "tokenizer_config.json",
+        "tokenizer.json",
+        "chat_template.jinja",
+    ]
+    index = "model.safetensors.index.json"
+    files.append(index if (folder / index).exists() else "model.safetensors")
+    digest = hashlib.sha256()
+    for name in files:
+        digest.update(name.encode())
+        with (folder / name).open("rb") as fp:
+            for chunk in iter(lambda: fp.read(1 << 20), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def replay_digest(report: dict) -> str:
+    """The two engines must use the same weights, prompt IDs, targets and stop histories."""
+    keys = (
+        "model",
+        "model_commit",
+        "checkpoint_sha256",
+        "dtype",
+        "prompts",
+        "continuations",
+        "stop_histories",
+        "score_domain",
+        "stop_budget",
+    )
+    manifest = {key: report[key] for key in keys}
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+
+
 def validate_report(report: dict) -> None:
     """Raise ValueError unless the report is complete, well formed, and consistent with itself."""
-    if not isinstance(report, dict) or report.get("format_version") != FORMAT_VERSION:
+    if not isinstance(report, dict) or report.get("format_version") not in (
+        FORMAT_VERSION,
+        QWEN_FORMAT,
+    ):
         raise ValueError("Unsupported report format: record it again with this tool")
     if report.get("dtype") not in ("bfloat16", "float16") or not report.get("model"):
         raise ValueError("Report must identify its model and dtype")
@@ -457,13 +752,45 @@ def validate_report(report: dict) -> None:
             off = score - min(values) if listed is None else abs(score - listed)
             if off > 2e-5:  # Unlisted tokens score at or below the fifth; listed ones match.
                 raise ValueError("Top-5 rows do not line up with the forced-token scores")
+    if report["format_version"] == QWEN_FORMAT:
+        if report["manifest_sha256"] != replay_digest(report):
+            raise ValueError("Qwen replay manifest does not match the scored history")
+        long = report.get("long", False)
+        budget = LONG_TARGETS if long else QWEN_STOP_BUDGET
+        if report["score_domain"] != "raw_checkpoint" or report["stop_budget"] != budget:
+            raise ValueError("Wrong score domain or stop budget")
+        if long and tuple(map(len, prompts)) != LONG_LENGTHS:
+            raise ValueError("Long replay requires both 4K and 8K prompts")
+        targets = LONG_TARGETS if long else MAX_NEW_TOKENS
+        if report["engine"] == "hf" and report["stop_histories"] != report["natural"]:
+            raise ValueError("Stop replay differs from the reference's natural run")
+        for greedy, forced, natural in zip(
+            report["greedy"], report["continuations"], report["stop_histories"], strict=True
+        ):
+            if len(greedy) != targets or len(forced) != targets:
+                raise ValueError("Incomplete cached continuation")
+            if not 0 < len(natural) <= budget:
+                raise ValueError("Missing or excessive stop history")
+        if report["continuations"][0][-1] in report["top_ids"][0][-1]:
+            raise ValueError("Expected a scored target outside the top five")
+
+
+def exact_replay(report: dict) -> bool:
+    """Apply the Qwen3.8 policy to both Hub and local copies of the checkpoint."""
+    if report["format_version"] == QWEN_FORMAT:
+        return report["model"] != QWEN_MODELS["tiny-qwen3-5"]["model"]
+    return "media" in report or report["model"] == QWEN_MODELS["qwen3.8-27b"]["model"]
 
 
 def logprob_errors(report: dict, reference: dict) -> tuple[list[float], list[float], list[float]]:
     """Errors at all positions, at uncertain positions, and at decode positions."""
     validate_report(reference)
     validate_report(report)
-    for key in ("model", "model_commit", "dtype", "prompts", "continuations"):
+    # Red and blue images of the same size have identical token IDs. Compare
+    # pixel, grid and position fingerprints before interpreting their logits.
+    if report.get("media") != reference.get("media"):
+        raise ValueError("Different media inputs or rotary positions")
+    for key in ("model", "model_commit", "dtype", "prompts", "continuations", "manifest_sha256"):
         if report.get(key) != reference.get(key):
             raise ValueError(
                 f"Different {key}: reports must score the same checkpoint, dtype, and IDs"
@@ -519,21 +846,18 @@ def kl_lower_bound(theirs: dict[int, float], ours: dict[int, float]) -> float:
     )
 
 
-def metrics(report: dict, reference: dict) -> dict:
-    """Every number of the parity table, for one report against its reference."""
-    errors, uncertain, decode = logprob_errors(report, reference)
-    same, flips, differences, divergences = 0, [0.0], [], []
-    rows = zip(
-        *(sum(r[key], []) for r in (report, reference) for key in ("top_ids", "top_logprobs")),
-        strict=True,
-    )
+def rank_metrics(rows, *, legacy=False):
+    """Compare next-token distributions on the rows with recorded top-five predictions."""
+    same, exact, flips, differences, divergences = 0, 0, [0.0], [], []
     for our_ids, our_values, their_ids, their_values in rows:
+        exact += our_ids == their_ids and our_values == their_values
         ours, theirs = dict(zip(our_ids, our_values)), dict(zip(their_ids, their_values))
         shared = ours.keys() & theirs.keys()
         differences += [
             abs(ours[token] - theirs[token])
-            for token in shared  # Far-tail tokens differ by whole nats and matter to nobody.
-            if max(ours[token] - our_values[0], theirs[token] - their_values[0]) >= LIKELY
+            for token in shared
+            if not legacy
+            or max(ours[token] - our_values[0], theirs[token] - their_values[0]) >= LIKELY
         ]
         if our_ids[0] == their_ids[0]:
             same += 1
@@ -548,20 +872,58 @@ def metrics(report: dict, reference: dict) -> dict:
                 - theirs.get(our_ids[0], their_values[-1])
             )
         divergences.append(kl_lower_bound(theirs, ours))
+    missing = math.inf if legacy else None  # No shared token means no error estimate.
+    return {
+        "same_top": same / len(divergences),
+        "top5_exact": exact,
+        "top5_shared": len(differences),
+        "flip_max": max(flips),
+        "top5_mean": statistics.fmean(differences) if differences else missing,
+        "top5_max": max(differences, default=missing),
+        "kl_mean": statistics.fmean(divergences),
+        "kl_max": max(divergences),
+    }
+
+
+def score_differences(hf, nano, hf_top, nano_top, prefill):
+    """Summarize a fixed-history replay before rounding any log-probabilities."""
+    errors = [abs(a - b) for a, b in zip(hf, nano, strict=True)]
+    if not all(map(math.isfinite, errors)):
+        raise ValueError("Nonfinite target log-probability")
+    if len(hf_top) != min(TOP_WINDOW, len(hf)):
+        raise ValueError("Incomplete top-five coverage")
+    top = list(zip(nano_top, hf_top, strict=True))
+    ranks = rank_metrics((*n, *h) for n, h in top)
+    return {
+        "prefill": prefill,
+        "decode": len(errors) - prefill,
+        "prefill_max": max(errors[:prefill]),
+        "decode_max": max(errors[prefill:]),
+        # The position counts above determine how many zeros to restore for the median.
+        "nonzero": [error for error in errors if error],
+        "ranked": len(top),
+        "top1": sum(n[0][0] == h[0][0] for n, h in top),
+        **ranks,
+    }
+
+
+def metrics(report: dict, reference: dict) -> dict:
+    """Every number of the parity table, for one report against its reference."""
+    errors, uncertain, decode = logprob_errors(report, reference)
+    legacy = not exact_replay(reference)
+    rows = zip(
+        *(sum(r[key], []) for r in (report, reference) for key in ("top_ids", "top_logprobs")),
+        strict=True,
+    )
     greedy = list(zip(report["greedy"], reference["greedy"], strict=True))
     stops = list(zip(report["finish"], reference["finish"], strict=True))
     tokenized = zip(report["tokenized"], reference["prompts"], strict=True)
     return {
         "prompts": len(greedy),
-        "median": statistics.median(uncertain) if uncertain else 0.0,
+        "median": statistics.median(uncertain or [0.0]) if legacy else statistics.median(errors),
         "max": max(errors),
         "decode_max": max(decode, default=0.0),
-        "same_top": same / len(divergences),
-        "flip_max": max(flips),
-        "top5_mean": statistics.fmean(differences) if differences else math.inf,
-        "top5_max": max(differences, default=math.inf),
-        "kl_mean": statistics.fmean(divergences),
-        "kl_max": max(divergences),
+        **rank_metrics(rows, legacy=legacy),
         "prompt_id_mismatches": sum(a != b for a, b in tokenized),
         "greedy_identical": sum(a == b for a, b in greedy),
         "stop_mismatches": sum(a != b for a, b in stops),
@@ -569,20 +931,36 @@ def metrics(report: dict, reference: dict) -> dict:
     }
 
 
-def verdict(report: dict, reference: dict, limits: str) -> tuple[dict, list[str]]:
-    """The metrics, and the names of those beyond their limit."""
+def verdict(report: dict, reference: dict, limits: str = "dense") -> tuple[dict, list[str]]:
+    """Compare the stored Qwen3.8 values exactly, even when a small error rounds to zero in a table."""
     measured = metrics(report, reference)
+    if exact_replay(reference):
+        fields = ("logprobs", "top_ids", "top_logprobs", "greedy", "finish")
+        different = [key for key in fields if report[key] != reference[key]]
+        if measured["prompt_id_mismatches"]:
+            different.append("tokenized")
+        if "media" in reference:
+            # The visual reference runs one request at a time. Check both Nano modes.
+            def single(r):
+                return r["single_greedy"] if r["engine"] == "nanosgl" else r["greedy"]
+
+            if single(report) != single(reference):
+                different.append("single_greedy")
+        return measured, different
     return measured, [name for name, limit in LIMITS[limits].items() if measured[name] > limit]
 
 
-def cells(m: dict) -> list[str]:
+def cells(m: dict, *, exact=False) -> list[str]:
     """One table cell per entry of COLUMNS."""
     n = m["prompts"]
+    fmt = ".6g" if exact else ".3f"
     return [
         f"{n - m['prompt_id_mismatches']}/{n}",
-        f"{m['median']:.3f} / {m['max']:.3f} / {m['decode_max']:.3f}",
-        f"{m['same_top']:.1%} (largest flip {m['flip_max']:.3f})",
-        f"{m['top5_mean']:.3f} / {m['top5_max']:.3f}",
+        f"{m['median']:{fmt}} / {m['max']:{fmt}} / {m['decode_max']:{fmt}}",
+        f"{m['same_top']:.1%} (largest flip {m['flip_max']:{fmt}})",
+        "No shared tokens"
+        if m["top5_mean"] is None
+        else f"{m['top5_mean']:{fmt}} / {m['top5_max']:{fmt}}",
         f"{m['kl_mean']:.1e} / {m['kl_max']:.1e}",
         f"{m['greedy_identical']}/{n}",
         f"{n - m['stop_mismatches']}/{n} ({m['stops_by_token']} at a stop token)",
@@ -594,18 +972,237 @@ def compare(paths: list[str], limits: str = "dense") -> int:
     if len(paths) < 2:
         raise ValueError("Provide a reference report and at least one candidate")
     reference = json.loads(Path(paths[0]).read_text())
-    print(f"reference: {paths[0]}, {limits} limits")
+    try:
+        validate_report(reference)
+    except (KeyError, TypeError, ValueError) as error:
+        print(f"{paths[0]}: FAIL {error}")
+        return 1
+    exact = exact_replay(reference)
+    mode = "exact saved values" if exact else f"{limits} limits"
+    print(f"reference: {paths[0]}, {mode}")
     failed = False
     for path in paths[1:]:
         try:
             measured, beyond = verdict(json.loads(Path(path).read_text()), reference, limits)
-            labelled = "; ".join(f"{a}: {b}" for a, b in zip(COLUMNS, cells(measured)))
+            labelled = "; ".join(f"{a}: {b}" for a, b in zip(COLUMNS, cells(measured, exact=exact)))
             print(f"{path}: {'FAIL on ' + ', '.join(beyond) if beyond else 'PASS'}\n  {labelled}")
             failed |= bool(beyond)
         except (OSError, KeyError, TypeError, ValueError) as error:
             print(f"{path}: FAIL {error}")
             failed = True
     return int(failed)
+
+
+def continuation_scores(ref, report, sglang=None):
+    """Align compact continuation-only reports to the published input IDs."""
+    validate_report(ref)
+    columns = [report["hf"], report["nanosgl"]]
+    if sglang is not None:
+        columns.append(sglang["continuation_logprobs"])
+    for source in (report, sglang):
+        if source is not None and source["manifest_sha256"] != ref["manifest_sha256"]:
+            raise ValueError("Different replay histories")
+    for targets, *rows in zip(ref["continuations"], *columns, strict=True):
+        if any(len(row) != len(targets) or not all(map(math.isfinite, row)) for row in rows):
+            raise ValueError("Incomplete or non-finite continuation scores")
+        yield list(zip(*rows, strict=True))
+
+
+def precision_gaps(ref, report):
+    """Compare full-sequence HF and cached Nano at the same FP32 target positions."""
+    for prompt, scores in zip(ref["prompts"], continuation_scores(ref, report), strict=True):
+        gaps = [abs(a - b) for a, b in scores]
+        yield len(prompt), len(gaps) - 1, gaps[0], max(gaps[1:])
+
+
+def default_summary(defaults) -> tuple[list[str], float]:
+    """Evaluate fixed-token scores separately from EOS-aware free generation."""
+    if "scoring" not in defaults or "free" not in defaults:
+        raise ValueError(
+            "This report lacks unrounded score or generation data. Rerun tests/defaults.py."
+        )
+    inputs = []
+    for key in ("hf", "hf-long"):
+        ref = json.loads((REPORTS / "qwen3.8-27b" / f"{key}.json").read_text())
+        for prompt, scores in zip(
+            ref["prompts"], continuation_scores(ref, defaults[key]), strict=True
+        ):
+            inputs.append((len(prompt), scores))
+
+    rows = []
+    for (length, scores), stats, response in zip(
+        inputs, defaults["scoring"], defaults["free"], strict=True
+    ):
+        positions = length + len(scores) - 1
+        if (
+            stats["prefill"] != length
+            or stats["decode"] != len(scores) - 1
+            or stats["ranked"] != min(TOP_WINDOW, positions)
+        ):
+            raise ValueError("Incomplete prefill or decode coverage")
+        # Rounded scores can hide a difference, but an exact pair can never
+        # become different when both scores are rounded to six places.
+        gaps = [abs(h - n) for h, n in scores]
+        if (
+            (gaps[0] and not stats["prefill_max"])
+            or (any(gaps[1:]) and not stats["decode_max"])
+            or len(stats["nonzero"]) > positions
+            or max(stats["nonzero"], default=0) != max(stats["prefill_max"], stats["decode_max"])
+        ):
+            raise ValueError("Saved log-probabilities disagree with the measured maxima")
+        rows.append({**stats, **response})
+
+    def column(group):
+        def total(key):
+            return sum(r[key] for r in group)
+
+        def peak(key):
+            return max(r[key] for r in group)
+
+        def matches(key, field):
+            count = sum(field(r, "hf") == field(r, key) for r in group)
+            return f"{count}/{len(group)}"
+
+        errors = [gap for r in group for gap in r["nonzero"]]
+        errors += [0.0] * (total("prefill") + total("decode") - len(errors))
+        top5 = "No shared tokens on at least one prompt"
+        if all(r["top5_shared"] for r in group):
+            mean = sum(r["top5_mean"] * r["top5_shared"] for r in group) / total("top5_shared")
+            top5 = f"{mean:.6g} / {peak('top5_max'):.6g}"
+        kl = sum(r["kl_mean"] * r["ranked"] for r in group) / total("ranked")
+        metrics = {
+            "Prompt count": len(group),
+            "Targets scored, prefill / decode": f"{total('prefill'):,} / {total('decode'):,}",
+            "Median absolute log-prob error": f"{statistics.median(errors):.6g}",
+            "Max prefill log-prob error": f"{peak('prefill_max'):.6g}",
+            "Max decode log-prob error": f"{peak('decode_max'):.6g}",
+            "Top-1 token agreement": f"{total('top1'):,}/{total('ranked'):,}",
+            "Exact top-5 IDs and log-probs": f"{total('top5_exact'):,}/{total('ranked'):,}",
+            "Shared top-5 log-prob error, mean / max": top5,
+            "KL lower bound, mean / max": f"{kl:.6g} / {peak('kl_max'):.6g}",
+        }
+        for label, key in (("single", "nanosgl"), ("batched", "batched")):
+            metrics[f"Exact greedy token IDs, {label}"] = matches(key, lambda r, k: r[k])
+            metrics[f"Output length agreement, {label}"] = matches(key, lambda r, k: len(r[k]))
+            metrics[f"Stop reason agreement, {label}"] = matches(key, lambda r, k: r[k + "_stop"])
+        return metrics
+
+    columns = [column(group) for group in (rows[:-2], rows[-2:-1], rows[-1:], rows)]
+    lines = [
+        "| BF16 Nano vs Transformers | Standard | 4K | 8K | All |",
+        "|---|---:|---:|---:|---:|",
+        *(
+            "| " + label + " | " + " | ".join(str(c[label]) for c in columns) + " |"
+            for label in columns[0]
+        ),
+    ]
+    return lines, max(max(r["prefill_max"], r["decode_max"]) for r in rows)
+
+
+def native_metrics(hf, nano, native):
+    """Compare only identical targets with identical preceding IDs, never a rejoined suffix."""
+    if native["reference_manifest_sha256"] != hf["manifest_sha256"]:
+        raise ValueError("Different SGLang reference inputs")
+    if nano["manifest_sha256"] != hf["manifest_sha256"]:
+        raise ValueError("Different Nano reference inputs")
+    for i, (prompt, targets, row) in enumerate(
+        zip(hf["prompts"], hf["continuations"], native["rows"], strict=True)
+    ):
+        tokens, scores = row["greedy"], row["scores"]
+        if len(tokens) != len(targets) or len(scores) != len(prompt) - 1 + len(tokens):
+            raise ValueError("Incomplete SGLang run")
+        if not all(map(math.isfinite, scores)):
+            raise ValueError("Non-finite SGLang score")
+        # The first generated token is predicted at prefill. In two cases the
+        # last forced ID is deliberately unlikely even if all greedy IDs match.
+        shared = next((j for j, (x, y) in enumerate(zip(tokens, targets)) if x != y), len(tokens))
+        end = len(prompt) - 1 + shared
+        peaks = []
+        for ref in (hf, nano):
+            errors = [
+                abs(a - b) for a, b in zip(scores[:end], ref["logprobs"][i][:end], strict=True)
+            ]
+            peaks.append((max(errors[: len(prompt)]), max(errors[len(prompt) :], default=None)))
+        yield (
+            max(0, shared - 1),
+            peaks,
+            tokens == hf["greedy"][i],
+            tokens == nano["greedy"][i],
+            row["finish"] == hf["finish"][i],
+        )
+
+
+def native_summary(sglang, read):
+    """Report stock SGLang separately from the adapter that forces a continuation."""
+    if sglang["settings"] != {}:
+        raise ValueError("The native table requires SGLang engine defaults")
+    lines = [
+        "| Stock SGLang | Shared cached steps | vs HF prefill / cached | vs Nano prefill / cached | Greedy vs HF | Greedy vs Nano | Stops vs HF |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for key, candidate in [("hf", "nanosgl-2048"), ("hf-long-whole", "nanosgl-long")]:
+        hf = read(key)
+        runs = list(native_metrics(hf, read(candidate), sglang[key]))
+        groups = [("Standard", runs)] if key == "hf" else [("4K", runs[:1]), ("8K", runs[1:])]
+        for label, group in groups:
+            n = len(group)
+            shared = sum(r[0] for r in group)
+            total = n * (len(hf["continuations"][0]) - 1)
+            cells = [label, f"{shared}/{total}"]
+            for i in (0, 1):
+                prefill = max(r[1][i][0] for r in group)
+                cached = max((r[1][i][1] for r in group if r[0]), default=None)
+                p = f"{prefill:.6f}"
+                c = f"{cached:.6f}" if cached is not None else "Untested"
+                cells.append(f"{p} / {c}")
+            cells.extend(f"{sum(r[i] for r in group)}/{n}" for i in (2, 3, 4))
+            lines.append("| " + " | ".join(cells) + " |")
+    return lines
+
+
+def qwen_summary(sglang_path: Path | None = None) -> str:
+    """Recompute the README from published reports without loading a model."""
+    folder = REPORTS / "qwen3.8-27b"
+
+    def read(stem):
+        return json.loads((folder / f"{stem}.json").read_text())
+
+    sglang = json.loads(sglang_path.read_text()) if sglang_path else read("sglang-default")
+    lines, _ = default_summary(read("defaults"))
+    lines += ["", *native_summary(sglang, read)]
+    lines += [
+        "",
+        "| FP32 Nano vs full-sequence HF | Cached steps | Max decode gap (nats) |",
+        "|---|---:|---:|",
+    ]
+    for length, count, _, peak in precision_gaps(read("hf-long"), read("fp32")):
+        lines.append(f"| {length:,} tokens | {count} | {peak:.6f} |")
+    lines += [
+        "",
+        "| BF16, Nano vs whole-prompt HF | Scores | Peak gap | Cached peak | Greedy | Stops | Different fields |",
+        "|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for label, ref, candidate in [
+        ("Standard text, 2K", "hf", "nanosgl-2048"),
+        ("4K and 8K text", "hf-long-whole", "nanosgl-long"),
+        ("Controlled images and video", "multimodal/hf", "multimodal/nanosgl"),
+        ("Photo and rover video", "multimodal/hf-natural", "multimodal/nanosgl-natural"),
+        ("Visual stress, 17", "multimodal/hf", "multimodal/nanosgl-17"),
+        ("Standard text, FA2, 512", "hf", "nanosgl-512"),
+        ("Standard text, FA2, 2K", "hf", "nanosgl-combined"),
+        ("4K and 8K text, FA2", "hf-long-whole", "nanosgl-long-graphs"),
+    ]:
+        nano = read(candidate)
+        metrics, failed = verdict(nano, read(ref))
+        count = sum(map(len, nano["logprobs"]))
+        greedy = f"{metrics['greedy_identical']}/{metrics['prompts']}"
+        result = ", ".join(failed) or "None"
+        stops = f"{metrics['prompts'] - metrics['stop_mismatches']}/{metrics['prompts']}"
+        lines.append(
+            f"| {label} | {count:,} | {metrics['max']:.6f} | {metrics['decode_max']:.6f} | {greedy} | {stops} | {result} |"
+        )
+
+    return "\n".join(lines)
 
 
 def candidates(spec: dict) -> dict[str, list[str]]:
@@ -669,11 +1266,81 @@ def write_tables() -> int:
     return int(not ok)
 
 
-def run(names: list[str]) -> int:
+def run_qwen(name: str, faults: bool) -> int:
+    """Stage the pinned HF and Nano runs together. Never replace a published report."""
+    spec = QWEN_MODELS[name]
+    base = ROOT / ".parity"
+    base.mkdir(exist_ok=True)
+    folder = Path(tempfile.mkdtemp(dir=base, prefix=f"{name}-"))
+    print(f"Staging {name} in {folder}", flush=True)
+    script = Path(__file__).resolve()
+    command = [sys.executable, script, "dump", "--model", spec["model"]]
+    hf = folder / "hf.json"
+    reference = [*command, "--engine", "hf", "--out", hf]
+    if "revision" in spec:
+        reference.extend(["--revision", spec["revision"]])
+    elif not Path(spec["model"]).is_dir():
+        make = script.with_name("make_tiny_checkpoints.py")
+        subprocess.run([sys.executable, make, Path(spec["model"]).parent, "--qwen3-5"], check=True)
+    subprocess.run(reference, check=True)
+    expected = json.loads(hf.read_text())
+    if expected["format_version"] != QWEN_FORMAT:
+        raise ValueError("Expected a cached Qwen reference")
+    optimized = {"max_extend_tokens": spec["chunk"], "cuda_graph_bs": [4, 8], "overlap": True}
+    # Change one thing at a time. A shorter chunk alone can move BF16 scores,
+    # so every deliberate fault uses the same single-shot schedule as the control.
+    eager = {"max_extend_tokens": max(map(len, expected["prompts"]))}
+    cases = candidates({"variants": {"combined": optimized}})
+    cases["nanosgl"] = ["--options", json.dumps(eager)]
+    if faults:
+        for fault in QWEN_FAULTS:
+            cases[f"broken-{fault}"] = [*cases["nanosgl"], "--fault", fault]
+    nano = [*command, "--engine", "nanosgl", "--reference", hf]
+    clean = folder / "nanosgl.json"
+    failed = False
+    for stem, args in cases.items():
+        path = folder / f"{stem}.json"
+        subprocess.run([*nano, *args, "--out", path], check=True)
+        result = json.loads(path.read_text())
+        # Test a deliberate fault against the healthy Nano run with identical
+        # settings. A pre-existing difference from HF must never count as a catch.
+        control = json.loads(clean.read_text()) if stem.startswith("broken-") else expected
+        measured, beyond = verdict(result, control)
+        if stem == "nanosgl-combined":
+            failed |= bool(compare([str(clean), str(path)]))
+        if stem.startswith("broken-"):
+            # A crash, a malformed report, or a tokenizer mismatch never counts as a catch.
+            numeric = set(beyond) - {
+                "prompt_id_mismatches",
+                "stop_mismatches",
+                "tokenized",
+                "greedy",
+                "finish",
+            }
+            detected = bool(numeric) and result["fault"] == stem.removeprefix("broken-")
+            status = f"caught on {', '.join(sorted(numeric))}" if detected else "NOT CAUGHT"
+            failed |= not detected
+        else:
+            status = f"FAIL on {', '.join(beyond)}" if beyond else "PASS"
+            failed |= bool(beyond)
+        print(
+            f"{path}: {status}\n  {' | '.join(cells(measured, exact=exact_replay(expected)))}",
+            flush=True,
+        )
+    return int(failed)
+
+
+def run(names: list[str], *, faults: bool = False) -> int:
     """Record every report of the named models (default: all), then rewrite the tables."""
-    if unknown := set(names) - set(MODELS):
+    if unknown := set(names) - set(MODELS) - set(QWEN_MODELS):
         raise ValueError(f"Not in MODELS: {', '.join(sorted(unknown))}")
     os.chdir(ROOT)  # Local checkpoints are named relative to the repository.
+    if any(name in QWEN_MODELS for name in names):
+        if any(name not in QWEN_MODELS for name in names):
+            raise ValueError("Run staged Qwen cases separately from published reports")
+        return max(run_qwen(name, faults) for name in names)
+    if faults:
+        raise ValueError("--faults applies to staged Qwen cases only")
     for name in names or MODELS:
         spec = MODELS[name]
         engine = spec.get("reference", "sglang")
@@ -682,27 +1349,37 @@ def run(names: list[str]) -> int:
         reference = folder / f"{engine}.json"
         script = Path(__file__).resolve()
         dump = [script, "dump", "--model", spec["model"]]
-        if engine == "hf" and not Path(spec["model"]).is_dir():
-            tiny = script.with_name("make_tiny_checkpoints.py")
-            subprocess.run([sys.executable, tiny, Path(spec["model"]).parent], check=True)
-        python = ROOT / ".parity/sglang/bin/python" if engine == "sglang" else sys.executable
-        if Path(python).exists():
-            command = [python, *dump, "--engine", engine, "--out", reference]
+        if engine == "hf":
+            if not Path(spec["model"]).is_dir():
+                tiny = script.with_name("make_tiny_checkpoints.py")
+                subprocess.run([sys.executable, tiny, Path(spec["model"]).parent], check=True)
+            command = [sys.executable, *dump, "--engine", engine, "--out", reference]
             command += ["--dtype", spec.get("dtype", "bfloat16")]
             if reference.exists():  # Keep the checkpoint revision the last run recorded.
                 revision = json.loads(reference.read_text()).get("model_commit")
                 command += ["--revision", revision] if revision else []
-            # Skip an optional JIT step that needs a newer nvcc than CUDA 12.8 has.
-            environment = {**os.environ, "SGLANG_ENABLE_JIT_DEEPGEMM": "0"}
-            subprocess.run(command, check=True, env=environment)
+            subprocess.run(command, check=True)
         elif not reference.exists():
-            raise SystemExit(f"{name}: install SGLang to record its reference; see --help")
+            raise SystemExit(f"Missing {reference}. Restore it or use dump --engine sglang.")
         else:
-            print(f"{name}: no SGLang environment, so {reference} is reused")
+            print(f"{name}: using the saved SGLang reference {reference}")
         nanosgl = [sys.executable, *dump, "--engine", "nanosgl", "--reference", reference]
         for stem, arguments in candidates(spec).items():
             subprocess.run([*nanosgl, *arguments, "--out", folder / f"{stem}.json"], check=True)
     return write_tables()
+
+
+def write_report(path, report: dict) -> None:
+    """Save compact Qwen text and visual scores to six decimals, leaving replay data exact."""
+    qwen = report["format_version"] == QWEN_FORMAT or "media" in report
+    digits = 6 if qwen else 5  # Preserve the earlier tables' five-decimal reports.
+    output = report.copy()
+    for key in ("logprobs", "top_logprobs"):
+        text = json.dumps(report[key], allow_nan=False)
+        output[key] = json.loads(text, parse_float=lambda number: round(float(number), digits))
+    validate_report(output)
+    separators = (",", ":") if qwen else None
+    Path(path).write_text(json.dumps(output, allow_nan=False, separators=separators) + "\n")
 
 
 def dump(args) -> None:
@@ -734,6 +1411,14 @@ def dump(args) -> None:
     if reference and revision != pinned:
         raise ValueError("The checkpoint is not the revision that the reference scored")
     options = json.loads(args.options)
+    if getattr(args, "long", False):
+        if args.engine != "hf":
+            raise ValueError("--long selects HF inputs. Nano follows its --reference.")
+        options["long"] = True
+    if getattr(args, "hf_prefill_length", None) is not None:
+        if args.engine != "hf" or args.hf_prefill_length < 1:
+            raise ValueError("--hf-prefill-length requires a positive HF chunk size")
+        options["chunk"] = args.hf_prefill_length
     if args.engine == "nanosgl":
         settings = {**options, "fault": args.fault}
         if "pp" in settings and "tp" in settings:
@@ -749,10 +1434,11 @@ def dump(args) -> None:
         )
         measured.update(prompts=reference["prompts"], continuations=reference["continuations"])
     else:
-        measured = {"hf": dump_hf, "sglang": dump_sglang}[args.engine](model_path, dtype)
-        measured.update(prompts=measured["tokenized"], continuations=measured["greedy"])
+        measured = {"hf": dump_hf, "sglang": dump_sglang}[args.engine](model_path, dtype, **options)
+        measured["prompts"] = measured["tokenized"]
+        measured.setdefault("continuations", measured["greedy"])
     packages = {}
-    for name in ("torch", "transformers", "flashinfer-python", "sglang"):
+    for name in ("torch", "transformers", "flashinfer-python", "sglang", "fla-core", "triton"):
         try:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -769,11 +1455,20 @@ def dump(args) -> None:
         "fault": args.fault,
         **measured,
     }
-    for key in ("logprobs", "top_logprobs"):  # Five decimals keep the files small.
-        text = json.dumps(report[key], allow_nan=False)
-        report[key] = json.loads(text, parse_float=lambda number: round(float(number), 5))
-    validate_report(report)
-    Path(args.out).write_text(json.dumps(report, allow_nan=False) + "\n")
+    if (reference or report)["format_version"] == QWEN_FORMAT:
+        long = (reference or options).get("long", False)
+        report.update(
+            format_version=QWEN_FORMAT,
+            score_domain="raw_checkpoint",
+            long=long,
+            stop_budget=LONG_TARGETS if long else QWEN_STOP_BUDGET,
+            stop_histories=(reference or report)["natural"],
+            checkpoint_sha256=checkpoint_digest(model_path),
+        )
+        report["manifest_sha256"] = replay_digest(report)
+        if reference and reference["manifest_sha256"] != report["manifest_sha256"]:
+            raise ValueError("The reference scored a different checkpoint or replay manifest")
+    write_report(args.out, report)
     print(f"{args.engine}: wrote {args.out}")
 
 
@@ -785,23 +1480,50 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     runner = commands.add_parser("run", help="Record reports for models in MODELS")
     runner.add_argument("names", nargs="*", help=f"Default: all of {', '.join(MODELS)}")
-    commands.add_parser("table", help="Rewrite the README tables from the reports")
+    runner.add_argument("--faults", action="store_true", help="Include deliberate Qwen faults")
+    summary = commands.add_parser("summary", help="Print Qwen3.8 results from saved reports")
+    sources = summary.add_mutually_exclusive_group()
+    sources.add_argument("--sglang", type=Path, help="Use a fresh sglang_default.py run")
+    sources.add_argument(
+        "--defaults",
+        type=Path,
+        nargs="?",
+        const=REPORTS / "qwen3.8-27b/defaults.json",
+        help="Show the BF16 comparison from the saved report or a fresh defaults.py run",
+    )
+    commands.add_parser("table", help="Rewrite the earlier models' tables from saved reports")
     comparer = commands.add_parser("compare", help="Check reports against a reference")
     comparer.add_argument("reports", nargs="+", help="The reference, then candidates")
-    comparer.add_argument("--limits", choices=list(LIMITS), default="dense")
+    comparer.add_argument(
+        "--limits",
+        choices=list(LIMITS),
+        default="dense",
+        help="Earlier models only. Qwen3.8 always checks exact saved values.",
+    )
     dumper = commands.add_parser("dump", help="Record one report; `run` calls this")
     dumper.add_argument("--engine", choices=["hf", "nanosgl", "sglang"], required=True)
     dumper.add_argument("--model", required=True)
     dumper.add_argument("--out", required=True)
     dumper.add_argument("--reference", help="nanosgl: the report whose token IDs to score")
+    dumper.add_argument("--hf-prefill-length", type=int, help="Diagnostic HF prompt chunk size")
+    dumper.add_argument(
+        "--long", action="store_true", help="HF: 4K and 8K prompts, 512 decode steps"
+    )
     dumper.add_argument("--options", default="{}", help="nanosgl LLM options as JSON")
-    dumper.add_argument("--fault", choices=["decode-rope-shift", "no-topk-renorm"])
+    dumper.add_argument("--fault", choices=["decode-rope-shift", "no-topk-renorm", *QWEN_FAULTS])
     dumper.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
     dumper.add_argument("--revision", help="Hub revision for a new reference")
     args = parser.parse_args()
     try:
         if args.command == "run":
-            return run(args.names)
+            return run(args.names, faults=args.faults)
+        if args.command == "summary":
+            if args.defaults:
+                lines, _ = default_summary(json.loads(args.defaults.read_text()))
+                print("\n".join(lines))
+            else:
+                print(qwen_summary(args.sglang))
+            return 0
         if args.command == "table":
             return write_tables()
         if args.command == "compare":

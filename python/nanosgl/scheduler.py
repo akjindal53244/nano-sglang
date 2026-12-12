@@ -14,9 +14,35 @@ from itertools import accumulate, chain
 import torch
 from nanosgl.config import Config
 from nanosgl.core import Batch, Output, Request, SamplingParams
-from nanosgl.engine import Engine, ForwardOutput, make_device_tensor, prepare_sampling_args
+from nanosgl.engine import (
+    Engine,
+    ForwardOutput,
+    make_device_tensor,
+    prepare_linear_metadata,
+    prepare_sampling_args,
+)
 from nanosgl.kvcache import KVCacheManager
-from nanosgl.utils import align_ceil, load_eos_token_ids
+from nanosgl.media import MediaPrompt
+from nanosgl.utils import align_ceil, load_eos_token_ids, load_tokenizer
+
+
+def unsupported_text_ids(hf_config, tokenizer) -> set[int]:
+    """Separate tokenizer IDs from the extra embedding rows and vision placeholders."""
+    vocab = tokenizer.get_vocab()
+    size = hf_config.text_config.vocab_size
+    excluded = set(range(size)).difference(vocab.values())
+    for name in (
+        "image_token_id",
+        "video_token_id",
+        "vision_start_token_id",
+        "vision_end_token_id",
+    ):
+        token = getattr(hf_config, name, None)
+        if token is not None and 0 <= token < size:
+            excluded.add(token)
+    if "<|vision_pad|>" in vocab:
+        excluded.add(vocab["<|vision_pad|>"])
+    return excluded
 
 
 class Scheduler:
@@ -27,7 +53,10 @@ class Scheduler:
     reached the CPU yet.
     """
 
-    def __init__(self, config: Config):
+    excluded_ids: frozenset[int] = frozenset()
+    sampling_mask: torch.Tensor | None = None
+
+    def __init__(self, config: Config, tokenizer=None):
         """Build the engine, then the bookkeeping around it: rows, KV allocator, and queues."""
         self.engine = Engine(config)
         self.config = config = self.engine.config  # Resolved backend and allocation page size.
@@ -44,11 +73,19 @@ class Scheduler:
         self.cache_manager = KVCacheManager(
             self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type
         )
+        self.eos_token_ids = load_eos_token_ids(config.model_path, config.hf_config)
+        if getattr(config.hf_config, "model_type", None) == "qwen3_5":
+            tokenizer = tokenizer if tokenizer is not None else load_tokenizer(config.model_path)
+            self.excluded_ids = frozenset(unsupported_text_ids(config.hf_config, tokenizer))
+            if self.eos_token_ids & self.excluded_ids:
+                raise ValueError("A stop token is outside the text tokenizer vocabulary")
+            mask = torch.zeros(config.model_config.vocab_size, dtype=torch.bool)
+            mask[list(self.excluded_ids)] = True
+            self.sampling_mask = mask.to(self.device)
         if config.overlap:
             # Startup created the page table and free list on the engine stream.
             # Wait once before the scheduler takes ownership of both.
             self.stream.wait_stream(self.engine.stream)
-        self.eos_token_ids = load_eos_token_ids(config.model_path, config.hf_config)
         self.pending: list[Request] = []  # Waiting, or partway through a chunked prefill.
         self.running: list[Request] = []  # Decoding. Lists keep the same order on every rank.
         self.in_flight: tuple[Batch, ForwardOutput] | None = None
@@ -62,8 +99,11 @@ class Scheduler:
         waiting = self.pending or self.running or self.in_flight
         return not (waiting or self.rejected or self.aborted)
 
-    def submit(self, uid: int, input_ids: list[int], params: SamplingParams) -> None:
+    def submit(self, uid: int, input_ids: list[int] | MediaPrompt, params: SamplingParams) -> None:
         """Queue a request. If it cannot run, the next step returns its error."""
+        media = input_ids if isinstance(input_ids, MediaPrompt) else None
+        if media is not None:
+            input_ids = media.input_ids
         room = self.engine.max_seq_len - len(input_ids)
         if not input_ids or room < 1:
             error = (
@@ -86,9 +126,26 @@ class Scheduler:
             error = f"Prompt token IDs must be integers in [0, {vocab_size})."
             self.rejected.append(Output(uid, None, error=error))
             return
+        forbidden = self.excluded_ids.intersection(ids)
+        if media is not None:
+            # The frontend validated the pixels before submission. Later
+            # pipeline stages receive only the IDs and rotary coordinates.
+            config = self.config.hf_config
+            forbidden = forbidden.difference(
+                (
+                    config.image_token_id,
+                    config.video_token_id,
+                    config.vision_start_token_id,
+                    config.vision_end_token_id,
+                )
+            )
+        if forbidden:
+            error = "Text prompts cannot contain media placeholders or unassigned token IDs."
+            self.rejected.append(Output(uid, None, error=error))
+            return
         # Clip a copy: callers often share one SamplingParams between prompts.
         params = replace(params, max_tokens=min(params.max_tokens, room))
-        self.pending.append(Request(uid, ids, params))
+        self.pending.append(Request(uid, ids, params, media=media))
 
     def abort(self, uid: int) -> None:
         """Stop a request wherever it is. It returns no more tokens."""
@@ -156,21 +213,33 @@ class Scheduler:
         admitted. The budget may cut a prompt: the rest follows as a later chunk.
         """
         budget = self.config.max_extend_tokens
+        hybrid = self.config.attention_backend.startswith("sdpa") and not self.config.fp32_decoder
         reserved = sum(
             self._future_kv_tokens(r.cached_len, r.max_total_len - 1) for r in self.running
         )
         scheduled = []
         for request in self.pending:
+            # Keep a long hybrid prompt's chunk boundaries independent of its
+            # neighbours. Short prompts that fit still share the same batch.
+            if hybrid and scheduled and request.prompt_len > budget:
+                break
             if budget == 0 or (request.table_idx < 0 and not self._admit(request, reserved)):
                 break
             reserved += self._future_kv_tokens(request.cached_len, request.max_total_len - 1)
             request.scheduled_len = min(request.cached_len + budget, request.prompt_len)
             budget -= request.num_new_tokens
             scheduled.append(request)
+            if hybrid and request.cached_len:
+                break
         # An unfinished prompt keeps its place at the front of the queue.
         chunks = [r for r in scheduled if r.is_prefill_chunk]
         self.pending = chunks + self.pending[len(scheduled) :]
-        return Batch(scheduled, "prefill") if scheduled else None
+        if not scheduled:
+            return None
+        batch = Batch(scheduled, "prefill")
+        if hybrid and scheduled[0].cached_len:
+            batch.prefill_padding = budget
+        return batch
 
     def _admit(self, request: Request, reserved: int) -> bool:
         """Give a new request a row and its cached prefix, if its KV budget fits."""
@@ -201,6 +270,24 @@ class Scheduler:
         positions = list(chain(*(range(r.cached_len, r.scheduled_len) for r in reqs)))
         token_rows = list(chain(*([r.table_idx] * r.num_new_tokens for r in reqs)))
         batch.positions = make_device_tensor(positions, torch.int32, device)
+        if batch.is_prefill and any(r.media is not None for r in reqs):
+            # Slice the complete grid, even when a chunk starts inside an image.
+            # Text in the same batch has three identical position axes.
+            coords = [
+                r.media.positions[:, r.cached_len : r.scheduled_len]
+                if r.media is not None
+                else torch.arange(r.cached_len, r.scheduled_len).expand(3, -1)
+                for r in reqs
+            ]
+            grid = torch.empty(
+                3, len(positions), dtype=torch.long, pin_memory=device.type == "cuda"
+            )
+            torch.cat(coords, dim=1, out=grid)
+            batch.rotary_positions = grid.to(device, non_blocking=True)
+        elif batch.is_decode and any(r.rope_delta for r in reqs):
+            batch.rotary_positions = make_device_tensor(
+                [r.cached_len + r.rope_delta for r in reqs], torch.int32, device
+            )
         token_rows = make_device_tensor(token_rows, torch.int64, device)
         batch.out_loc = self.engine.page_table[token_rows, batch.positions.long()]  # [T] KV slots
         batch.rows = make_device_tensor([r.table_idx for r in reqs], torch.int64, device)
@@ -214,8 +301,11 @@ class Scheduler:
                 [e - 1 for e in ends], torch.int64, device
             )
         self.engine.attn_backend.prepare_metadata(batch)
+        if getattr(self.engine, "state_pool", None) is not None:
+            prepare_linear_metadata(batch, self.engine.state_pool)
         vocab_size = self.config.model_config.vocab_size
         batch.sampling_args = prepare_sampling_args(batch, device, vocab_size)
+        batch.sampling_args.excluded = self.sampling_mask
         batch.emits = [not r.is_prefill_chunk for r in batch.reqs]
 
     def _run_batch(self, batch: Batch) -> ForwardOutput:

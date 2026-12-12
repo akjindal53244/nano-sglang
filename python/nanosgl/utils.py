@@ -42,23 +42,27 @@ def load_eos_token_ids(model_path: str, hf_config: PretrainedConfig) -> set[int]
     """Stop tokens from both configs: generation_config.json often lists more."""
     # A multimodal checkpoint may name its stop token only in the text decoder's config.
     text_config = getattr(hf_config, "text_config", None) or hf_config
-    sources = [hf_config.eos_token_id, text_config.eos_token_id]
+    sources = [getattr(c, "eos_token_id", None) for c in (hf_config, text_config)]
     try:
         sources.append(GenerationConfig.from_pretrained(model_path).eos_token_id)
     except OSError:  # The file is optional.
         pass
-    return {
-        i for ids in sources for i in (ids if isinstance(ids, list) else [ids]) if i is not None
-    }
+    ids = {i for ids in sources for i in (ids if isinstance(ids, list) else [ids]) if i is not None}
+    limit = getattr(text_config, "vocab_size", None)
+    if any(type(i) is not int or i < 0 or (limit is not None and i >= limit) for i in ids):
+        raise ValueError("Stop token outside the checkpoint vocabulary")
+    return ids
 
 
 def download_hf_weight(model_path: str) -> str:
-    """A local folder with the checkpoint's safetensors files, downloaded if it is a Hub name."""
+    """Resolve model, index, config and tokenizer to one local snapshot."""
     if os.path.isdir(model_path):
         return model_path
     # Mistral repos add consolidated.safetensors: the same weights, other names.
     return snapshot_download(
-        model_path, allow_patterns=["*.safetensors"], ignore_patterns=["consolidated*"]
+        model_path,
+        allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.model", "*.txt", "*.tiktoken"],
+        ignore_patterns=["consolidated*"],
     )
 
 

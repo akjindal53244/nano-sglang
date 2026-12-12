@@ -1,7 +1,8 @@
 # Follow-up work
 
 - [ ] **Benchmark attention backends on RTX PRO 6000 Blackwell with larger models.**
-  Keep `fi` as the working SM120 default. Compare prefill and decode separately,
+  Keep `fi` for the original decoders on SM120 and eager SDPA for Qwen3.8.
+  Compare prefill and decode separately,
   including `fi,trtllm` (FA2 prefill, XQA decode), longer contexts, and larger
   batches. Investigate SM120-compatible cuDNN/FMHAv2 prefill before changing the
   default. Validate numerical accuracy, paged KV access, prefix reuse, chunked
@@ -15,7 +16,19 @@
   ranks sharing it over loopback TCP. Real interconnects and memory limits per GPU
   are untested.
 
-- [ ] **Design Qwen3.8-27B support.** Its hybrid linear/full-attention decoder
-  needs recurrent state, new layer and weight mappings, output gates, partial
-  RoPE, and compatible configuration/tokenizer handling. Treat multimodal input
-  and prefix caching of recurrent state as explicit design work.
+- [ ] **Extend [Qwen3.8 text validation](docs/parity/README.md#qwen38-text-decoder).**
+  Investigate the remaining [paged FA2](docs/parity/README.md#why-v0-defaults-to-eager-sdpa)
+  differences against whole-prompt HF. Keep the fixed histories for
+  [diagnostics](docs/parity/README.md#forced-sglang-diagnostic) separate
+  from [stock SGLang](docs/parity/README.md#independent-sglang-decode-check).
+  Compare future kernels with
+  the [FP32 replay](docs/parity/README.md#checking-the-decoder-in-fp32)
+  and replay the same targets in vLLM. Check BF16 drift before
+  enabling more kernel fusions.
+  Measure long-prefix KV gathers during chunked prefill. Before sharing
+  prefixes, include the visual inputs and rotary coordinates in the cache key
+  and restore the matching recurrent state.
+
+- [ ] **Extend [visual validation](docs/parity/README.md#image-and-video-replays).**
+  Check long visual continuations and measure vision latency before sharing
+  encoder outputs between turns.

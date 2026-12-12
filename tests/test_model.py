@@ -53,7 +53,11 @@ def tp(monkeypatch):
 def rope_table(rope_scaling, base=BASE):
     """Our cos/sin table [MAX_POSITION, HEAD_DIM] for a rope_scaling setting."""
     config = SimpleNamespace(
-        head_dim=HEAD_DIM, rope_theta=base, max_position=MAX_POSITION, rope_scaling=rope_scaling
+        head_dim=HEAD_DIM,
+        rotary_dim=HEAD_DIM,
+        rope_theta=base,
+        max_position=MAX_POSITION,
+        rope_scaling=rope_scaling,
     )
     return RotaryEmbedding(config).cos_sin_cache
 
@@ -67,7 +71,7 @@ def hf_tables(rope_scaling):
         max_position_embeddings=MAX_POSITION,
         rope_scaling=copy.deepcopy(rope_scaling),
     )
-    rotary = LlamaRotaryEmbedding(config, device="cpu")
+    rotary = LlamaRotaryEmbedding(config)
     cos, sin = rotary(torch.empty(1, 1, HEAD_DIM), torch.arange(MAX_POSITION).unsqueeze(0))
     # HF repeats each frequency across the two halves. Our kernel stores one
     # copy of cos followed by one copy of sin, each with head_dim // 2 columns.
@@ -116,7 +120,7 @@ def test_llama3_rope_without_a_transition_band_cuts_off_sharply():
 
     Like SGLang, slow that wave down with the longer ones.
     """
-    config = SimpleNamespace(head_dim=HEAD_DIM, rope_theta=BASE, rope_scaling=None)
+    config = SimpleNamespace(rotary_dim=HEAD_DIM, rope_theta=BASE, rope_scaling=None)
     plain, _ = rope_frequencies(config)
     waves = 2 * math.pi / plain
     limit = waves[9].item()
@@ -208,7 +212,7 @@ def test_packed_loaders_place_each_rank_shard(tp):
     """The fused QKV and gate_up loaders put a rank's slice at its offset in the packed weight."""
     config = SimpleNamespace(
         num_qo_heads=8, num_kv_heads=4, head_dim=2, hidden_size=4, intermediate_size=4,
-        rms_norm_eps=1e-6,
+        rms_norm_eps=1e-6, attn_output_gate=False, is_qwen3_5=False,
     )  # fmt: skip
     k_proj = torch.arange(32.0).view(8, 4)  # Four KV heads of two rows each.
     gate, up = torch.arange(16.0).view(4, 4), -torch.arange(16.0).view(4, 4)
@@ -281,7 +285,7 @@ def test_prefill_projects_only_the_last_token_of_each_request():
     decoder = object.__new__(DecoderForCausalLM)
     torch.nn.Module.__init__(decoder)
     decoder.rope, decoder.lm_head = None, lambda hidden: hidden
-    decoder.model = lambda batch, backend, rope: torch.arange(5.0).unsqueeze(1)  # [T=5, H=1]
+    decoder.model = lambda batch, backend, rope, lengths: torch.arange(5.0).unsqueeze(1)
     prefill = SimpleNamespace(is_prefill=True, last_token_indices=torch.tensor([2, 4]))
     assert decoder.forward(prefill, None).flatten().tolist() == [2, 4]  # Two prompts: 3 + 2.
     assert decoder.forward(SimpleNamespace(is_prefill=False), None).shape == (5, 1)  # Decode.
@@ -322,6 +326,7 @@ def tiny_config(architecture="LlamaForCausalLM", tie=False, **sizes):
     }  # fmt: skip
     return SimpleNamespace(
         architecture=architecture, rms_norm_eps=1e-6, tie_word_embeddings=tie, num_experts=2,
+        attn_output_gate=False, is_qwen3_5=False, layer_types=(),
         num_experts_per_tok=1, moe_intermediate_size=128, norm_topk_prob=True,
         **{**defaults, **sizes},
     )  # fmt: skip
@@ -352,7 +357,7 @@ def test_packed_projections_must_each_fill_their_own_rows(tp, monkeypatch, tmp_p
     """Reject mismatched projection sizes even when their combined size is correct."""
     from safetensors.torch import save_file
 
-    monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config: None)
+    monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config, max_seq_len: None)
     tensors = llama_checkpoint(tie=False)
     # An extra row in one projection and a missing row in the next preserve the total
     # element count, but one row is written twice and another never gets a weight.
@@ -370,7 +375,7 @@ def test_weight_loading_fills_every_parameter_or_fails(tp, monkeypatch, tmp_path
     """Loading handles tied and multimodal checkpoints, and fails on a missing or repeated slice."""
     from safetensors.torch import save_file
 
-    monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config: None)
+    monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config, max_seq_len: None)
     tensors = llama_checkpoint(tie)
 
     def load():
@@ -416,7 +421,7 @@ def test_weight_loading_fills_every_parameter_or_fails(tp, monkeypatch, tmp_path
 )
 def test_every_architecture_keeps_its_checkpoint_keys_and_shapes(tp, monkeypatch, architecture):
     """Each family builds parameters with the names and shapes its checkpoint loader expects."""
-    monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config: None)
+    monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config, max_seq_len: None)
     sizes = {"num_layers": 2, "vocab_size": 10, "hidden_size": 128, "intermediate_size": 256}
     with torch.device("meta"):
         model = create_model(tiny_config(architecture, head_dim=64, **sizes))

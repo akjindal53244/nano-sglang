@@ -1,21 +1,27 @@
 """Serving on a CPU: text deltas, the HTTP contract, and both sides of the queue and the pipe."""
 
 import asyncio
+import hashlib
 import json
 import multiprocessing
+import os
 import queue
 import signal
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 import torch
+from jinja2 import TemplateError
 from nanosgl.config import Config, parse_args
 from nanosgl.core import Output, SamplingParams
+from nanosgl.media import MediaPrompt
 from nanosgl.server import (
     ChatCompletionRequest,
     Frontend,
     IncrementalDecoder,
+    PromptEncoder,
     _receive,
     create_app,
     launch_server,
@@ -135,9 +141,221 @@ def test_chat_template_token_ids_are_not_tokenized_twice():
     tokenizer.apply_chat_template.return_value = [1, 2, 3]
     assert tokenize(tokenizer, CHAT) == [1, 2, 3]
     tokenizer.apply_chat_template.assert_called_once_with(
-        CHAT, tokenize=True, add_generation_prompt=True
+        CHAT, tokenize=True, add_generation_prompt=True, return_dict=False
     )
     tokenizer.encode.assert_not_called()
+
+
+@pytest.mark.skipif(not os.getenv("NANOSGL_QWEN_PATH"), reason="requires local Qwen3.8 tokenizer")
+def test_pinned_qwen_chat_template():
+    """Check Qwen3.8-27B revision 37561816 offline, including Jinja's omitted defaults."""
+    tokenizer = load_tokenizer(os.environ["NANOSGL_QWEN_PATH"])
+    messages = [{"role": "user", "content": "What is 2+2?"}]
+    default = tokenize(tokenizer, messages)
+    digest = hashlib.sha256(json.dumps(default, separators=(",", ":")).encode()).hexdigest()
+    assert digest == "0f432a0458254032320c9a9d07b93129ada0e907181577f614d9ba8e5890afa3"
+    assert default == tokenize(tokenizer, messages, reasoning_effort="xhigh")
+    for effort, length in [("low", 47), ("medium", 17), ("xhigh", 59)]:
+        ids = tokenize(tokenizer, messages, reasoning_effort=effort)
+        assert len(ids) == length and ids[-2:] == [248068, 198]
+    disabled = tokenize(tokenizer, messages, enable_thinking=False)
+    assert len(disabled) == 19 and disabled[-4:] == [248068, 271, 248069, 271]
+    history = [
+        {"role": "system", "content": "Answer directly."},
+        *messages,
+        {"role": "assistant", "content": "4", "reasoning_content": "Add two pairs."},
+        {"role": "user", "content": "用中文回答"},
+    ]
+    for preserve in [True, False]:
+        ids = tokenize(tokenizer, history, preserve_thinking=preserve)
+        assert ("Add two pairs." in tokenizer.decode(ids)) is preserve
+
+
+def test_chat_options_and_assistant_reasoning_reach_the_template(monkeypatch):
+    """Forward only supplied options. Preserve explicit False and separate history fields."""
+    template = Mock(return_value=[1, 5])
+    tokenizer = fake_tokenizer(apply_chat_template=template)
+    frontend = make_frontend(monkeypatch, (5, "length"), tokenizer=tokenizer)
+    app = create_app(frontend)
+    messages = [
+        *CHAT,
+        {"role": "assistant", "content": "Hello", "reasoning_content": "Greet them."},
+        *CHAT,
+    ]
+    defaults = {"tokenize": True, "add_generation_prompt": True, "return_dict": False}
+    assert post(app, messages=messages, reasoning_effort="low", preserve_thinking=False)[0] == 200
+    template.assert_called_once_with(
+        messages, **defaults, reasoning_effort="low", preserve_thinking=False
+    )
+    assert post(app, messages=CHAT, enable_thinking=False, reasoning_effort=None)[0] == 200
+    template.assert_called_with(CHAT, **defaults, enable_thinking=False)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"prompt": "raw", "enable_thinking": False},
+        {"prompt": "raw", "preserve_thinking": True},
+        {"messages": CHAT, "enable_thinking": False, "reasoning_effort": "low"},
+        {"messages": CHAT, "reasoning_effort": "high"},
+        {"messages": [{**CHAT[0], "reasoning_content": "assistant only"}]},
+        {"messages": [{**CHAT[0], "image": "photo.jpg"}]},
+        {"messages": [{"role": "user", "content": [{"type": "video", "video": "clip"}]}]},
+        {"messages": CHAT, "image_url": "photo.jpg"},
+        {"messages": [], "prompt": "raw"},
+    ],
+)
+def test_invalid_chat_options_and_media_never_reach_the_scheduler(monkeypatch, body):
+    """Reject unsupported options and malformed messages before submitting a request."""
+    frontend = make_frontend(monkeypatch, (5, "length"))
+    assert post(create_app(frontend), **body)[0] in (400, 422)
+    assert not frontend.requests.sent
+
+
+def test_structured_text_uses_the_existing_template(monkeypatch):
+    """Text blocks work on a text-only checkpoint and preserve their exact spacing."""
+    template = Mock(return_value=[42])
+    tokenizer = fake_tokenizer(apply_chat_template=template)
+    frontend = make_frontend(monkeypatch, (5, "length"), tokenizer=tokenizer)
+    parts = [{"type": "text", "text": s} for s in ("describe ", "this")]
+    assert post(create_app(frontend), messages=[{"role": "user", "content": parts}])[0] == 200
+    assert template.call_args.args[0] == [{"role": "user", "content": "describe this"}]
+    assert frontend.requests.sent[0][1] == [42]
+
+
+def test_http_forwards_the_prepared_prompt_for_stream_and_whole_reply(monkeypatch):
+    """Preserve media order and thinking options through both HTTP response modes."""
+    frontend = make_frontend(monkeypatch, (5, "length"))
+    app = create_app(frontend)
+    processor = frontend.encoder.media = Mock()
+    blocks = [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}},
+        {"type": "text", "text": "Does the clip match?"},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,Yg=="}},
+    ]
+    messages = [{"role": "user", "content": blocks}]
+    for stream in (False, True):
+        status, body = post(app, messages=messages, stream=stream, enable_thinking=False)
+        assert status == 200 and b"<5>" in body
+        assert processor.prepare.call_args.args == (messages,)
+        assert processor.prepare.call_args.kwargs["enable_thinking"] is False
+        assert frontend.requests.sent[-1][1] is processor.prepare.return_value
+    # A corrupt video must fail before SSE sends HTTP 200 and starts its first event.
+    processor.prepare.side_effect = ValueError("invalid MP4")
+    assert post(app, messages=messages, stream=True)[0] == 400
+    assert len(frontend.requests.sent) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_processor_failures_reach_the_server_error_handler(monkeypatch, stream):
+    """FastAPI sends 500 and reraises unexpected failures before any stream starts."""
+    frontend = make_frontend(monkeypatch, (5, "length"))
+    processor = frontend.encoder.media = Mock()
+    processor.prepare.side_effect = RuntimeError("processor bug")
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
+    messages = [{"role": "user", "content": [image]}]
+    app = create_app(frontend)
+    with pytest.raises(RuntimeError, match="processor bug"):
+        post(app, messages=messages, stream=stream)
+    assert not frontend.requests.sent
+    assert post(app, prompt="hi")[0] == 200
+
+
+def small_media():
+    """One page for positions and three for the storage behind a one-byte slice."""
+    pixels = torch.zeros(8193, dtype=torch.uint8)[:1]
+    return MediaPrompt([42], torch.zeros(3, 1), 0, {"pixel_values": pixels})
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_queue_reserves_shared_bytes_before_http_success(monkeypatch, stream):
+    """One prompt fits. A second can enter as soon as the first releases its pixels."""
+    frontend = make_frontend(monkeypatch, (5,))
+    app = create_app(frontend)
+    scheduler = frontend.requests
+    submitted = asyncio.Event()
+    space = SimpleNamespace(f_frsize=4096, f_blocks=8, f_bavail=8)
+    monkeypatch.setattr("nanosgl.server.os.statvfs", lambda path: space)
+    frontend.encoder.encode = lambda prompt, **kw: small_media() if prompt == "image" else [7]
+    put = scheduler.put
+
+    def enqueue(message):
+        put(message)
+        submitted.set()
+
+    scheduler.put = enqueue
+
+    async def check():
+        first = asyncio.create_task(chat(app, prompt="image", stream=stream))
+        await submitted.wait()
+        uid, prompt, _ = scheduler.sent.pop()
+        assert prompt.positions.is_shared() and prompt.inputs["pixel_values"].is_shared()
+        space.f_bavail -= 4
+        scheduler.script = [(6, "length")]
+        status, body = await chat(app, prompt="image", stream=stream)
+        assert status == 503 and b"shared memory" in body
+        assert not scheduler.sent
+        assert (await chat(app, prompt="text"))[0] == 200
+
+        # Simulate the scheduler dropping its last reference after prefill.
+        pixels = weakref.ref(prompt.inputs["pixel_values"])
+        del prompt
+        assert pixels() is None and not first.done()
+        space.f_bavail += 4
+        assert (await chat(app, prompt="image", stream=stream))[0] == 200
+        scheduler.inbox.append([Output(uid, 6, "length")])
+        frontend.receive()
+        assert (await first)[0] == 200
+
+    asyncio.run(asyncio.wait_for(check(), timeout=5))
+    assert not frontend.pending
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "image_url", "image_url": {"url": "file:///tmp/photo.jpg"}},
+        {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
+        {"type": "image_url", "image_url": {"url": "data:video/mp4;base64,YQ=="}},
+        {"type": "image", "image": "photo.jpg"},
+        {"type": "text", "text": "hi", "image": "photo.jpg"},
+        {"type": "video_url", "image_url": {"url": "data:image/png;base64,YQ=="}},
+    ],
+)
+def test_http_never_passes_file_or_network_references_to_the_processor(monkeypatch, block):
+    """HTTP accepts only explicitly typed inline media, unlike the local shell."""
+    frontend = make_frontend(monkeypatch)
+    frontend.encoder.media = Mock()
+    status, _ = post(create_app(frontend), messages=[{"role": "user", "content": [block]}])
+    assert status == 422
+    frontend.encoder.media.prepare.assert_not_called()
+    assert not frontend.requests.sent
+
+
+def test_stream_and_whole_reply_keep_generated_thinking_markers(monkeypatch):
+    """Clients receive the same raw output even when the closing marker spans deltas."""
+    pieces = ["note", "</thi", "nk>", "\n\nanswer"]
+    tokenizer = fake_tokenizer(decode=lambda ids: "".join(pieces[i] for i in ids))
+    frontend = make_frontend(monkeypatch, (0,), (1,), (2,), (3, "length"), tokenizer=tokenizer)
+    app = create_app(frontend)
+    _, whole = post(app, messages=CHAT)
+    _, stream = post(app, messages=CHAT, stream=True)
+    *events, _, _ = stream.decode().split("\n\n")
+    deltas = [json.loads(event[6:])["choices"][0]["delta"]["content"] for event in events]
+    content = json.loads(whole)["choices"][0]["message"]["content"]
+    assert content == "".join(deltas) == "".join(pieces)
+
+
+def test_http_keeps_the_original_model_name_after_snapshot_resolution(monkeypatch):
+    """Advertise the requested model ID and keep the local snapshot path private."""
+    frontend = make_frontend(monkeypatch, (5, "length"))
+    frontend.config = Config("/snapshot", served_model_name="model")
+    app = create_app(frontend)
+    models = next(route.endpoint for route in app.routes if route.path == "/v1/models")
+    assert asyncio.run(models())["data"][0]["id"] == "model"
+    assert post(app, messages=CHAT, model="/snapshot")[0] == 404
+    status, body = post(app, messages=CHAT)
+    assert status == 200 and json.loads(body)["model"] == "model"
 
 
 def test_legacy_chat_template_loads_from_a_local_snapshot(monkeypatch, tmp_path):
@@ -237,9 +455,10 @@ def test_streaming_sends_one_event_per_token_and_then_done(monkeypatch):
     assert frontend.pending == {}
 
 
-def test_a_request_that_cannot_be_tokenized_fails_alone(monkeypatch):
+@pytest.mark.parametrize("error", [ValueError, TemplateError])
+def test_a_request_that_cannot_be_tokenized_fails_alone(monkeypatch, error):
     """A wrong model is 404 and a template error 400: neither reaches the scheduler or stops it."""
-    tokenizer = fake_tokenizer(apply_chat_template=Mock(side_effect=ValueError("invalid roles")))
+    tokenizer = fake_tokenizer(apply_chat_template=Mock(side_effect=error("invalid roles")))
     frontend = make_frontend(monkeypatch, (5, "length"), tokenizer=tokenizer)
     app = create_app(frontend)
     assert post(app, model="another-model", prompt="hi")[0] == 404
@@ -325,9 +544,14 @@ def test_an_idle_scheduler_wakes_every_second(monkeypatch):
     assert requests.get.call_count == 1
 
 
-def test_every_rank_receives_the_same_requests(monkeypatch):
-    """Rank 0 broadcasts what it read from the queue; a rank without a queue returns the same."""
-    requests = [(0, [1, 2], SamplingParams()), (1, None, None)]
+@pytest.mark.parametrize("pipeline", [False, True], ids=["tp", "pp"])
+def test_every_rank_receives_the_same_requests(monkeypatch, pipeline):
+    """Only the ranks that run the vision encoder need image and video patches."""
+    media = small_media()
+    media.inputs["pixel_values_videos"] = torch.ones(2, 3)
+    media.delta = -3
+    params = SamplingParams()
+    requests = [(0, [1, 2], params), (1, None, None), (2, media, params), None]
     inbox, wire = queue.Queue(), {}
     for request in requests:
         inbox.put(request)
@@ -339,7 +563,9 @@ def test_every_rank_receives_the_same_requests(monkeypatch):
         "broadcast_object_list",
         lambda packet, src, group: wire.update(packet=list(packet)),
     )
-    assert _receive(inbox, "gloo group", idle=False) == requests  # Rank 0 reads the queue.
+    first = _receive(inbox, "gloo group", idle=False, pipeline=pipeline)
+    assert first == requests and first[2][1] is media
+    assert set(media.inputs) == {"pixel_values", "pixel_values_videos"}
     monkeypatch.setattr(
         torch.distributed, "broadcast", lambda count, src, group: count.fill_(wire["count"])
     )
@@ -348,7 +574,13 @@ def test_every_rank_receives_the_same_requests(monkeypatch):
         "broadcast_object_list",
         lambda packet, src, group: packet.__setitem__(slice(None), wire["packet"]),
     )
-    assert _receive(None, "gloo group", idle=False) == requests  # The others have no queue.
+    later = _receive(None, "gloo group", idle=False, pipeline=pipeline)
+    assert later[:2] == requests[:2] and later[3:] == [None]
+    uid, prompt, sampling = later[2]
+    assert uid == 2 and sampling == params
+    assert prompt.input_ids == media.input_ids and prompt.delta == -3
+    assert torch.equal(prompt.positions, media.positions)
+    assert prompt.inputs == ({} if pipeline else media.inputs)
 
 
 def test_scheduler_process_turns_messages_into_submits_aborts_and_outputs(monkeypatch):
@@ -410,6 +642,31 @@ def test_scheduler_process_turns_messages_into_submits_aborts_and_outputs(monkey
     assert replies.recv() == "ready" and not replies.poll() and len(calls) == 4
 
 
+def test_scheduler_loop_does_not_keep_the_last_media_alive(monkeypatch):
+    """When the scheduler releases a prompt, an idle worker must give back its storage."""
+    requests = queue.Queue()
+    prompt = small_media()
+    pixels = weakref.ref(prompt.inputs["pixel_values"])
+    requests.put((0, prompt, SamplingParams()))
+    del prompt
+
+    def step():
+        assert pixels() is None
+        requests.put(None)
+
+    scheduler = SimpleNamespace(
+        engine=SimpleNamespace(cpu_group=None),
+        idle=False,
+        submit=lambda *args: None,
+        step=step,
+        shutdown=lambda: None,
+    )
+    monkeypatch.setattr("nanosgl.scheduler.Scheduler", lambda config: scheduler)
+    monkeypatch.setattr("nanosgl.server.signal.signal", Mock())
+    monkeypatch.setattr("nanosgl.server.mp.parent_process", Mock())
+    run_scheduler(Config("unused"), requests, None)
+
+
 def test_shell_keeps_the_conversation_and_forgets_a_turn_that_failed(monkeypatch, capsys):
     """Each turn sends the whole history. A failed turn is dropped from it; /reset clears it."""
     typed = iter(["hi", "a very long message", "next", "/reset", "again", "/exit"])
@@ -439,6 +696,86 @@ def test_shell_keeps_the_conversation_and_forgets_a_turn_that_failed(monkeypatch
         ["again"],
     ]
     assert "<5><6>" in capsys.readouterr().out and not steps
+
+
+@pytest.mark.parametrize("marker", [["<think>\n"], ["<think>", "\n"], ["<", "think", ">\n"]])
+@pytest.mark.parametrize("closed", [False, True])
+def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch, marker, closed):
+    """A complete thought can be hidden. A truncated reply must survive the next turn."""
+    typed = iter(["hi", "next", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(typed))
+    chats = []
+
+    def template(history, **kwargs):
+        """Record a snapshot before the shell appends its next reply."""
+        chats.append((list(history), kwargs))
+        return [0, *range(3, 3 + len(marker))]
+
+    pieces = {
+        0: "assistant\n",
+        1: "note</thi" if closed else "no",
+        2: "nk>answer" if closed else "te",
+    }
+    pieces.update(enumerate(marker, start=3))
+    tokenizer = fake_tokenizer(
+        apply_chat_template=template, decode=lambda ids: "".join(pieces[i] for i in ids)
+    )
+    monkeypatch.setattr("nanosgl.server.load_tokenizer", lambda path: tokenizer)
+    steps = [[Output(0, 1)], [Output(0, 2, "length")], [Output(1, EOS, "stop")]]
+    config = Config("model", shell=True, reasoning_effort="medium", preserve_thinking=False)
+    shell(config, Mock(), Mock(recv=lambda: steps.pop(0)), workers=[])
+    history, options = chats[1]
+    if closed:
+        assert history[1] == {"role": "assistant", "content": "answer", "reasoning_content": "note"}
+    else:
+        assert history[1] == {"role": "assistant", "content": "note"}
+    assert options["reasoning_effort"] == "medium" and options["preserve_thinking"] is False
+    assert "enable_thinking" not in options
+
+
+def test_shell_attachments_are_local_and_follow_the_conversation(monkeypatch, capsys):
+    """Failed attachments are forgotten, successful ones stay until /reset."""
+    typed = iter(
+        [
+            "/video",
+            "/image missing.jpg what?",
+            "/video a.mp4 what color?",
+            "again",
+            "/reset",
+            "hi",
+            "/exit",
+        ]
+    )
+    monkeypatch.setattr("builtins.input", lambda prompt: next(typed))
+    monkeypatch.setattr("nanosgl.server.load_tokenizer", lambda path: fake_tokenizer())
+    prepared = SimpleNamespace(input_ids=[42])
+    histories = []
+
+    def prepare(messages, **options):
+        """Record history before the shell appends new messages."""
+        histories.append(list(messages))
+        if len(histories) == 1:
+            raise ValueError("bad image")
+        assert options["enable_thinking"] is False
+        return prepared
+
+    monkeypatch.setattr(PromptEncoder, "media", SimpleNamespace(prepare=prepare))
+    requests = Mock()
+    replies = Mock(recv=lambda: [Output(0, 5, "length")])
+    shell(Config("model", shell=True, enable_thinking=False), requests, replies, workers=[])
+    out = capsys.readouterr().out
+    assert "Usage" in out and "bad image" in out
+    assert histories[1] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "video", "video": "a.mp4"},
+                {"type": "text", "text": "what color?"},
+            ],
+        }
+    ]
+    assert histories[2][0] == histories[1][0] and len(histories[2]) == 3
+    assert [c.args[0][1] for c in requests.put.call_args_list] == [prepared, prepared, [0]]
 
 
 def test_waiting_for_a_reply_ends_when_a_scheduler_has_died(monkeypatch):
@@ -481,10 +818,11 @@ def test_a_stop_signal_interrupts_the_server_once(monkeypatch, when):
     stuck = Mock(is_alive=lambda: True)  # A scheduler that outlives the wait.
     stuck.join = lambda timeout: signalled() or events.append("join")
     stuck.kill = lambda: signalled() or events.append("kill")
-    context = Mock(Pipe=lambda duplex: (replies, Mock()), Process=lambda **kwargs: stuck)
+    context = Mock(Pipe=lambda duplex: (replies, Mock()), Process=Mock(return_value=stuck))
     context.Queue = lambda: Mock(put=events.append)
     serve = Mock(side_effect=lambda app, **kwargs: when == "serving" and signalled(first=True))
     monkeypatch.setattr("nanosgl.server.mp.get_context", lambda method: context)
+    monkeypatch.setattr("nanosgl.server.download_hf_weight", resolve := Mock(return_value="/local"))
     monkeypatch.setattr("nanosgl.server.signal.signal", handlers.__setitem__)
     monkeypatch.setattr("nanosgl.server.Frontend", Mock())
     monkeypatch.setattr("nanosgl.server.uvicorn.run", serve)
@@ -496,11 +834,30 @@ def test_a_stop_signal_interrupts_the_server_once(monkeypatch, when):
     # The pipe closes before the stop message: rank 0 may be waiting to write into it.
     asked = [] if when == "loading" else ["close", None, "join"]
     assert events == ["poll", *asked, "kill"]
+    resolve.assert_called_once_with("model")
+    worker_config = context.Process.call_args.kwargs["args"][0]
+    assert worker_config.model_path == "/local" and worker_config.served_model_name == "model"
+
+
+def test_shell_flags_leave_thinking_to_the_template_by_default():
+    """The shell can disable thinking or select an effort, never both at once."""
+    args = ["--model", "model", "--shell"]
+    assert parse_args(args).enable_thinking is None
+    assert parse_args([*args, "--no-thinking"]).enable_thinking is False
+    low = parse_args([*args, "--reasoning-effort", "low", "--no-preserve-thinking"])
+    assert low.reasoning_effort == "low" and low.preserve_thinking is False
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        parse_args([*args, "--no-thinking", "--reasoning-effort", "low"])
+    with pytest.raises(SystemExit):
+        parse_args(["--model", "model", "--enable-thinking"])  # HTTP uses per-request flags.
 
 
 def test_shell_mode_runs_a_single_request_row():
     """--shell means one request row and at most the size-1 graph. No flag: the engine picks."""
     config = parse_args(["--model", "model", "--shell"])
-    assert config.max_running_req == 1 and config.cuda_graph_bs == [1]
+    assert config.max_running_req == 1 and config.cuda_graph_bs is None
+    assert parse_args(
+        ["--model", "model", "--shell", "--cuda-graph-max-bs", "4"]
+    ).cuda_graph_bs == [1]
     assert parse_args(["--model", "model", "--cuda-graph-max-bs", "0"]).cuda_graph_bs == []
     assert parse_args(["--model", "model"]).cuda_graph_bs is None  # The engine picks the sizes.

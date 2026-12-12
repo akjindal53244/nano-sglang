@@ -242,7 +242,7 @@ class Engine:
     def __init__(self, config: Config):
         """Load the model, measure what a prefill needs, and give the memory left to KV."""
         set_parallel_info(config.tp_info, config.world)
-        self.config = config = resolve_engine_config(config)
+        self.config = config = resolve_engine_config(config.resolve_model_defaults())
 
         # One GPU per rank normally. With fewer GPUs than ranks, ranks share them.
         num_gpus = torch.cuda.device_count()

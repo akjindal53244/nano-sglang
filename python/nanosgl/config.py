@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any
 
@@ -40,13 +40,46 @@ class ModelConfig:
     moe_intermediate_size: int
     norm_topk_prob: bool
     architecture: str
+    layer_types: tuple[str, ...] = ()
+    partial_rotary_factor: float = 1.0
+    attn_output_gate: bool = False
+    linear_conv_kernel_dim: int = 0
+    linear_num_key_heads: int = 0
+    linear_num_value_heads: int = 0
+    linear_key_head_dim: int = 0
+    linear_value_head_dim: int = 0
+
+    @property
+    def is_qwen3_5(self) -> bool:
+        """Qwen3.8-27B uses the Qwen3.5 conditional generation architecture."""
+        return self.architecture == "Qwen3_5ForConditionalGeneration"
+
+    @property
+    def rotary_dim(self) -> int:
+        """Only this many leading coordinates of a head participate in RoPE."""
+        return int(self.head_dim * self.partial_rotary_factor)
+
+    @property
+    def num_linear_layers(self) -> int:
+        """Number of recurrent layers, each needing one matrix per request and value head."""
+        return self.layer_types.count("linear_attention")
+
+    @property
+    def num_full_layers(self) -> int:
+        """Number of layers writing keys and values for every token."""
+        return self.num_layers - self.num_linear_layers
 
     @classmethod
     def from_hf(cls, config: PretrainedConfig) -> ModelConfig:
         """Read the decoder's shape, and reject a model this engine cannot compute."""
-        architectures = getattr(config, "architectures", None) or ["LlamaForCausalLM"]
+        architectures = getattr(config, "architectures", None) or []
+        qwen = getattr(config, "model_type", None) in ("qwen3_5", "qwen3_5_text")
+        if qwen != (architectures == ["Qwen3_5ForConditionalGeneration"]):
+            raise ValueError("Qwen3.5 requires a Qwen3_5ForConditionalGeneration checkpoint")
         if getattr(config, "text_config", None) is not None:
             config = config.text_config  # A multimodal checkpoint: serve its text decoder.
+        if (getattr(config, "model_type", None) == "qwen3_5_text") != qwen:
+            raise ValueError("Expected a nested qwen3_5_text config")
 
         # Both kernels attend to the whole prefix. A window as long as the context
         # changes nothing, and Transformers clears one that a Qwen config turns off.
@@ -79,8 +112,80 @@ class ModelConfig:
             num_experts_per_tok=getattr(config, "num_experts_per_tok", 0),
             moe_intermediate_size=getattr(config, "moe_intermediate_size", 0),
             norm_topk_prob=getattr(config, "norm_topk_prob", False),
-            architecture=architectures[0],
+            architecture=architectures[0] if architectures else "LlamaForCausalLM",
+            **(_qwen_fields(config, rope) if qwen else {}),
         )
+
+
+def _qwen_fields(text: PretrainedConfig, rope: dict) -> dict:
+    """Validate the hybrid decoder before allocating any weights or GPU state."""
+    if (
+        text.attention_bias
+        or not getattr(text, "attn_output_gate", True)
+        or getattr(text, "num_experts", 0)
+        or text.tie_word_embeddings
+        or getattr(text, "mamba_ssm_dtype", "float32") != "float32"
+    ):
+        raise ValueError("Expected dense, gated, bias-free Qwen with untied weights and FP32 state")
+    if min(
+        text.num_attention_heads,
+        text.num_key_value_heads,
+        text.linear_num_key_heads,
+        text.linear_num_value_heads,
+    ) <= 0 or (
+        text.num_attention_heads % text.num_key_value_heads
+        or text.linear_num_value_heads % text.linear_num_key_heads
+    ):
+        raise ValueError("Expected integer query/KV and value/key head ratios")
+    if text.linear_conv_kernel_dim != 4 or any(
+        d not in (16, 32, 64, 128) for d in (text.linear_key_head_dim, text.linear_value_head_dim)
+    ):
+        raise ValueError("Unsupported GDN dimensions or convolution width")
+
+    layers = getattr(text, "layer_types", None)
+    interval = getattr(text, "full_attention_interval", None)
+    if interval is not None:
+        if interval < 1:
+            raise ValueError("full_attention_interval must be positive")
+        pattern = [
+            "full_attention" if (i + 1) % interval == 0 else "linear_attention"
+            for i in range(text.num_hidden_layers)
+        ]
+        if layers is not None and list(layers) != pattern:
+            raise ValueError("layer_types disagrees with full_attention_interval")
+        layers = pattern
+    if (
+        not layers
+        or len(layers) != text.num_hidden_layers
+        or set(layers) != {"linear_attention", "full_attention"}
+    ):
+        raise ValueError("Expected one layer type per layer and both kinds of attention")
+
+    factor = rope.get("partial_rotary_factor", getattr(text, "partial_rotary_factor", None))
+    if (
+        rope.get("rope_type") != "default"
+        or not factor
+        or factor != getattr(text, "partial_rotary_factor", factor)
+    ):
+        raise ValueError("Expected default RoPE with a consistent partial_rotary_factor")
+    width = text.head_dim * factor
+    if not 0 < width <= text.head_dim or width % 2 or text.head_dim not in (64, 128, 256):
+        raise ValueError("Unsupported head dimension or rotary width")
+    sections = rope.get("mrope_section")
+    if sections is not None and (
+        len(sections) != 3 or min(sections) <= 0 or 2 * sum(sections) != width
+    ):
+        raise ValueError("M-RoPE sections must cover all rotated pairs")
+    return dict(
+        layer_types=tuple(layers),
+        partial_rotary_factor=factor,
+        attn_output_gate=True,
+        linear_conv_kernel_dim=text.linear_conv_kernel_dim,
+        linear_num_key_heads=text.linear_num_key_heads,
+        linear_num_value_heads=text.linear_num_value_heads,
+        linear_key_head_dim=text.linear_key_head_dim,
+        linear_value_head_dim=text.linear_value_head_dim,
+    )
 
 
 @dataclass(frozen=True)
@@ -100,9 +205,9 @@ class Config:
     attention_backend: str = "auto"
     page_size: int = 1
     memory_ratio: float = 0.9  # Share of free GPU memory for weights, activations, and KV.
-    max_running_req: int = 256
-    max_extend_tokens: int = 8192  # Prompt tokens per prefill batch.
-    cache_type: str = "radix"  # "naive" shares no prefixes.
+    max_running_req: int | None = None
+    max_extend_tokens: int | None = None  # Prompt tokens per prefill batch.
+    cache_type: str | None = None  # "naive" shares no prefixes.
     overlap: bool = True  # Schedule the next batch while the GPU runs this one.
     cuda_graph_bs: list[int] | None = None  # Decode batch sizes to capture; [] disables.
     max_seq_len_override: int | None = None
@@ -115,22 +220,55 @@ class Config:
 
     def __post_init__(self):
         """Reject values that no engine can run with."""
-        for name in ("page_size", "max_running_req", "max_extend_tokens"):
-            if getattr(self, name) < 1:
-                raise ValueError(f"{name} must be positive")
-        for name in ("max_seq_len_override", "num_page_override"):
+        if self.page_size < 1:
+            raise ValueError("page_size must be positive")
+        for name in (
+            "max_running_req",
+            "max_extend_tokens",
+            "max_seq_len_override",
+            "num_page_override",
+        ):
             value = getattr(self, name)
             if value is not None and value < 1:
                 raise ValueError(f"{name} must be positive")
         if not 0 < self.memory_ratio <= 1:
             raise ValueError("memory_ratio must be in (0, 1]")
-        if self.cache_type not in ("radix", "naive"):
+        if self.cache_type not in (None, "radix", "naive"):
             raise ValueError("cache_type must be radix or naive")
         if self.dtype not in (torch.bfloat16, torch.float16):
             # FlashInfer's RoPE, norm, and attention kernels dispatch on 16-bit floats.
             raise ValueError("dtype must be bfloat16 or float16")
         if self.tp_info.size > 1 and self.pp_info.size > 1:
             raise ValueError("TP and PP are alternatives here: use --tp or --pp, not both")
+
+    def resolve_model_defaults(self) -> Config:
+        """Choose capacity and cache policy once the checkpoint architecture is known."""
+        model = self.model_config
+        hybrid = model.is_qwen3_5
+        if hybrid:
+            if self.dtype != torch.bfloat16:
+                raise ValueError("Qwen3.5 requires bfloat16 weights")
+            if self.cache_type == "radix":
+                raise ValueError("Reusing KV pages requires a matching recurrent state. Use naive.")
+            if self.attention_backend not in ("auto", "fi"):
+                raise ValueError("Qwen3.5 requires FlashInfer (fi)")
+            if self.pp_info.size > model.num_layers or any(
+                count % self.tp_info.size
+                for count in (
+                    model.num_qo_heads,
+                    model.linear_num_key_heads,
+                    model.linear_num_value_heads,
+                    model.intermediate_size,
+                )
+            ):
+                raise ValueError("Incompatible parallel layout for Qwen3.5")
+        return replace(
+            self,
+            attention_backend="fi" if hybrid else self.attention_backend,
+            cache_type=self.cache_type or ("naive" if hybrid else "radix"),
+            max_running_req=self.max_running_req or (32 if hybrid else 256),
+            max_extend_tokens=self.max_extend_tokens or (2048 if hybrid else 8192),
+        )
 
     @property
     def world(self) -> DistributedInfo:
@@ -206,7 +344,7 @@ def parse_args(args: list[str]) -> Config:
         default=Config.overlap,
         help="Process each result before the next forward",
     )
-    parser.add_argument("--cache", dest="cache_type", choices=["radix", "naive"], default="radix")
+    parser.add_argument("--cache", dest="cache_type", choices=["radix", "naive"])
     parser.add_argument(
         "--attn",
         dest="attention_backend",

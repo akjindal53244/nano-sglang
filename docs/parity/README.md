@@ -1,8 +1,30 @@
 # Parity reports
 
-Browse the [exact text, pictures, videos and chat messages](inputs/). The
-replay scripts load those files directly. You can check the inputs against
-the published reports with only the checkpoint's tokenizer and processors.
+Start with the [Qwen3.8-27B results](../../README.md#qwen38-27b-parity) and
+[the text, pictures, videos and chat messages](inputs/) the scripts read.
+From the repository root, recompute both summary tables with Python 3.10+
+and no model download. The command reads the [saved reports](qwen3.8-27b/).
+It prints the measured failures too.
+
+```bash
+python tests/parity.py summary
+```
+
+With the [root environment](../../README.md#run-it) active, check the reports
+and README on CPU, or select a GPU experiment below. The CPU tests verify
+the recorded outcomes, including the failed FA2 comparison.
+
+```bash
+python -m pytest -q tests/test_parity.py tests/test_multimodal_parity.py \
+    -k 'published_qwen_summary or published_qwen_replays or published_visual_replays'
+```
+
+| Fresh run | What it measures |
+|---|---|
+| [Tiny or 27B text](#qwen38-text-decoder) | Standard prompts, eager and paged decode, optional deliberate faults |
+| [Long text](#why-v0-defaults-to-eager-sdpa) | 512 cached steps on each of two retrieval prompts |
+| [Images and video](#image-and-video-replays) | Tokenization, pixels, positions and scores for seven visual chats |
+| [SGLang](#independent-sglang-decode-check) | Text continuation scores in a separate Docker container |
 
 ## Image and video replays
 
@@ -56,14 +78,18 @@ python tests/parity.py compare "$d/hf-natural.json" "$d/nanosgl-natural.json"
 python tests/parity.py compare "$d/hf.json" "$d/hf-17.json" "$d/nanosgl-17.json"
 ```
 
-For a fresh 27B run, use the commands at the top of
-[tests/multimodal.py](../../tests/multimodal.py) for the controlled cases.
-Run the other two cases as follows.
+For a fresh 27B run, [multimodal.py](../../tests/multimodal.py) loads one
+engine at a time. Each `nano` command also compares its output with HF.
+The first pair uses five controlled chats. The second uses the mallard
+photo and rover MP4, with matching 2,048-token chunks.
 
 ```bash
 out=$(mktemp -d)
-python tests/multimodal.py hf --natural --chunk 2048 --out "$out/hf.json"
-python tests/multimodal.py nano --natural --chunk 2048 --reference "$out/hf.json" --out "$out/nano.json"
+python tests/multimodal.py hf --out "$out/hf.json"
+python tests/multimodal.py nano --reference "$out/hf.json" --out "$out/nano.json"
+python tests/multimodal.py hf --natural --chunk 2048 --out "$out/hf-natural.json"
+python tests/multimodal.py nano --natural --chunk 2048 \
+    --reference "$out/hf-natural.json" --out "$out/nano-natural.json"
 ```
 
 ## Qwen3.8 text decoder
@@ -123,16 +149,25 @@ execution shape. It leaves the source of the rounding difference open. The
 original limit still applies. These runs establish neither invariance across
 chunk sizes nor long-context parity.
 
-Recheck the published files on CPU, then stage fresh runs on a GPU from the
-repository root. The final command deliberately reproduces the failed comparison.
+Recheck the published 27B reports on CPU. The last command deliberately
+compares different prefill schedules and should exit with status 1.
 
 ```bash
-python -m pytest -q tests/test_parity.py -k published_qwen
-python tests/parity.py run tiny-qwen3-5 --faults
-python tests/parity.py run qwen3.8-27b
 reports=docs/parity/qwen3.8-27b
+python tests/parity.py compare "$reports/hf.json" "$reports/nanosgl.json" "$reports/nanosgl-combined.json"
+python tests/parity.py compare "$reports/hf-long.json" "$reports/nanosgl-long.json"
 python tests/parity.py compare "$reports/hf-512.json" "$reports/nanosgl-512.json"
 python tests/parity.py compare "$reports/hf.json" "$reports/hf-512.json" "$reports/nanosgl-512.json"
+```
+
+On GPU, choose a locally generated four-layer fixture or the pinned 27B
+checkpoint. Each run creates a new directory under `.parity/`, prints its
+path and compares both Nano configurations against a fresh HF reference.
+Use the explicit model name. A bare `run` refreshes the earlier models.
+
+```bash
+python tests/parity.py run tiny-qwen3-5 --faults
+python tests/parity.py run qwen3.8-27b
 ```
 
 The tiny controls each change one operation. They catch a SiLU full-attention
@@ -197,32 +232,55 @@ comes from prefill. Entries one onward measure cached decode. We checked the
 continuation scores only. This experiment does not measure free generation,
 all prompt rows, or visual parity with SGLang.
 
-| SGLang vs Transformers | Cached steps | Max gap (nats) | Steps above 0.20 |
-|---|---:|---:|---:|
-| Seven standard prompts | 217 | 0.079 | 0 |
-| 4,096-token prompt | 512 | 0.281 | 2 |
-| 8,192-token prompt | 512 | 16.105 | 3 |
+The [three-way comparison](../../README.md#qwen38-27b-parity) verifies the
+same checkpoint and token histories before aligning each cached step.
+Nano SDPA and HF agreed at all 1,241 steps to six decimals. Here is every
+step where SGLang differed from either by more than 0.20 nats. The values
+are the log probabilities assigned to the target token before forcing it.
 
-Both SGLang runs peaked at **cached step 377** on the 8K prompt. SGLang
-scored the target at −17.000 there. All 1,026 long continuation scores
-repeated to six decimals. This pinpoints a sensitive token across engines.
-It does not identify the source of the error. SGLang used FlashInfer 0.7.2
+| Prompt tokens | Cached step | Target ID | HF and Nano SDPA | SGLang | Absolute gap |
+|---:|---:|---:|---:|---:|---:|
+| 4,096 | 204 | 248046 | -0.113943 | -0.329459 | 0.215516 |
+| 4,096 | 512 | 125 | -38.718750 | -38.437500 | 0.281250 |
+| 8,192 | 377 | 220 | -0.895382 | -17.000164 | 16.104782 |
+| 8,192 | 378 | 5561 | -0.641231 | -0.869996 | 0.228765 |
+| 8,192 | 468 | 23 | -0.413663 | -1.751838 | 1.338175 |
+
+On 4K, step 204 is the first stop token. Step 512 deliberately scores an
+unlikely token after that stop. On 8K, all three misses precede any stop.
+Step 377 predicts continuation token 378. Nano FA2 scored it at −2.958270,
+also outside the limit. The two SGLang runs agreed on all 1,026 long
+continuation scores to six decimals.
+
+**What this isolates.** The gap appears even when comparing SGLang directly
+with HF. HF and Nano SDPA share attention and recurrent kernels, so agreement
+alone cannot establish which implementation is responsible for the gap.
+SGLang used FlashInfer 0.7.2
 for attention, Triton GDN and FP32 state under PyTorch 2.14.1+cu130. It used
-2,048-token chunks, eager execution and one request at a time. The differences
-from Nano include prefill kernels, recurrent kernels and the PyTorch build.
+2,048-token chunks, eager execution and one request at a time.
 
-To repeat, mount a complete local copy of the [pinned checkpoint](../qwen3.8-27b-plan.md#pinned-checkpoint-audit)
-at `/model`. If your cache uses symlinks, mount the cache at its original
-path and pass the snapshot path instead. The container runs the comparison
-offline and leaves the project's Python environment untouched.
+Related upstream reports cover [batch-dependent Qwen3.8 scores](https://github.com/sgl-project/sglang/issues/43956)
+and [split prefill on an FP8 hybrid model](https://github.com/sgl-project/sglang/issues/46259).
+These experiments use different workloads. The [GDN gate precision report](https://github.com/sgl-project/sglang/issues/38975)
+compares with an FP32 gate. Both [Transformers 5.19.0](https://github.com/huggingface/transformers/blob/v5.19.0/src/transformers/models/qwen3_5/modeling_qwen3_5.py#L607)
+and [SGLang's packed decode kernel](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/kernels/ops/attention/fla/fused_recurrent.py#L248-L260)
+round that gate to the activation dtype. The cause here remains open.
+
+To repeat, run the standard 27B command first to cache the [pinned checkpoint](../qwen3.8-27b-plan.md#pinned-checkpoint-audit).
+Mount the Hub cache read-only so snapshot symlinks resolve. Docker needs GPU
+access and may download the image. The container runs offline. The final
+command compares the new SGLang scores with the published Nano and HF runs.
 
 ```bash
+hub=$(python -c 'from huggingface_hub.constants import HF_HUB_CACHE; print(HF_HUB_CACHE)')
+revision=37561816e66b5b9153b1b64c10968c18c1e6f4a0
 out=$(mktemp -d)
 docker run --rm --gpus all --network none --shm-size=4g \
-  -v "$PWD:/src:ro" -v "$snapshot:/model:ro" -v "$out:/out" \
+  -v "$PWD:/src:ro" -v "$hub:/hub:ro" -v "$out:/out" \
   -e HF_HUB_OFFLINE=1 -e SGLANG_ENABLE_JIT_DEEPGEMM=0 -e OMP_NUM_THREADS=4 \
   --entrypoint python3 lmsysorg/sglang:v0.5.23 \
-  /src/tests/sglang_decode.py /model /out/sglang-decode.json
+  /src/tests/sglang_decode.py "/hub/models--Qwen--Qwen3.8-27B/snapshots/$revision" /out/sglang-decode.json
+python tests/parity.py summary --sglang "$out/sglang-decode.json"
 ```
 
 ## Earlier SGLang and Transformers reports

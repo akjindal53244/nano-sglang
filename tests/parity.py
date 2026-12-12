@@ -1,10 +1,11 @@
 r"""Compare scores on the same token history in Nano-SGLang and a reference engine.
 
-    python tests/parity.py run                # Every model in MODELS; rewrites the tables.
+    python tests/parity.py summary            # Print the Qwen3.8 table on CPU.
+    python tests/parity.py run                # Earlier models in MODELS. Rewrites their tables.
     python tests/parity.py run qwen3-0.6b     # One model.
     python tests/parity.py run tiny-qwen3-5  # Stage hybrid reports under .parity.
     python tests/parity.py run qwen3.8-27b --faults
-    python tests/parity.py table              # Rewrite the tables only; needs no GPU.
+    python tests/parity.py table              # Rewrite the earlier tables on CPU.
     python tests/parity.py compare docs/parity/qwen3-0.6b/sglang.json \
         docs/parity/qwen3-0.6b/nanosgl.json
 
@@ -923,6 +924,71 @@ def compare(paths: list[str], limits: str = "dense") -> int:
     return int(failed)
 
 
+def cached_scores(hf, nano, sglang):
+    """Yield aligned (HF, Nano, SGLang) log probabilities for each prompt's cached steps."""
+    for report in (hf, nano):
+        validate_report(report)
+        if report["manifest_sha256"] != sglang["manifest_sha256"]:
+            raise ValueError("SGLang scored a different token history")
+    rows = zip(
+        hf["prompts"],
+        hf["logprobs"],
+        nano["logprobs"],
+        sglang["continuation_logprobs"],
+        strict=True,
+    )
+    for prompt, reference, ours, theirs in rows:
+        if not all(map(math.isfinite, theirs)):
+            raise ValueError("Non-finite SGLang score")
+        # SGLang saves only the continuation. Its first score comes from
+        # the last row of prefill. Align all three histories before skipping it.
+        start = len(prompt) - 1
+        yield list(zip(reference[start:], ours[start:], theirs, strict=True))[1:]
+
+
+def qwen_summary(sglang_path: Path | None = None) -> str:
+    """Recompute the README from published reports without loading a model."""
+    folder = REPORTS / "qwen3.8-27b"
+
+    def read(stem):
+        return json.loads((folder / f"{stem}.json").read_text())
+
+    lines = [
+        "| Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |",
+        "|---|---:|---:|---:|---|",
+    ]
+    for label, ref, candidate in [
+        ("Standard text", "hf", "nanosgl"),
+        ("4K and 8K text", "hf-long", "nanosgl-long"),
+        ("Controlled images and video", "multimodal/hf", "multimodal/nanosgl"),
+        ("Photo and rover video", "multimodal/hf-natural", "multimodal/nanosgl-natural"),
+        ("Standard text, FA2", "hf", "nanosgl-combined"),
+        ("4K and 8K text, FA2", "hf-long", "nanosgl-long-graphs"),
+    ]:
+        nano = read(candidate)
+        metrics, failed = verdict(nano, read(ref), "dense")
+        count = sum(map(len, nano["logprobs"]))
+        greedy = f"{metrics['greedy_identical']}/{metrics['prompts']}"
+        result = "**Fail**" if failed else "Pass"
+        lines.append(f"| {label} | {count:,} | {metrics['max']:.6f} | {greedy} | {result} |")
+
+    sglang = json.loads(sglang_path.read_text()) if sglang_path else read("sglang-decode")
+    standard = cached_scores(read("hf"), read("nanosgl"), sglang["hf"])
+    long = cached_scores(read("hf-long"), read("nanosgl-long"), sglang["hf-long"])
+    lines += [
+        "",
+        "| Text | Cached steps | Nano vs HF | SGLang vs HF | Nano vs SGLang |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for label, scores in zip(("Standard", "4K", "8K"), [sum(standard, []), *long], strict=True):
+        gaps = []
+        for i, j in [(1, 0), (2, 0), (1, 2)]:
+            peak = max(abs(row[i] - row[j]) for row in scores)
+            gaps.append(f"**{peak:.6f}**" if peak > DENSE["decode_max"] else f"{peak:.6f}")
+        lines.append(f"| {label} | {len(scores)} | " + " | ".join(gaps) + " |")
+    return "\n".join(lines)
+
+
 def candidates(spec: dict) -> dict[str, list[str]]:
     """A model's reports besides the reference: file name -> extra `dump` arguments."""
     variants = spec.get("variants", {}).items()
@@ -1187,7 +1253,9 @@ def main() -> int:
     runner = commands.add_parser("run", help="Record reports for models in MODELS")
     runner.add_argument("names", nargs="*", help=f"Default: all of {', '.join(MODELS)}")
     runner.add_argument("--faults", action="store_true", help="Include deliberate Qwen faults")
-    commands.add_parser("table", help="Rewrite the README tables from the reports")
+    summary = commands.add_parser("summary", help="Print Qwen3.8 results from saved reports")
+    summary.add_argument("--sglang", type=Path, help="Use a fresh sglang_decode.py replay")
+    commands.add_parser("table", help="Rewrite the earlier models' tables from saved reports")
     comparer = commands.add_parser("compare", help="Check reports against a reference")
     comparer.add_argument("reports", nargs="+", help="The reference, then candidates")
     comparer.add_argument("--limits", choices=list(LIMITS), default="dense")
@@ -1208,6 +1276,9 @@ def main() -> int:
     try:
         if args.command == "run":
             return run(args.names, faults=args.faults)
+        if args.command == "summary":
+            print(qwen_summary(args.sglang))
+            return 0
         if args.command == "table":
             return write_tables()
         if args.command == "compare":

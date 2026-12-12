@@ -6,6 +6,9 @@ to GPU execution and back. This educational revamp builds on
 readability goals of [nanoGPT](https://github.com/karpathy/nanoGPT) and
 [nanochat](https://github.com/karpathy/nanochat).
 
+See [Qwen3.8-27B parity](#qwen38-27b-parity) for comparisons with Hugging Face
+and SGLang, including the long-context failures and commands to reproduce them.
+
 The package is **15 Python files with no native extensions of its own**. The
 transformer is an ordinary PyTorch `nn.Module`. One scheduler handles both offline
 and online inference. The optimizations remain visible: continuous batching,
@@ -117,17 +120,11 @@ Try the [actual prompts, photos and videos](docs/parity/inputs/), including
 [how an image becomes six tokens](docs/learning-guide.md#how-an-image-becomes-six-tokens)
 and [the visual parity results](docs/parity/README.md#image-and-video-replays).
 
-For a smaller exercise, run `python tests/parity.py run tiny-qwen3-5 --faults`.
-It creates a four-layer model locally. CPU-only readers can run
-`python -m pytest tests/test_qwen_model.py tests/test_gdn.py`.
-
 Qwen3.8 defaults to 32 request rows, a 2,048-token prefill budget and the naive
 cache. The shell uses one row. Prefix reuse would need a matching snapshot of
 every recurrent layer. The default uses eager PyTorch attention for both
 phases. Try `--attn sdpa,fi --cuda-graph-max-bs 4` to experiment with paged
 FA2 decode. **That variant exceeded the error limit on long continuations.**
-See the [measured results](docs/parity/README.md#qwen38-text-decoder) and
-[independent SGLang decode check](docs/parity/README.md#independent-sglang-decode-check).
 
 Chat follows the checkpoint's thinking default. Use `--no-thinking` in the shell
 or `"enable_thinking": false` in an HTTP chat. With thinking enabled, choose
@@ -135,6 +132,66 @@ or `"enable_thinking": false` in an HTTP chat. With thinking enabled, choose
 `reasoning_content` and the template option `preserve_thinking`. Responses keep
 the model's generated text, including any reasoning markers. These options
 apply to chats. Raw prompts bypass the template.
+
+## Qwen3.8-27B parity
+
+On one RTX PRO 6000 Blackwell (96 GB), Nano's default PyTorch SDPA path and
+Hugging Face Transformers 5.19.0 agreed on **20,139 target log probabilities**
+to six decimals with matching prefill schedules. All 16 stop checks agreed.
+The tests use [the same BF16 checkpoint and inputs](docs/parity/README.md#qwen38-text-decoder).
+
+Each engine scores the same next token after the same history. The first table
+covers prefill and decode. **Greedy matches** counts complete outputs that
+also agreed when each engine chose its own tokens. On the long prompts, batched
+Nano and single-request HF first chose different tokens at positions 280 and
+378. The last two rows use experimental paged FA2 decode.
+
+<!-- qwen:start -->
+| Nano vs HF | Scores | Max gap (nats) | Greedy matches | Result |
+|---|---:|---:|---:|---|
+| Standard text | 3,225 | 0.000000 | 6/7 | Pass |
+| 4K and 8K text | 13,312 | 0.000000 | 0/2 | Pass |
+| Controlled images and video | 665 | 0.000000 | 5/5 | Pass |
+| Photo and rover video | 2,937 | 0.000000 | 2/2 | Pass |
+| Standard text, FA2 | 3,225 | 0.267166 | 6/7 | Pass |
+| 4K and 8K text, FA2 | 13,312 | 2.062888 | 0/2 | **Fail** |
+
+| Text | Cached steps | Nano vs HF | SGLang vs HF | Nano vs SGLang |
+|---|---:|---:|---:|---:|
+| Standard | 217 | 0.000000 | 0.079406 | 0.079406 |
+| 4K | 512 | 0.000000 | **0.281250** | **0.281250** |
+| 8K | 512 | 0.000000 | **16.104782** | **16.104782** |
+<!-- qwen:end -->
+
+The second table shows maximum log-probability gaps in nats on **the same
+cached decode steps** across Nano SDPA, HF and SGLang 0.5.23. Bold gaps
+exceed the 0.20-nat limit. At the worst 8K
+step, Nano and HF both scored token 220 at −0.895382 and SGLang scored it at
+−17.000164. [The five outliers](docs/parity/README.md#independent-sglang-decode-check)
+remain open. The SGLang check covers text continuations only.
+
+### Reproduce the results
+
+From the repository root, print both tables using just Python and the
+[saved reports](docs/parity/qwen3.8-27b/). CI checks them against this README.
+
+```bash
+python tests/parity.py summary
+```
+
+For fresh GPU runs, use the [root environment](#run-it). Start with a tiny
+four-layer model and four deliberate faults, or run the seven standard prompts
+on the pinned 27B checkpoint. Both commands stage new reports under `.parity/`.
+
+```bash
+python tests/parity.py run tiny-qwen3-5 --faults
+python tests/parity.py run qwen3.8-27b
+```
+
+The [parity guide](docs/parity/README.md) has the [long text](docs/parity/README.md#why-v0-defaults-to-eager-sdpa),
+[image and video](docs/parity/README.md#image-and-video-replays) and
+[SGLang](docs/parity/README.md#independent-sglang-decode-check) commands,
+the acceptance limits and the [original inputs](docs/parity/inputs/).
 
 ## Follow a single request
 
@@ -262,7 +319,7 @@ On this SM120 setup, the hybrid backend can also be checked with:
 python tests/smoke.py --attn fi,trtllm --compare /tmp/nanosgl-reference.json
 ```
 
-## Parity with SGLang
+## Parity with SGLang for earlier models
 
 [tests/parity.py](tests/parity.py) measures how closely this engine reproduces
 [SGLang](https://github.com/sgl-project/sglang) on the same checkpoint, dtype, and
@@ -299,7 +356,7 @@ the limits must reject. [docs/parity](docs/parity/README.md) has every run and t
 limits. To measure again, or to add a model (one entry in `MODELS`):
 
 ```bash
-python tests/parity.py run              # Models in the earlier tables.
+python tests/parity.py run              # Rewrites reports and tables for the earlier models.
 python tests/parity.py run qwen3-0.6b   # One model.
 ```
 

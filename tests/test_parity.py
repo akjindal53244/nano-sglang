@@ -803,6 +803,13 @@ def test_committed_reports_pass_and_the_published_tables_show_them():
         assert all(one[key] == two[key] for key in ("logprobs", "top_logprobs", "greedy")), name
 
 
+def test_published_qwen_summary():
+    """The two reader-facing tables must follow the scores, including failed comparisons."""
+    summary = parity.qwen_summary()
+    readme = (parity.ROOT / "README.md").read_text()
+    assert f"<!-- qwen:start -->\n{summary}\n<!-- qwen:end -->" in readme
+
+
 @pytest.mark.parametrize("name", parity.QWEN_MODELS)
 def test_published_qwen_replays(name):
     """Check each V0 pair on identical checkpoint, target and stop histories."""
@@ -839,21 +846,37 @@ def check_sglang_decode(reports):
     """SGLang scores the continuation only. Entry zero belongs to prefill."""
     sglang = reports.pop("sglang-decode")
     guide = (parity.REPORTS / "README.md").read_text()
-    for name in ("hf", "hf-long"):
-        hf, run = reports[name], sglang[name]
-        assert run["manifest_sha256"] == hf["manifest_sha256"]
-        rows = zip(hf["logprobs"], hf["prompts"], run["continuation_logprobs"], strict=True)
-        errors = []
-        for scores, prompt, actual in rows:
-            expected = scores[len(prompt) - 1 :]
-            assert len(actual) == len(expected) and all(map(math.isfinite, actual))
-            errors.append([abs(a - b) for a, b in zip(actual[1:], expected[1:], strict=True)])
-        if name == "hf":
-            errors = [sum(errors, [])]
-        else:
-            assert errors[-1].index(max(errors[-1])) + 1 == 377
-        for row in errors:
-            assert f"| {len(row)} | {max(row):.3f} | {sum(e > 0.20 for e in row)} |" in guide
+    outliers = []
+    for suffix in ("", "-long"):
+        hf, nano = reports["hf" + suffix], reports["nanosgl" + suffix]
+        rows = parity.cached_scores(hf, nano, sglang["hf" + suffix])
+        for prompt, targets, scores in zip(hf["prompts"], hf["continuations"], rows, strict=True):
+            assert len(scores) == len(targets) - 1
+            for step, (ref, ours, theirs) in enumerate(scores, start=1):
+                assert ref == ours
+                gap = abs(theirs - ref)
+                if gap > parity.DENSE["decode_max"]:
+                    outliers.append(
+                        f"| {len(prompt):,} | {step} | {targets[step]} | "
+                        f"{ref:.6f} | {theirs:.6f} | {gap:.6f} |"
+                    )
+    assert len(outliers) == 5 and "\n".join(outliers) in guide
+
+
+def test_cached_scores_exclude_prefill_and_reject_unaligned_replays():
+    """Even a large difference on the first token belongs to prefill."""
+    folder = parity.REPORTS / "qwen3.8-27b"
+    hf = json.loads((folder / "hf.json").read_text())
+    replay = json.loads((folder / "sglang-decode.json").read_text())["hf"]
+    before = list(parity.cached_scores(hf, hf, replay))
+    replay["continuation_logprobs"][0][0] = -100
+    assert list(parity.cached_scores(hf, hf, replay)) == before
+    replay["continuation_logprobs"][0].pop()
+    with pytest.raises(ValueError):
+        list(parity.cached_scores(hf, hf, replay))
+    replay["manifest_sha256"] = "unrelated"
+    with pytest.raises(ValueError, match="history"):
+        list(parity.cached_scores(hf, hf, replay))
 
 
 def check_long_replays(reports, reference, chunk):

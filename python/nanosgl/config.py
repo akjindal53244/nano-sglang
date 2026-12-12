@@ -217,9 +217,17 @@ class Config:
     server_host: str = "127.0.0.1"
     server_port: int = 1919
     shell: bool = False
+    served_model_name: str | None = None  # Public name before resolving a Hub snapshot.
+    enable_thinking: bool | None = None
+    reasoning_effort: str | None = None
+    preserve_thinking: bool | None = None
 
     def __post_init__(self):
         """Reject values that no engine can run with."""
+        if self.reasoning_effort is not None and (
+            self.enable_thinking is False or self.reasoning_effort not in ("low", "medium", "xhigh")
+        ):
+            raise ValueError("reasoning_effort requires thinking and must be low, medium or xhigh")
         if self.page_size < 1:
             raise ValueError("page_size must be positive")
         for name in (
@@ -352,7 +360,26 @@ def parse_args(args: list[str]) -> Config:
         default="auto",
         help="auto (default), fi, trtllm, or prefill,decode (e.g. fi,trtllm)",
     )
+    parser.add_argument(
+        "--enable-thinking",
+        action=argparse.BooleanOptionalAction,
+        help="Shell chat template thinking mode",
+    )
+    parser.add_argument("--no-thinking", dest="enable_thinking", action="store_false", default=None)
+    parser.add_argument(
+        "--preserve-thinking",
+        action=argparse.BooleanOptionalAction,
+        help="Keep previous reasoning in the shell chat template",
+    )
+    parser.add_argument(
+        "--reasoning-effort", choices=["low", "medium", "xhigh"], help="Shell reasoning effort"
+    )
     options = vars(parser.parse_args(args))
+    if not options["shell"] and any(
+        options[key] is not None
+        for key in ("enable_thinking", "reasoning_effort", "preserve_thinking")
+    ):
+        parser.error("Thinking flags are for --shell. For HTTP use request fields.")
     if min(options["tp"], options["pp"]) < 1:
         parser.error("--tp and --pp must be at least 1")
     options["model_path"] = os.path.expanduser(options["model_path"])

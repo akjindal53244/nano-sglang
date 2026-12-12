@@ -6,7 +6,7 @@ import torch
 from nanosgl.config import Config
 from nanosgl.core import SamplingParams
 from nanosgl.scheduler import Scheduler
-from nanosgl.utils import load_tokenizer
+from nanosgl.utils import download_hf_weight, load_tokenizer
 
 
 class LLM:
@@ -17,6 +17,7 @@ class LLM:
 
     def __init__(self, model_path: str, dtype: torch.dtype = torch.bfloat16, **kwargs):
         """Load the tokenizer and the engine. Other keyword arguments are Config fields."""
+        model_path = download_hf_weight(model_path)
         self.tokenizer = load_tokenizer(model_path)
         self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs))
 

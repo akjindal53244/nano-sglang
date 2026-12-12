@@ -38,21 +38,40 @@ from fastapi.responses import StreamingResponse
 from nanosgl.config import Config, parse_args
 from nanosgl.core import Output, SamplingParams
 from nanosgl.distributed import DistributedInfo
-from nanosgl.utils import init_logger, load_tokenizer
+from nanosgl.utils import download_hf_weight, init_logger, load_tokenizer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = init_logger(__name__)
 
 
-def tokenize(tokenizer, prompt: str | list[dict[str, str]]) -> list[int]:
-    """A string is a raw prompt; a list of messages goes through the chat template."""
+def tokenize(
+    tokenizer,
+    prompt: str | list[dict[str, str]],
+    *,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool | None = None,
+) -> list[int]:
+    """Encode raw text as given. Let the chat template supply all omitted defaults."""
+    options = {
+        "enable_thinking": enable_thinking,
+        "reasoning_effort": reasoning_effort,
+        "preserve_thinking": preserve_thinking,
+    }
+    # Jinja distinguishes an omitted option from None. Qwen rejects an explicit
+    # reasoning_effort=None, and enable_thinking=False must survive the filter.
+    options = {key: value for key, value in options.items() if value is not None}
     if isinstance(prompt, str):
+        if options:
+            raise ValueError("Thinking options require chat messages")
         return tokenizer.encode(prompt)
+    if enable_thinking is False and reasoning_effort is not None:
+        raise ValueError("Cannot set reasoning_effort with thinking disabled")
     # Chat templates already insert special tokens. Tokenizing the rendered
     # string again with add_special_tokens=True can duplicate BOS tokens.
     return list(
         tokenizer.apply_chat_template(
-            prompt, tokenize=True, add_generation_prompt=True, return_dict=False
+            prompt, tokenize=True, add_generation_prompt=True, return_dict=False, **options
         )
     )
 
@@ -98,7 +117,7 @@ class Frontend:
         self.uids = itertools.count()
         self.tokenizing = asyncio.Lock()
 
-    async def tokenize(self, prompt: str | list[dict[str, str]]) -> list[int]:
+    async def tokenize(self, prompt: str | list[dict[str, str]], **options) -> list[int]:
         """Tokenize one prompt per turn of the event loop.
 
         Tokenizing a long prompt takes milliseconds, and the loop runs nothing else
@@ -107,7 +126,7 @@ class Frontend:
         """
         async with self.tokenizing:
             await asyncio.sleep(0)  # The loop now runs what became ready meanwhile.
-            return tokenize(self.tokenizer, prompt)
+            return tokenize(self.tokenizer, prompt, **options)
 
     def receive(self) -> None:
         """Called by the event loop whenever the scheduler has sent a step's outputs."""
@@ -148,10 +167,19 @@ class Frontend:
 
 
 class ChatMessage(BaseModel):
-    """One turn of a chat, as the OpenAI API spells it."""
+    """A text-only turn. Assistant history can carry its reasoning separately."""
 
+    model_config = ConfigDict(extra="forbid")
     role: Literal["system", "user", "assistant"]
     content: str
+    reasoning_content: str | None = None
+
+    @model_validator(mode="after")
+    def check_reasoning(self):
+        """Qwen only reads reasoning_content on previous assistant turns."""
+        if self.role != "assistant" and self.reasoning_content is not None:
+            raise ValueError("Only assistant messages can include reasoning_content")
+        return self
 
 
 class ChatCompletionRequest(BaseModel):
@@ -162,8 +190,11 @@ class ChatCompletionRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     model: str
-    messages: list[ChatMessage] | None = None
+    messages: list[ChatMessage] | None = Field(default=None, min_length=1)
     prompt: str | None = Field(default=None, min_length=1)  # Raw-prompt extension.
+    enable_thinking: bool | None = None
+    reasoning_effort: Literal["low", "medium", "xhigh"] | None = None
+    preserve_thinking: bool | None = None
     # KV for the whole budget is reserved at admission, so keep the default finite.
     max_tokens: int = Field(default=SamplingParams.max_tokens, gt=0)
     temperature: float = Field(default=1.0, ge=0)
@@ -260,7 +291,7 @@ def create_app(frontend: Frontend) -> FastAPI:
         loop.remove_reader(frontend.replies.fileno())
 
     app = FastAPI(title="Nano-SGLang", lifespan=lifespan)
-    model = frontend.config.model_path
+    model = frontend.config.served_model_name or frontend.config.model_path
 
     @app.get("/v1/models")
     async def models():
@@ -273,11 +304,16 @@ def create_app(frontend: Frontend) -> FastAPI:
         """Generate a reply to a chat or to a raw prompt, streamed or whole."""
         if request.model != model:
             raise HTTPException(404, "This server hosts " + model)
-        prompt = (
-            [msg.model_dump() for msg in request.messages] if request.messages else request.prompt
-        )
+        prompt = request.prompt
+        if request.messages:
+            prompt = [msg.model_dump(exclude_none=True) for msg in request.messages]
         try:
-            input_ids = await frontend.tokenize(prompt)
+            input_ids = await frontend.tokenize(
+                prompt,
+                enable_thinking=request.enable_thinking,
+                reasoning_effort=request.reasoning_effort,
+                preserve_thinking=request.preserve_thinking,
+            )
         except Exception as error:  # A chat its template rejects fails only this request.
             raise HTTPException(400, f"Could not tokenize input: {error}") from error
         params = SamplingParams(
@@ -341,7 +377,14 @@ def shell(config: Config, requests, replies, workers: list) -> None:
         if not text:
             continue
         history.append({"role": "user", "content": text})
-        requests.put((uid, tokenize(tokenizer, history), params))
+        input_ids = tokenize(
+            tokenizer,
+            history,
+            enable_thinking=config.enable_thinking,
+            reasoning_effort=config.reasoning_effort,
+            preserve_thinking=config.preserve_thinking,
+        )
+        requests.put((uid, input_ids, params))
         decoder, reply, output = IncrementalDecoder(tokenizer), "", None
         while output is None or not (output.finish_reason or output.error):
             (output,) = next_reply(replies, workers)  # One request: one output a step.
@@ -354,7 +397,15 @@ def shell(config: Config, requests, replies, workers: list) -> None:
             history.pop()
         else:
             print()
-            history.append({"role": "assistant", "content": reply})
+            # Qwen prefilled the opening marker. Keep the two fields separate so
+            # its template can preserve or discard past reasoning on the next turn.
+            if tokenizer.decode(input_ids[-2:]) == "<think>\n":
+                reasoning, _, answer = reply.partition("</think>")
+                history.append(
+                    {"role": "assistant", "content": answer, "reasoning_content": reasoning}
+                )
+            else:
+                history.append({"role": "assistant", "content": reply})
 
 
 def _receive(requests, group, idle: bool) -> list[tuple | None]:
@@ -426,6 +477,13 @@ def launch_server() -> None:
     the same cleanup.
     """
     config = parse_args(sys.argv[1:])
+    # Tokenizer and workers must use one snapshot, even if the Hub revision
+    # changes during startup. Clients still address the original model name.
+    config = replace(
+        config,
+        model_path=download_hf_weight(config.model_path),
+        served_model_name=config.model_path,
+    )
     context = mp.get_context("spawn")  # A forked child cannot use CUDA.
     requests = context.Queue()
     requests.cancel_join_thread()  # At exit, do not wait for a scheduler that reads no more.

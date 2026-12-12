@@ -832,11 +832,39 @@ def test_published_qwen_replays(name):
         assert reports["hf-512"]["options"]["chunk"] == 512
         assert reports["nanosgl-512"]["options"]["max_extend_tokens"] == 512
         pairs.append(("hf-512", "nanosgl-512"))
+        check_long_replays(reports, reference, spec["chunk"])
     assert set(reports) == {stem for pair in pairs for stem in pair}
     for src, dst in pairs:
         assert reports[dst]["engine"] == "nanosgl" and reports[dst]["fault"] is None
         metrics, errors = parity.verdict(reports[dst], reports[src], "dense")
         assert not errors, (src, dst, metrics, errors)
+
+
+def check_long_replays(reports, reference, chunk):
+    """Require SDPA parity and verify the published verdict for experimental FA2."""
+    hf = reports.pop("hf-long")
+    assert hf["engine"] == "hf" and hf["long"]
+    assert hf["model_commit"] == reference["model_commit"]
+    assert hf["checkpoint_sha256"] == reference["checkpoint_sha256"]
+    assert hf["options"]["chunk"] == chunk
+    guide = (parity.REPORTS / "README.md").read_text()
+    for name, label in [
+        ("nanosgl-long", "SDPA with overlap"),
+        ("nanosgl-long-graphs", "FA2 with graphs and overlap"),
+    ]:
+        run = reports.pop(name)
+        assert run["engine"] == "nanosgl" and run["fault"] is None and run["long"]
+        options = run["options"]
+        assert options["overlap"] and options["max_extend_tokens"] == chunk
+        assert bool(options.get("cuda_graph_bs")) == name.endswith("-graphs")
+        metrics, errors = parity.verdict(run, hf, "dense")
+        if name == "nanosgl-long":
+            assert not errors, (metrics, errors)
+        for a, b, ids in zip(run["logprobs"], hf["logprobs"], hf["prompts"], strict=True):
+            assert a[: len(ids)] == b[: len(ids)]
+        greedy = f"{metrics['greedy_identical']}/{metrics['prompts']}"
+        status = "**Fail**" if errors else "Pass"
+        assert f"| {label} | 0.000 | {metrics['decode_max']:.3f} | {greedy} | {status} |" in guide
 
 
 def test_tiny_qwen3_5_roundtrip_and_cached_reference(tmp_path, monkeypatch):

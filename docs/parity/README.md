@@ -13,12 +13,13 @@ We ran [Qwen3.8-27B](qwen3.8-27b/) at revision
 on one RTX PRO 6000 Blackwell (SM120, 96 GB). Transformers 5.19.0 used
 `Qwen3_5ForConditionalGeneration` with SDPA and a live cache. Both engines
 used PyTorch 2.9.1+cu128, BF16 weights, FP32 recurrent matrices and
-`fla-core` 0.5.1. Nano used PyTorch convolution and SDPA for prompt attention,
-then FlashInfer 0.7.2.post1 FA2 for paged decode. The shared operations make
+`fla-core` 0.5.1. Nano used PyTorch convolution and SDPA for prompt attention.
+Eager runs also used SDPA for decode. The combined runs used FlashInfer
+0.7.2.post1 FA2 for paged decode. The shared operations make
 this a test of how the pieces fit together. [Independent arithmetic and state
 tests](../../tests/test_gdn.py) check the delta rule separately.
 
-The version 4 files record raw checkpoint log-probabilities. Each case scores
+The version 4 files record raw checkpoint log-probabilities. Each standard case scores
 every prompt target and 32 forced tokens, including one deliberately unlikely
 final target in the first case. The first generated token comes from prefill,
 so 31 scores per case exercise cached decode. A separate stop check replays
@@ -28,11 +29,11 @@ for all seven cases. The 27B run covers 3,225 scores. Greedy counts exact
 
 | Model | Reference | Run | Median / max / decode max error (nats) | Greedy | Dense limits |
 |---|---|---|---|---|---|
-| Tiny | HF | Nano eager | 0.000 / 0.008 / 0.008 | 4/7 | Pass |
+| Tiny | HF | Nano eager | 0.000 / 0.000 / 0.000 | 5/7 | Pass |
 | Tiny | HF | Nano combined, 17 | 0.002 / 0.018 / 0.012 | 2/7 | Pass |
-| 27B | HF | Nano eager | 0.000 / 0.086 / 0.065 | 5/7 | Pass |
+| 27B | HF | Nano eager | 0.000 / 0.086 / 0.056 | 6/7 | Pass |
 | 27B | HF | Nano combined, 2,048 | 0.000 / 0.267 / 0.116 | 6/7 | Pass |
-| 27B | Nano eager | Nano combined, 2,048 | 0.000 / 0.267 / 0.110 | 6/7 | Pass |
+| 27B | Nano eager | Nano combined, 2,048 | 0.000 / 0.267 / 0.116 | 7/7 | Pass |
 | 27B | HF, 512 | Nano combined, 512 | 0.000 / 0.116 / 0.116 | 6/7 | Pass |
 | 27B | HF | Nano combined, 512 | 0.005 / 5.017 / 0.116 | 6/7 | **Fail** |
 | 27B | HF | HF, 512 | 0.000 / 5.017 / 0.033 | 7/7 | **Fail** |
@@ -74,6 +75,48 @@ tokens exactly. TP=2 passed with a maximum error of 0.016 nats against HF.
 To study another chunk size, use `dump --engine hf --hf-prefill-length N`
 and the same `max_extend_tokens` in the Nano dump. Compare manifests before
 interpreting scores. No 27B SGLang, vLLM or multi-GPU result is claimed here.
+
+### Why V0 defaults to eager SDPA
+
+Thirty-one decode steps can miss a problem that takes hundreds of steps to
+appear. The longer check asks for a fact near the beginning of each of two
+prompts, exactly 4,096 and 8,192 tokens long. Both engines process 2,048 tokens
+per chunk. The final prompt row predicts the first target, then **512 cached
+steps** predict the rest. One sequence encounters a stop token along the way.
+The scoring pass continues through it so both histories stay the same.
+
+| 27B against cached HF | Prefill max | Decode max | Greedy | Dense limits |
+|---|---|---|---|---|
+| SDPA with overlap | 0.000 | 0.000 | 0/2 | Pass |
+| FA2 with graphs and overlap | 0.000 | 2.063 | 0/2 | **Fail** |
+
+With SDPA, all 13,312 forced scores and both stop checks agreed exactly.
+The free run batches the two prompts together in Nano, while HF generates
+one at a time. The first different choices occurred at tokens 155 and 378
+(counting from one). This is why we report both fixed-history scores and
+free generation.
+
+With paged FA2 the first large discrepancy arose during decode. Disabling
+both graphs and overlap in an additional FA2 experiment still exceeded the
+limit, reaching 11.293 nats. Changing the attention implementation alone
+can affect future recurrent updates. This comparison does not establish a
+defect in the FA2 kernel. We keep that route opt-in while investigating.
+
+Reproduce the comparison in a fresh output directory. The last comparison
+returns a failing status for the experimental path.
+
+```bash
+model=Qwen/Qwen3.8-27B
+out=$(mktemp -d)
+python tests/parity.py dump --engine hf --model "$model" --long --hf-prefill-length 2048 \
+    --revision 37561816e66b5b9153b1b64c10968c18c1e6f4a0 --out "$out/hf.json"
+python tests/parity.py dump --engine nanosgl --model "$model" --reference "$out/hf.json" \
+    --options '{"max_extend_tokens":2048,"overlap":true}' --out "$out/sdpa.json"
+python tests/parity.py compare "$out/hf.json" "$out/sdpa.json"
+python tests/parity.py dump --engine nanosgl --model "$model" --reference "$out/hf.json" \
+    --options '{"max_extend_tokens":2048,"overlap":true,"cuda_graph_bs":[4,8]}' --out "$out/graphs.json"
+python tests/parity.py compare "$out/hf.json" "$out/graphs.json"
+```
 
 ## Earlier SGLang and Transformers reports
 

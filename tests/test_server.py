@@ -13,6 +13,7 @@ from unittest.mock import Mock, call
 
 import pytest
 import torch
+from jinja2 import TemplateError
 from nanosgl.config import Config, parse_args
 from nanosgl.core import Output, SamplingParams
 from nanosgl.media import MediaPrompt
@@ -245,6 +246,21 @@ def test_http_forwards_the_prepared_prompt_for_stream_and_whole_reply(monkeypatc
     assert len(frontend.requests.sent) == 2
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_processor_failures_reach_the_server_error_handler(monkeypatch, stream):
+    """FastAPI sends 500 and reraises unexpected failures before any stream starts."""
+    frontend = make_frontend(monkeypatch, (5, "length"))
+    processor = frontend.encoder.media = Mock()
+    processor.prepare.side_effect = RuntimeError("processor bug")
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
+    messages = [{"role": "user", "content": [image]}]
+    app = create_app(frontend)
+    with pytest.raises(RuntimeError, match="processor bug"):
+        post(app, messages=messages, stream=stream)
+    assert not frontend.requests.sent
+    assert post(app, prompt="hi")[0] == 200
+
+
 def small_media():
     """One page for positions and three for the storage behind a one-byte slice."""
     pixels = torch.zeros(8193, dtype=torch.uint8)[:1]
@@ -439,9 +455,10 @@ def test_streaming_sends_one_event_per_token_and_then_done(monkeypatch):
     assert frontend.pending == {}
 
 
-def test_a_request_that_cannot_be_tokenized_fails_alone(monkeypatch):
+@pytest.mark.parametrize("error", [ValueError, TemplateError])
+def test_a_request_that_cannot_be_tokenized_fails_alone(monkeypatch, error):
     """A wrong model is 404 and a template error 400: neither reaches the scheduler or stops it."""
-    tokenizer = fake_tokenizer(apply_chat_template=Mock(side_effect=ValueError("invalid roles")))
+    tokenizer = fake_tokenizer(apply_chat_template=Mock(side_effect=error("invalid roles")))
     frontend = make_frontend(monkeypatch, (5, "length"), tokenizer=tokenizer)
     app = create_app(frontend)
     assert post(app, model="another-model", prompt="hi")[0] == 404
@@ -527,9 +544,14 @@ def test_an_idle_scheduler_wakes_every_second(monkeypatch):
     assert requests.get.call_count == 1
 
 
-def test_every_rank_receives_the_same_requests(monkeypatch):
-    """Rank 0 broadcasts what it read from the queue; a rank without a queue returns the same."""
-    requests = [(0, [1, 2], SamplingParams()), (1, None, None)]
+@pytest.mark.parametrize("pipeline", [False, True], ids=["tp", "pp"])
+def test_every_rank_receives_the_same_requests(monkeypatch, pipeline):
+    """Only the ranks that run the vision encoder need image and video patches."""
+    media = small_media()
+    media.inputs["pixel_values_videos"] = torch.ones(2, 3)
+    media.delta = -3
+    params = SamplingParams()
+    requests = [(0, [1, 2], params), (1, None, None), (2, media, params), None]
     inbox, wire = queue.Queue(), {}
     for request in requests:
         inbox.put(request)
@@ -541,7 +563,9 @@ def test_every_rank_receives_the_same_requests(monkeypatch):
         "broadcast_object_list",
         lambda packet, src, group: wire.update(packet=list(packet)),
     )
-    assert _receive(inbox, "gloo group", idle=False) == requests  # Rank 0 reads the queue.
+    first = _receive(inbox, "gloo group", idle=False, pipeline=pipeline)
+    assert first == requests and first[2][1] is media
+    assert set(media.inputs) == {"pixel_values", "pixel_values_videos"}
     monkeypatch.setattr(
         torch.distributed, "broadcast", lambda count, src, group: count.fill_(wire["count"])
     )
@@ -550,7 +574,13 @@ def test_every_rank_receives_the_same_requests(monkeypatch):
         "broadcast_object_list",
         lambda packet, src, group: packet.__setitem__(slice(None), wire["packet"]),
     )
-    assert _receive(None, "gloo group", idle=False) == requests  # The others have no queue.
+    later = _receive(None, "gloo group", idle=False, pipeline=pipeline)
+    assert later[:2] == requests[:2] and later[3:] == [None]
+    uid, prompt, sampling = later[2]
+    assert uid == 2 and sampling == params
+    assert prompt.input_ids == media.input_ids and prompt.delta == -3
+    assert torch.equal(prompt.positions, media.positions)
+    assert prompt.inputs == ({} if pipeline else media.inputs)
 
 
 def test_scheduler_process_turns_messages_into_submits_aborts_and_outputs(monkeypatch):
@@ -668,8 +698,10 @@ def test_shell_keeps_the_conversation_and_forgets_a_turn_that_failed(monkeypatch
     assert "<5><6>" in capsys.readouterr().out and not steps
 
 
-def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch):
-    """Qwen prefills <think> in the prompt and takes the closing marker from the reply."""
+@pytest.mark.parametrize("marker", [["<think>\n"], ["<think>", "\n"], ["<", "think", ">\n"]])
+@pytest.mark.parametrize("closed", [False, True])
+def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch, marker, closed):
+    """A complete thought can be hidden. A truncated reply must survive the next turn."""
     typed = iter(["hi", "next", "/exit"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(typed))
     chats = []
@@ -677,9 +709,14 @@ def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch):
     def template(history, **kwargs):
         """Record a snapshot before the shell appends its next reply."""
         chats.append((list(history), kwargs))
-        return [7, 8]
+        return [0, *range(3, 3 + len(marker))]
 
-    pieces = {7: "<think>", 8: "\n", 1: "note</thi", 2: "nk>answer"}
+    pieces = {
+        0: "assistant\n",
+        1: "note</thi" if closed else "no",
+        2: "nk>answer" if closed else "te",
+    }
+    pieces.update(enumerate(marker, start=3))
     tokenizer = fake_tokenizer(
         apply_chat_template=template, decode=lambda ids: "".join(pieces[i] for i in ids)
     )
@@ -688,7 +725,10 @@ def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch):
     config = Config("model", shell=True, reasoning_effort="medium", preserve_thinking=False)
     shell(config, Mock(), Mock(recv=lambda: steps.pop(0)), workers=[])
     history, options = chats[1]
-    assert history[1] == {"role": "assistant", "content": "answer", "reasoning_content": "note"}
+    if closed:
+        assert history[1] == {"role": "assistant", "content": "answer", "reasoning_content": "note"}
+    else:
+        assert history[1] == {"role": "assistant", "content": "note"}
     assert options["reasoning_effort"] == "medium" and options["preserve_thinking"] is False
     assert "enable_thinking" not in options
 

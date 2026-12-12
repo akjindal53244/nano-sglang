@@ -36,6 +36,7 @@ import torch
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from jinja2 import TemplateError
 from nanosgl.config import Config, parse_args
 from nanosgl.core import Output, SamplingParams
 from nanosgl.distributed import DistributedInfo
@@ -343,7 +344,8 @@ def create_app(frontend: Frontend) -> FastAPI:
             )
         except MediaQueueFull as error:
             raise HTTPException(503, str(error), headers={"Retry-After": "1"}) from error
-        except Exception as error:  # A chat its template rejects fails only this request.
+        except (ValueError, TemplateError) as error:
+            # Invalid input is a client error. Let FastAPI report processor failures as 500.
             raise HTTPException(400, f"Could not tokenize input: {error}") from error
         params = SamplingParams(
             request.temperature,
@@ -427,7 +429,7 @@ def shell(config: Config, requests, replies, workers: list) -> None:
                 reasoning_effort=config.reasoning_effort,
                 preserve_thinking=config.preserve_thinking,
             )
-        except (MediaQueueFull, OSError, ValueError) as error:
+        except (MediaQueueFull, OSError, ValueError, TemplateError) as error:
             print(f"Error: {error}")
             history.pop()
             continue
@@ -446,9 +448,9 @@ def shell(config: Config, requests, replies, workers: list) -> None:
             history.pop()
         else:
             print()
-            # Qwen prefilled the opening marker. Keep the two fields separate so
-            # its template can preserve or discard past reasoning on the next turn.
-            if tokenizer.decode(ids[-2:]) == "<think>\n":
+            # Split only a complete thought. If the token budget ran out mid-thought,
+            # keep the partial reply visible even when the template drops old reasoning.
+            if "</think>" in reply and tokenizer.decode(ids).endswith("<think>\n"):
                 reasoning, _, answer = reply.partition("</think>")
                 history.append(
                     {"role": "assistant", "content": answer, "reasoning_content": reasoning}
@@ -457,8 +459,16 @@ def shell(config: Config, requests, replies, workers: list) -> None:
                 history.append({"role": "assistant", "content": reply})
 
 
-def _receive(requests, group, idle: bool) -> list[tuple | None]:
-    """The messages that arrived since the last step: the same list on every rank."""
+def _pipeline_message(message):
+    """Later stages need the token IDs and positions, but only stage zero runs vision."""
+    if message is None or not isinstance(message[1], MediaPrompt):
+        return message
+    uid, prompt, params = message
+    return uid, replace(prompt, inputs={}), params
+
+
+def _receive(requests, group, idle: bool, *, pipeline: bool = False) -> list[tuple | None]:
+    """Receive the same ordered batch of requests and control messages on every rank."""
     messages = []
     if requests is not None:  # Rank 0 reads the queue.
         with suppress(queue.Empty):
@@ -475,8 +485,11 @@ def _receive(requests, group, idle: bool) -> list[tuple | None]:
         torch.distributed.broadcast(count, src=0, group=group)
         if int(count):
             packet = [messages]
+            if pipeline:  # Every tensor-parallel rank still needs the full visual input.
+                packet[0] = [_pipeline_message(message) for message in messages]
             torch.distributed.broadcast_object_list(packet, src=0, group=group)
-            messages = packet[0]
+            if requests is None:  # Rank zero keeps its original media.
+                messages = packet[0]
     return messages
 
 
@@ -504,7 +517,7 @@ def run_scheduler(config: Config, requests, replies) -> None:
     while mp.parent_process().is_alive():
         if scheduler.idle:
             scheduler.cache_manager.check_integrity()
-        for message in _receive(requests, group, scheduler.idle):
+        for message in _receive(requests, group, scheduler.idle, pipeline=config.pp_info.size > 1):
             if message is None:  # Every rank reads this at the same step, and stops.
                 scheduler.shutdown()
                 return

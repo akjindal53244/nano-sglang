@@ -128,12 +128,9 @@ class Scheduler:
             return
         forbidden = self.excluded_ids.intersection(ids)
         if media is not None:
+            # The frontend validated the pixels before submission. Later
+            # pipeline stages receive only the IDs and rotary coordinates.
             config = self.config.hf_config
-            try:
-                media.validate(config)
-            except ValueError as error:
-                self.rejected.append(Output(uid, None, error=str(error)))
-                return
             forbidden = forbidden.difference(
                 (
                     config.image_token_id,
@@ -270,7 +267,11 @@ class Scheduler:
                 else torch.arange(r.cached_len, r.scheduled_len).expand(3, -1)
                 for r in reqs
             ]
-            batch.rotary_positions = torch.cat(coords, dim=1).to(device)
+            grid = torch.empty(
+                3, len(positions), dtype=torch.long, pin_memory=device.type == "cuda"
+            )
+            torch.cat(coords, dim=1, out=grid)
+            batch.rotary_positions = grid.to(device, non_blocking=True)
         elif batch.is_decode and any(r.rope_delta for r in reqs):
             batch.rotary_positions = make_device_tensor(
                 [r.cached_len + r.rope_delta for r in reqs], torch.int32, device

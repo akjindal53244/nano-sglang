@@ -33,7 +33,7 @@ class LLM:
         if self.scheduler is None:
             raise RuntimeError("LLM is closed")
         prompts = [self.encoder.encode(chat, **template_options) for chat in conversations]
-        return self.generate(prompts, sampling_params)
+        return self._generate(prompts, sampling_params)
 
     def generate(
         self,
@@ -47,19 +47,28 @@ class LLM:
         """
         if self.scheduler is None:
             raise RuntimeError("LLM is closed")
+        # chat() already validated the processor output. Here the caller
+        # can also supply a MediaPrompt built or modified by hand.
+        prepared = []
+        for prompt in prompts:
+            if isinstance(prompt, MediaPrompt):
+                prompt.validate(self.scheduler.config.hf_config)
+            elif isinstance(prompt, str):
+                prompt = self.tokenizer.encode(prompt)
+            else:
+                prompt = list(prompt)
+            prepared.append(prompt)
+        return self._generate(prepared, sampling_params)
+
+    def _generate(self, prompts, sampling_params):
+        """Submit only after every prompt has been prepared successfully."""
         if not self.scheduler.idle:  # An interrupted call left requests numbered like ours.
             raise RuntimeError("An earlier generate() did not finish; create a new LLM")
         if isinstance(sampling_params, SamplingParams):
             sampling_params = [sampling_params] * len(prompts)
         if len(sampling_params) != len(prompts):
             raise ValueError("Provide exactly one SamplingParams per prompt")
-        # Tokenize every prompt first: one that fails must not leave the others queued.
-        prepared = []
-        for prompt in prompts:
-            if isinstance(prompt, str):
-                prompt = self.tokenizer.encode(prompt)
-            prepared.append(prompt if isinstance(prompt, MediaPrompt) else list(prompt))
-        for uid, (ids, params) in enumerate(zip(prepared, sampling_params)):
+        for uid, (ids, params) in enumerate(zip(prompts, sampling_params)):
             self.scheduler.submit(uid, ids, params)
         outputs, errors = [[] for _ in prompts], []
         while not self.scheduler.idle:

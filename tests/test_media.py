@@ -88,6 +88,10 @@ def test_offline_chat_prepares_the_whole_batch_before_submission(media):
     assert isinstance(first.args[1], list)
     assert isinstance(second.args[1], MediaPrompt)
     assert second.args[1].delta == -3
+    llm.scheduler.config.hf_config = media.config
+    with pytest.raises(ValueError):
+        llm.generate([replace(second.args[1], inputs={})], params)
+    assert llm.scheduler.submit.call_count == 2
 
 
 def test_multiple_images_and_video_match_hf(media):

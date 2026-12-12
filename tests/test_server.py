@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import queue
 import signal
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -14,6 +15,7 @@ import pytest
 import torch
 from nanosgl.config import Config, parse_args
 from nanosgl.core import Output, SamplingParams
+from nanosgl.media import MediaPrompt
 from nanosgl.server import (
     ChatCompletionRequest,
     Frontend,
@@ -241,6 +243,56 @@ def test_http_forwards_the_prepared_prompt_for_stream_and_whole_reply(monkeypatc
     processor.prepare.side_effect = ValueError("invalid MP4")
     assert post(app, messages=messages, stream=True)[0] == 400
     assert len(frontend.requests.sent) == 2
+
+
+def small_media():
+    """One page for positions and three for the storage behind a one-byte slice."""
+    pixels = torch.zeros(8193, dtype=torch.uint8)[:1]
+    return MediaPrompt([42], torch.zeros(3, 1), 0, {"pixel_values": pixels})
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_queue_reserves_shared_bytes_before_http_success(monkeypatch, stream):
+    """One prompt fits. A second can enter as soon as the first releases its pixels."""
+    frontend = make_frontend(monkeypatch, (5,))
+    app = create_app(frontend)
+    scheduler = frontend.requests
+    submitted = asyncio.Event()
+    space = SimpleNamespace(f_frsize=4096, f_blocks=8, f_bavail=8)
+    monkeypatch.setattr("nanosgl.server.os.statvfs", lambda path: space)
+    frontend.encoder.encode = lambda prompt, **kw: small_media() if prompt == "image" else [7]
+    put = scheduler.put
+
+    def enqueue(message):
+        put(message)
+        submitted.set()
+
+    scheduler.put = enqueue
+
+    async def check():
+        first = asyncio.create_task(chat(app, prompt="image", stream=stream))
+        await submitted.wait()
+        uid, prompt, _ = scheduler.sent.pop()
+        assert prompt.positions.is_shared() and prompt.inputs["pixel_values"].is_shared()
+        space.f_bavail -= 4
+        scheduler.script = [(6, "length")]
+        status, body = await chat(app, prompt="image", stream=stream)
+        assert status == 503 and b"shared memory" in body
+        assert not scheduler.sent
+        assert (await chat(app, prompt="text"))[0] == 200
+
+        # Simulate the scheduler dropping its last reference after prefill.
+        pixels = weakref.ref(prompt.inputs["pixel_values"])
+        del prompt
+        assert pixels() is None and not first.done()
+        space.f_bavail += 4
+        assert (await chat(app, prompt="image", stream=stream))[0] == 200
+        scheduler.inbox.append([Output(uid, 6, "length")])
+        frontend.receive()
+        assert (await first)[0] == 200
+
+    asyncio.run(asyncio.wait_for(check(), timeout=5))
+    assert not frontend.pending
 
 
 @pytest.mark.parametrize(
@@ -558,6 +610,31 @@ def test_scheduler_process_turns_messages_into_submits_aborts_and_outputs(monkey
     frontend.is_alive.return_value = False  # Killed outright, it sent no stop message.
     run_scheduler(Config("unused"), requests, replies_writer)  # An orphan would keep its GPU.
     assert replies.recv() == "ready" and not replies.poll() and len(calls) == 4
+
+
+def test_scheduler_loop_does_not_keep_the_last_media_alive(monkeypatch):
+    """When the scheduler releases a prompt, an idle worker must give back its storage."""
+    requests = queue.Queue()
+    prompt = small_media()
+    pixels = weakref.ref(prompt.inputs["pixel_values"])
+    requests.put((0, prompt, SamplingParams()))
+    del prompt
+
+    def step():
+        assert pixels() is None
+        requests.put(None)
+
+    scheduler = SimpleNamespace(
+        engine=SimpleNamespace(cpu_group=None),
+        idle=False,
+        submit=lambda *args: None,
+        step=step,
+        shutdown=lambda: None,
+    )
+    monkeypatch.setattr("nanosgl.scheduler.Scheduler", lambda config: scheduler)
+    monkeypatch.setattr("nanosgl.server.signal.signal", Mock())
+    monkeypatch.setattr("nanosgl.server.mp.parent_process", Mock())
+    run_scheduler(Config("unused"), requests, None)
 
 
 def test_shell_keeps_the_conversation_and_forgets_a_turn_that_failed(monkeypatch, capsys):

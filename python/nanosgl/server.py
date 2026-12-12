@@ -26,6 +26,7 @@ import os
 import queue
 import signal
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
@@ -40,10 +41,44 @@ from nanosgl.core import Output, SamplingParams
 from nanosgl.distributed import DistributedInfo
 from nanosgl.media import MediaPrompt, PromptEncoder
 from nanosgl.media import tokenize as tokenize
-from nanosgl.utils import download_hf_weight, init_logger, load_tokenizer
+from nanosgl.utils import align_ceil, download_hf_weight, init_logger, load_tokenizer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = init_logger(__name__)
+_sharing = threading.Lock()
+
+
+class MediaQueueFull(Exception):
+    """The visual prompt would leave too little shared memory for other work."""
+
+
+def _prepare_prompt(encoder: PromptEncoder, prompt, **options) -> list[int] | MediaPrompt:
+    """Reserve shared storage before the queue's background thread sees the tensors."""
+    prepared = encoder.encode(prompt, **options)
+    if not isinstance(prepared, MediaPrompt):
+        return prepared
+
+    # A cancelled HTTP handler can leave its worker thread running. Keep the
+    # check and allocation together so two workers cannot spend the same space.
+    with _sharing:
+        space = os.statvfs("/dev/shm")
+        tensors = [prepared.positions, *prepared.inputs.values()]
+        # PyTorch shares the entire backing storage, even for a small view.
+        needed = sum(
+            align_ceil(t.untyped_storage().nbytes(), space.f_frsize)
+            for t in tensors
+            if not t.is_shared()
+        )
+        # Leave one eighth of the mount free for other users. The OS counts
+        # these bytes until the last reference disappears, even after an abort.
+        available = (space.f_bavail - space.f_blocks // 8) * space.f_frsize
+        if needed > available:
+            raise MediaQueueFull(
+                "Insufficient shared memory for media. Retry later or reduce the input."
+            )
+        for tensor in tensors:
+            tensor.share_memory_()
+    return prepared
 
 
 class IncrementalDecoder:
@@ -92,7 +127,7 @@ class Frontend:
         """Prepare one prompt at a time while the event loop keeps serving other streams."""
         async with self.tokenizing:
             await asyncio.sleep(0)  # Submit the previous request before preparing the next.
-            return await asyncio.to_thread(self.encoder.encode, prompt, **options)
+            return await asyncio.to_thread(_prepare_prompt, self.encoder, prompt, **options)
 
     def receive(self) -> None:
         """Called by the event loop whenever the scheduler has sent a step's outputs."""
@@ -108,18 +143,20 @@ class Frontend:
     async def generate(self, uid: int, prompt: list[int] | MediaPrompt, params: SamplingParams):
         """Yield (text delta, finish reason) until the request ends. Abort it if the caller leaves."""
         self.pending[uid] = outputs = asyncio.Queue()
-        self.requests.put((uid, prompt, params))
-        decoder, ended = IncrementalDecoder(self.tokenizer), False
+        decoder, active = IncrementalDecoder(self.tokenizer), False
         try:
-            while not ended:
+            self.requests.put((uid, prompt, params))
+            del prompt  # Only the queue and scheduler need the visual tensors now.
+            active = True
+            while active:
                 output = await outputs.get()
-                ended = bool(output.error or output.finish_reason)
+                active = not (output.error or output.finish_reason)
                 if output.error:
                     raise ValueError(output.error)
                 yield decoder.decode(output), output.finish_reason
         finally:
             del self.pending[uid]
-            if not ended:  # The client left first: a disconnect cancels this generator.
+            if active:  # The client left first: a disconnect cancels this generator.
                 self.requests.put((uid, None, None))
 
     async def watch_workers(self) -> None:
@@ -304,6 +341,8 @@ def create_app(frontend: Frontend) -> FastAPI:
                 reasoning_effort=request.reasoning_effort,
                 preserve_thinking=request.preserve_thinking,
             )
+        except MediaQueueFull as error:
+            raise HTTPException(503, str(error), headers={"Retry-After": "1"}) from error
         except Exception as error:  # A chat its template rejects fails only this request.
             raise HTTPException(400, f"Could not tokenize input: {error}") from error
         params = SamplingParams(
@@ -315,6 +354,7 @@ def create_app(frontend: Frontend) -> FastAPI:
         )
         uid = next(frontend.uids)
         stream = frontend.generate(uid, prepared, params)
+        del prepared
         if request.stream:
             return StreamingResponse(_sse(stream, uid, model), media_type="text/event-stream")
         try:
@@ -380,17 +420,20 @@ def shell(config: Config, requests, replies, workers: list) -> None:
             ]
         history.append({"role": "user", "content": content})
         try:
-            prepared = encoder.encode(
+            prepared = _prepare_prompt(
+                encoder,
                 history,
                 enable_thinking=config.enable_thinking,
                 reasoning_effort=config.reasoning_effort,
                 preserve_thinking=config.preserve_thinking,
             )
-        except (OSError, ValueError) as error:
+        except (MediaQueueFull, OSError, ValueError) as error:
             print(f"Error: {error}")
             history.pop()
             continue
+        ids = prepared if isinstance(prepared, list) else prepared.input_ids
         requests.put((uid, prepared, params))
+        del prepared
         decoder, reply, output = IncrementalDecoder(tokenizer), "", None
         while output is None or not (output.finish_reason or output.error):
             (output,) = next_reply(replies, workers)  # One request: one output a step.
@@ -405,7 +448,6 @@ def shell(config: Config, requests, replies, workers: list) -> None:
             print()
             # Qwen prefilled the opening marker. Keep the two fields separate so
             # its template can preserve or discard past reasoning on the next turn.
-            ids = prepared if isinstance(prepared, list) else prepared.input_ids
             if tokenizer.decode(ids[-2:]) == "<think>\n":
                 reasoning, _, answer = reply.partition("</think>")
                 history.append(
@@ -471,6 +513,7 @@ def run_scheduler(config: Config, requests, replies) -> None:
                 scheduler.abort(uid)
             else:
                 scheduler.submit(uid, prompt, params)
+            del message, prompt  # Do not pin the last request's media through decode or idle.
         outputs = scheduler.step()
         if replies is not None and outputs:
             with suppress(BrokenPipeError):  # The frontend reads no more. Its stop comes next.

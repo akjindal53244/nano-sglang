@@ -108,7 +108,7 @@ def main():
         "--page-size", type=int, choices=[1, 16, 32, 64], help="Default: 1, or 64 with TRT-LLM"
     )
     parser.add_argument("--serial", action="store_true", help="Disable CPU/GPU overlap")
-    parser.add_argument("--attn", default="fi", help="Attention backend to exercise")
+    parser.add_argument("--attn", default="auto", help="Use sdpa,fi to test paged Qwen3.8 decode")
     parser.add_argument("--cache", choices=["naive", "radix"], help="Default: model policy")
     parser.add_argument("--max-seq-len", type=int, default=2048)
     parser.add_argument("--max-prefill-length", type=int, default=128)
@@ -125,23 +125,27 @@ def main():
         template["reasoning_effort"] = args.reasoning_effort
 
     import torch
+    from nanosgl.config import Config
     from nanosgl.core import SamplingParams
     from nanosgl.llm import LLM
 
     # Keep a small KV pool so this check does not reserve most of a large GPU: 16384
     # tokens, whatever the page size. TRT-LLM kernels need pages of 16, 32, or 64.
     # A 128-token prefill budget forces the long prompt into multiple chunks.
-    page_size = args.page_size or (64 if "trtllm" in args.attn else 1)
+    backend = args.attn
+    if backend == "auto":
+        backend = "sdpa" if Config(args.model).model_config.is_qwen3_5 else "fi"
+    page_size = args.page_size or (64 if "trtllm" in backend else 1)
     llm = LLM(
         args.model,
-        attention_backend=args.attn,
+        attention_backend=backend,
         overlap=not args.serial,
         page_size=page_size,
         num_page_override=16384 // page_size,
         max_running_req=4,
         max_seq_len_override=args.max_seq_len,
         max_extend_tokens=args.max_prefill_length,
-        cuda_graph_bs=[] if args.no_graph else [1, 4],
+        cuda_graph_bs=[] if args.no_graph or backend == "sdpa" else [1, 4],
         cache_type=args.cache,
     )
     try:

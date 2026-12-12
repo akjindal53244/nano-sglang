@@ -6,6 +6,7 @@ from dataclasses import replace
 import pytest
 import torch
 from nanosgl.config import Config, ModelConfig, parse_args
+from nanosgl.distributed import DistributedInfo
 from nanosgl.utils import load_eos_token_ids
 from transformers import Qwen3_5Config
 
@@ -93,7 +94,21 @@ def test_reject_incompatible_shapes(qwen, field, value):
         ModelConfig.from_hf(qwen)
 
 
-def test_architecture_and_runtime_options(qwen, tmp_path):
+def test_kv_heads_must_split_or_replicate_evenly(qwen, tmp_path):
+    """Six KV heads split over two ranks, but cannot cover four or eight equally."""
+    qwen.text_config.num_key_value_heads = 6
+    qwen.save_pretrained(tmp_path)
+    config = Config(str(tmp_path))
+    replace(config, tp_info=DistributedInfo(0, 2)).resolve_model_defaults()
+    for size in (4, 8):
+        with pytest.raises(ValueError, match="parallel layout"):
+            replace(config, tp_info=DistributedInfo(0, size)).resolve_model_defaults()
+    qwen.text_config.num_key_value_heads = 4
+    qwen.save_pretrained(tmp_path)
+    replace(config, tp_info=DistributedInfo(0, 8)).resolve_model_defaults()
+
+
+def test_architecture_and_runtime_options(qwen, tmp_path, caplog):
     """CLI and Python share hybrid defaults, leaving explicit limits alone."""
     qwen.save_pretrained(tmp_path)
     path = str(tmp_path)
@@ -107,8 +122,13 @@ def test_architecture_and_runtime_options(qwen, tmp_path):
     )
     shell = parse_args(["--model", path, "--shell"]).resolve_model_defaults()
     assert (shell.attention_backend, shell.cuda_graph_bs) == ("sdpa", [])
-    for kwargs in ({"cuda_graph_bs": [4]}, {"attention_backend": "sdpa,fi"}):
+    for kwargs in (
+        {"cuda_graph_bs": [4]},
+        {"attention_backend": "sdpa,fi"},
+        {"attention_backend": "fi"},
+    ):
         assert Config(path, **kwargs).resolve_model_defaults().attention_backend == "sdpa,fi"
+    assert "experimental sdpa,fi" in caplog.text
     custom = parse_args(
         ["--model", path, "--shell", "--cuda-graph-max-bs", "0", "--max-prefill-length", "17"]
     )

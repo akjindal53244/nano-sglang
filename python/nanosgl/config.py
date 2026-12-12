@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -78,6 +79,7 @@ class ModelConfig:
         if qwen != (architectures == ["Qwen3_5ForConditionalGeneration"]):
             raise ValueError("Qwen3.5 requires a Qwen3_5ForConditionalGeneration checkpoint")
         vision = getattr(config, "vision_config", None) if qwen else None
+        tied = qwen and getattr(config, "tie_word_embeddings", False)
         if qwen and vision is None:
             raise ValueError("Expected a Qwen3.5 vision_config")
         if getattr(config, "text_config", None) is not None:
@@ -108,7 +110,7 @@ class ModelConfig:
             vocab_size=config.vocab_size,
             intermediate_size=config.intermediate_size,
             rms_norm_eps=config.rms_norm_eps,
-            tie_word_embeddings=getattr(config, "tie_word_embeddings", False),
+            tie_word_embeddings=tied or getattr(config, "tie_word_embeddings", False),
             max_position=config.max_position_embeddings,
             rope_theta=theta,
             rope_scaling=rope or getattr(config, "rope_scaling", None),
@@ -128,19 +130,14 @@ def _qwen_fields(text: PretrainedConfig, rope: dict) -> dict:
         text.attention_bias
         or not getattr(text, "attn_output_gate", True)
         or getattr(text, "num_experts", 0)
-        or text.tie_word_embeddings
         or getattr(text, "mamba_ssm_dtype", "float32") != "float32"
     ):
-        raise ValueError("Expected dense, gated, bias-free Qwen with untied weights and FP32 state")
-    if min(
-        text.num_attention_heads,
-        text.num_key_value_heads,
-        text.linear_num_key_heads,
-        text.linear_num_value_heads,
-    ) <= 0 or (
-        text.num_attention_heads % text.num_key_value_heads
-        or text.linear_num_value_heads % text.linear_num_key_heads
-    ):
+        raise ValueError("Expected dense, gated, bias-free Qwen with FP32 state")
+    groups = (
+        (text.num_attention_heads, text.num_key_value_heads),
+        (text.linear_num_value_heads, text.linear_num_key_heads),
+    )
+    if any(min(heads, keys) < 1 or heads % keys for heads, keys in groups):
         raise ValueError("Expected integer query/KV and value/key head ratios")
     if text.linear_conv_kernel_dim != 4 or any(
         d not in (16, 32, 64, 128) for d in (text.linear_key_head_dim, text.linear_value_head_dim)
@@ -276,14 +273,20 @@ class Config:
                 if graphs:
                     raise ValueError("SDPA needs eager decode. Use sdpa,fi for CUDA graphs.")
                 graphs = []
-            if self.pp_info.size > model.num_layers or any(
-                count % self.tp_info.size
-                for count in (
-                    model.num_qo_heads,
-                    model.linear_num_key_heads,
-                    model.linear_num_value_heads,
-                    model.intermediate_size,
+            else:
+                logging.getLogger(__name__).warning(
+                    "Qwen uses experimental sdpa,fi (SDPA prefill, FlashInfer decode). "
+                    "Use sdpa without graphs for the reference path."
                 )
+            tp, kv = self.tp_info.size, model.num_kv_heads
+            # KV heads can be split across ranks or replicated onto equal groups of ranks.
+            if (
+                self.pp_info.size > model.num_layers
+                or model.num_qo_heads % tp
+                or (kv % tp and tp % kv)
+                or model.linear_num_key_heads % tp
+                or model.linear_num_value_heads % tp
+                or model.intermediate_size % tp
             ):
                 raise ValueError("Incompatible parallel layout for Qwen3.5")
         elif "sdpa" in backend:

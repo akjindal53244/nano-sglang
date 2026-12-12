@@ -1,0 +1,10 @@
+[
+  [{"role": "user", "content": [
+    {"type": "image", "image": "mallard.jpg"},
+    {"type": "text", "text": "What animal is this? What color is its bill? Answer in one sentence."}
+  ]}],
+  [{"role": "user", "content": [
+    {"type": "video", "video": "PIA26811.mp4"},
+    {"type": "text", "text": "What moves across the bright object in this clip? Describe its motion in one sentence."}
+  ]}]
+]

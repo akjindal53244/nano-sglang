@@ -1,0 +1,16 @@
+[
+  [{"role": "user", "content": [
+    {"type": "image", "image": "red.png"},
+    {"type": "text", "text": "Name the color in this image. Answer in one word."}
+  ]}],
+  [{"role": "user", "content": [
+    {"type": "video", "video": "colors.mp4"},
+    {"type": "text", "text": "What color is visible first and what color appears last? Answer with the two colors in order."}
+  ]}],
+  [{"role": "user", "content": [
+    {"type": "image", "image": "red.png"},
+    {"type": "video", "video": "colors.mp4"},
+    {"type": "text", "text": "Does the image match the start or end of the video? Answer in one word."}
+  ]}],
+  [{"role": "user", "content": "What is 2+2? Reply with just the number."}]
+]

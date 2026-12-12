@@ -1,0 +1,44 @@
+{
+  "red": {
+    "attachments": [
+      "red.png"
+    ],
+    "text": "Name the color in this image. Answer in one word."
+  },
+  "blue": {
+    "attachments": [
+      "blue.png"
+    ],
+    "text": "Name the color in this image. Answer in one word."
+  },
+  "pair": {
+    "attachments": [
+      "red.png",
+      "blue-portrait.png"
+    ],
+    "text": "List the image colors in order."
+  },
+  "video": {
+    "attachments": [
+      [
+        "frame-0.png",
+        "frame-1.png",
+        "frame-2.png",
+        "frame-3.png"
+      ]
+    ],
+    "text": "Describe how the color changes during this video."
+  },
+  "mixed": {
+    "attachments": [
+      "blue.png",
+      [
+        "frame-0.png",
+        "frame-1.png",
+        "frame-2.png",
+        "frame-3.png"
+      ]
+    ],
+    "text": "Does the image match the start or end of the video? Explain."
+  }
+}

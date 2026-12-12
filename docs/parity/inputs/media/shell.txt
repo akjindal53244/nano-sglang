@@ -1,0 +1,4 @@
+/image docs/parity/inputs/media/red.png Name the image color in one word.
+/reset
+/video docs/parity/inputs/media/colors.mp4 What color appears first and which last? One sentence.
+/exit

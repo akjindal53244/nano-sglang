@@ -10,6 +10,7 @@ import torch
 if TYPE_CHECKING:
     from nanosgl.attention import AttentionMetadata
     from nanosgl.engine import BatchSamplingArgs
+    from nanosgl.gdn import RecurrentStatePool
     from nanosgl.kvcache import CacheHandle
 
 
@@ -103,6 +104,15 @@ class Request:
 
 
 @dataclass
+class LinearMetadata:
+    """One slot per request. Decode advances every live slot by exactly one token."""
+
+    slots: torch.Tensor  # -1 marks decode padding, which must never read or write a slot.
+    cu_seqlens: torch.Tensor | None = None  # Prefill token boundaries, starting at 0.
+    has_initial_state: torch.Tensor | None = None  # False on the first chunk of a new owner.
+
+
+@dataclass
 class Batch:
     """Ragged tokens flattened across requests, with padding only for decode graphs.
 
@@ -130,6 +140,8 @@ class Batch:
     emits: list[bool] = field(init=False)
     # Filled by the selected attention backend.
     attn_metadata: AttentionMetadata = field(init=False)
+    state_pool: RecurrentStatePool | None = field(init=False, default=None, repr=False)
+    linear_metadata: LinearMetadata | None = field(init=False, default=None)
 
     @property
     def is_prefill(self) -> bool:

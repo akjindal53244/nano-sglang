@@ -99,7 +99,15 @@ def test_architecture_and_runtime_options(qwen, tmp_path):
     config = Config(path).resolve_model_defaults()
     assert config == parse_args(["--model", path]).resolve_model_defaults()
     assert (config.max_running_req, config.max_extend_tokens) == (32, 2048)
-    assert (config.cache_type, config.attention_backend) == ("naive", "fi")
+    assert (config.cache_type, config.attention_backend, config.cuda_graph_bs) == (
+        "naive",
+        "sdpa",
+        [],
+    )
+    shell = parse_args(["--model", path, "--shell"]).resolve_model_defaults()
+    assert (shell.attention_backend, shell.cuda_graph_bs) == ("sdpa", [])
+    for kwargs in ({"cuda_graph_bs": [4]}, {"attention_backend": "sdpa,fi"}):
+        assert Config(path, **kwargs).resolve_model_defaults().attention_backend == "sdpa,fi"
     custom = parse_args(
         ["--model", path, "--shell", "--cuda-graph-max-bs", "0", "--max-prefill-length", "17"]
     )
@@ -112,6 +120,7 @@ def test_architecture_and_runtime_options(qwen, tmp_path):
     for options in (
         {"cache_type": "radix"},
         {"attention_backend": "trtllm"},
+        {"attention_backend": "sdpa", "cuda_graph_bs": [1]},
         {"dtype": torch.float16},
     ):
         with pytest.raises(ValueError):

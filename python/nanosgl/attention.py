@@ -1,4 +1,4 @@
-"""Attention adapters: fi (FlashInfer FA2) and trtllm (NVIDIA TRT-LLM kernels)."""
+"""Attention over a paged KV pool with PyTorch SDPA, FlashInfer FA2 or TRT-LLM."""
 
 from __future__ import annotations
 
@@ -56,6 +56,71 @@ class HybridBackend:
     def prepare_for_replay(self, batch: Batch) -> None:
         """Let the decode backend hand this batch's metadata to its graph."""
         self.decode_backend.prepare_for_replay(batch)
+
+
+class SDPABackend:
+    """Readable eager attention over one request at a time, using PyTorch SDPA.
+
+    Each request gathers a different number of past tokens. Those shapes change
+    at every step, so CUDA graphs need the paged decode backend instead.
+    """
+
+    def __init__(self, config: ModelConfig, kv_cache: MHAKVCache, page_table: torch.Tensor):
+        """Keep only the KV pool, its address table and the head geometry."""
+        self.kvcache, self.page_table = kv_cache, page_table
+        self.head_dim = config.head_dim
+        tp = get_tp_info().size
+        self.groups = div_even(config.num_qo_heads, tp) // div_even(
+            config.num_kv_heads, tp, allow_replicate=True
+        )
+
+    def prepare_metadata(self, batch: Batch) -> None:
+        """Snapshot slot IDs before the scheduler can reuse a row on another stream."""
+        batch.attn_metadata = [
+            self.page_table[r.table_idx, : r.scheduled_len].clone() if r.cached_len else None
+            for r in batch.reqs
+        ]
+
+    def forward(self, q, k, v, layer_id, batch):
+        """Fresh prompts use projected KV directly. Continuations read the whole prefix."""
+        from torch.nn import functional as F
+
+        def heads(x):
+            """[tokens, heads * dim] to [batch=1, heads, tokens, dim]."""
+            return x.view(1, len(x), -1, self.head_dim).transpose(1, 2)
+
+        self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
+        outputs = []
+        start = 0
+        for req, indices in zip(batch.reqs, batch.attn_metadata, strict=True):
+            end = start + req.num_new_tokens
+            mask = None
+            if indices is None:
+                keys, values = heads(k[start:end]), heads(v[start:end])
+            else:
+                keys, values = (
+                    heads(cache[layer_id].flatten(0, 1).index_select(0, indices))
+                    for cache in (self.kvcache.k, self.kvcache.v)
+                )
+                # A single query can see every key. For a resumed chunk the
+                # first query sees the old prefix plus its own token. Match
+                # Transformers' masked SDPA path by expanding the KV groups.
+                if req.num_new_tokens > 1:
+                    keys = keys.repeat_interleave(self.groups, dim=1)
+                    values = values.repeat_interleave(self.groups, dim=1)
+                    positions = torch.arange(req.scheduled_len, device=q.device)
+                    mask = positions <= batch.positions[start:end, None]
+            output = F.scaled_dot_product_attention(
+                heads(q[start:end]),
+                keys,
+                values,
+                attn_mask=mask,
+                is_causal=indices is None,
+                enable_gqa=mask is None,
+            )
+            outputs.append(output[0].transpose(0, 1))
+            start = end
+        return torch.cat(outputs)
 
 
 @dataclass
@@ -210,53 +275,10 @@ class FlashInferBackend:
         metadata = batch.attn_metadata
         assert isinstance(metadata, FIMetadata)
         self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
-        if batch.is_prefill and self.config.is_qwen3_5:
-            return self._prefill(q, k, v, layer_id, batch)
         self._initialize_metadata_once(metadata)
         kv_cache = (self.kvcache.k[layer_id], self.kvcache.v[layer_id])
         kv_cache = (_flatten_cache(kv_cache[0]), _flatten_cache(kv_cache[1]))
         return metadata.wrapper.run(q=q, paged_kv_cache=kv_cache)  # [T, q_heads, head_dim]
-
-    def _prefill(self, q, k, v, layer_id, batch):
-        """Use PyTorch SDPA for Qwen prompt parity, keeping paged FA2 for decode."""
-        from torch.nn import functional as F
-
-        def heads(x):
-            """[tokens, heads * dim] to [batch=1, heads, tokens, dim]."""
-            return x.view(1, len(x), -1, self.config.head_dim).transpose(1, 2)
-
-        outputs = []
-        start = offset = 0
-        for req in batch.reqs:
-            end = start + req.num_new_tokens
-            if req.cached_len:
-                # Each query can see the old prefix and its own chunk up to itself.
-                indices = batch.attn_metadata.indices[offset : offset + req.scheduled_len]
-                # Match Transformers' masked SDPA path. Expand KV groups only
-                # for a continuation, keeping the persistent KV pool compact.
-                groups = self.qo_head_local // self.kv_head_local
-                keys, values = (
-                    heads(cache[layer_id].flatten(0, 1).index_select(0, indices)).repeat_interleave(
-                        groups, dim=1
-                    )
-                    for cache in (self.kvcache.k, self.kvcache.v)
-                )
-                positions = torch.arange(req.scheduled_len, device=q.device)
-                mask = positions <= batch.positions[start:end, None]
-            else:
-                keys, values, mask = heads(k[start:end]), heads(v[start:end]), None
-            output = F.scaled_dot_product_attention(
-                heads(q[start:end]),
-                keys,
-                values,
-                attn_mask=mask,
-                is_causal=mask is None,
-                enable_gqa=mask is None,
-            )
-            outputs.append(output[0].transpose(0, 1))
-            start = end
-            offset += req.scheduled_len
-        return torch.cat(outputs)
 
     def prepare_metadata(self, batch: Batch) -> None:
         """Describe the batch to FlashInfer: per-request query and key lengths, and KV slots."""
@@ -500,12 +522,16 @@ class TRTLLMBackend:
 
 
 def validate_attn_backend(backend: str, allow_auto: bool = True) -> str:
-    """Return the name if it is fi, trtllm, a prefill,decode pair, or an allowed auto."""
+    """SDPA supports eager operation and can hand decode off to FlashInfer."""
+    if backend in ("sdpa", "sdpa,fi"):
+        return backend
     if backend == "auto" and allow_auto:
         return backend
     names = backend.split(",")
     if len(names) not in (1, 2) or any(n not in ("fi", "trtllm") for n in names):
-        raise ValueError("Attention backend must be fi, trtllm, or prefill,decode")
+        raise ValueError(
+            "Attention backend must be sdpa, fi, trtllm, or a supported prefill,decode pair"
+        )
     return backend
 
 
@@ -524,12 +550,14 @@ def create_attention_backend(
             create_attention_backend(names[0], config, kv_cache, page_table, page_size),
             create_attention_backend(names[1], config, kv_cache, page_table, page_size),
         )
+    if names[0] == "sdpa":
+        return SDPABackend(config, kv_cache, page_table)
     if names[0] == "fi":
         return FlashInferBackend(config, kv_cache, page_table)
     return TRTLLMBackend(config, kv_cache, page_table, page_size)
 
 
 # These types document the concrete choices; no plugin registry or abstract
-# class is needed to dispatch two known kernels.
-AttentionBackend = FlashInferBackend | TRTLLMBackend | HybridBackend
-AttentionMetadata = FIMetadata | PagedAttentionMetadata
+# class is needed to dispatch these kernels.
+AttentionBackend = SDPABackend | FlashInferBackend | TRTLLMBackend | HybridBackend
+AttentionMetadata = list[torch.Tensor | None] | FIMetadata | PagedAttentionMetadata

@@ -391,23 +391,35 @@ def test_chunk_and_decode_capture_freeze_slot_ownership():
     assert runner.state_slots.tolist() == [2, -1, -1, -1]
 
 
-def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens():
+def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch):
     """After two cached tokens, query 2 sees tokens 0..2. A second prompt starts at zero."""
-    from nanosgl.attention import FlashInferBackend
+    from nanosgl.attention import SDPABackend
 
-    backend = object.__new__(FlashInferBackend)
-    backend.config = SimpleNamespace(head_dim=2)
-    backend.qo_head_local, backend.kv_head_local = 2, 1
+    monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, 1))
+    shape = SimpleNamespace(head_dim=2, num_qo_heads=2, num_kv_heads=1)
     # Zero keys make attention a uniform mean. Physical slots hold values in reverse order.
     values = torch.tensor([4.0, 3.0, 2.0, 1.0]).view(1, 2, 2, 1, 1).expand(-1, -1, -1, -1, 2)
-    backend.kvcache = SimpleNamespace(k=torch.zeros_like(values), v=values)
-    a = Request(1, [1, 2, 3, 4], SamplingParams(), cached_len=2)
-    b = Request(2, [8, 6], SamplingParams())
+    cache = SimpleNamespace(k=torch.zeros_like(values), v=values, store_kv=Mock())
+    table = torch.tensor([[3, 2, 1, 0], [4, 5, -1, -1]])
+    backend = SDPABackend(shape, cache, table)
+    a = Request(1, [1, 2, 3, 4], SamplingParams(), table_idx=0, cached_len=2)
+    b = Request(2, [8, 6], SamplingParams(), table_idx=1)
     batch = Batch([a, b], "prefill")
-    batch.attn_metadata = SimpleNamespace(indices=torch.tensor([3, 2, 1, 0, 4, 5]))
+    batch.out_loc = torch.tensor([1, 0, 4, 5])
+    backend.prepare_metadata(batch)
     batch.positions = torch.tensor([2, 3, 0, 1])
     q, k = torch.zeros(4, 2, 2), torch.zeros(4, 2)
     v = torch.tensor([3.0, 4.0, 8.0, 6.0])[:, None].expand(4, 2)
-    result = backend._prefill(q, k, v, 0, batch)
+    result = backend.forward(q, k, v, 0, batch)
     expected = torch.tensor([2.0, 2.5, 8.0, 7.0])[:, None, None].expand_as(result)
     torch.testing.assert_close(result, expected)
+
+    # A one-token continuation sees every key, even if the table row has
+    # already been reassigned on the scheduler stream.
+    a.cached_len = 3
+    decode = Batch([a], "decode")
+    decode.out_loc = torch.tensor([0])
+    backend.prepare_metadata(decode)
+    table.fill_(-1)
+    result = backend.forward(q[:1], k[:1], v[1:2], 0, decode)
+    torch.testing.assert_close(result, torch.full_like(result, 2.5))

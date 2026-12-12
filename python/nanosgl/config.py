@@ -253,13 +253,24 @@ class Config:
         """Choose capacity and cache policy once the checkpoint architecture is known."""
         model = self.model_config
         hybrid = model.is_qwen3_5
+        backend, graphs = self.attention_backend, self.cuda_graph_bs
         if hybrid:
             if self.dtype != torch.bfloat16:
                 raise ValueError("Qwen3.5 requires bfloat16 weights")
             if self.cache_type == "radix":
                 raise ValueError("Reusing KV pages requires a matching recurrent state. Use naive.")
-            if self.attention_backend not in ("auto", "fi"):
-                raise ValueError("Qwen3.5 requires FlashInfer (fi)")
+            # Eager SDPA matches the cached Transformers reference. Paged
+            # decode can accumulate larger BF16 differences on long prompts.
+            if backend == "auto":
+                backend = "sdpa,fi" if graphs else "sdpa"
+            elif backend == "fi":
+                backend = "sdpa,fi"  # Keep prompt attention on the reference path.
+            elif backend not in ("sdpa", "sdpa,fi"):
+                raise ValueError("Qwen3.5 requires sdpa or sdpa,fi")
+            if backend == "sdpa":
+                if graphs:
+                    raise ValueError("SDPA needs eager decode. Use sdpa,fi for CUDA graphs.")
+                graphs = []
             if self.pp_info.size > model.num_layers or any(
                 count % self.tp_info.size
                 for count in (
@@ -270,9 +281,12 @@ class Config:
                 )
             ):
                 raise ValueError("Incompatible parallel layout for Qwen3.5")
+        elif "sdpa" in backend:
+            raise ValueError("SDPA is currently supported for Qwen3.5 only")
         return replace(
             self,
-            attention_backend="fi" if hybrid else self.attention_backend,
+            attention_backend=backend,
+            cuda_graph_bs=graphs,
             cache_type=self.cache_type or ("naive" if hybrid else "radix"),
             max_running_req=self.max_running_req or (32 if hybrid else 256),
             max_extend_tokens=self.max_extend_tokens or (2048 if hybrid else 8192),
@@ -358,7 +372,7 @@ def parse_args(args: list[str]) -> Config:
         dest="attention_backend",
         type=validate_attn_backend,
         default="auto",
-        help="auto (default), fi, trtllm, or prefill,decode (e.g. fi,trtllm)",
+        help="auto (default), sdpa, fi, trtllm, or prefill,decode (e.g. sdpa,fi)",
     )
     parser.add_argument(
         "--enable-thinking",
@@ -389,7 +403,8 @@ def parse_args(args: list[str]) -> Config:
     max_graph_bs = options.pop("cuda_graph_max_bs")
     if options["shell"]:  # One conversation: one request row, and at most the size-1 graph.
         options["max_running_req"] = 1
-        max_graph_bs = 1 if max_graph_bs is None else min(max_graph_bs, 1)
+        if max_graph_bs is not None:
+            max_graph_bs = min(max_graph_bs, 1)
     if max_graph_bs is not None:
         options["cuda_graph_bs"] = cuda_graph_sizes(max_graph_bs)
     return Config(**options)

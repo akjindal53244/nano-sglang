@@ -716,34 +716,25 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def _checkpoint_files(folder: Path, config: ModelConfig) -> list[Path]:
-    """Verify all Qwen shard headers against the index before loading any weights."""
+def _checkpoint_files(folder: Path, config: ModelConfig) -> dict[Path, set[str] | None]:
+    """Expected keys per file. Check each header while the loader has the shard open."""
     files = sorted(folder.glob("*.safetensors"))
     if not config.is_qwen3_5:
-        # Mistral's consolidated.safetensors repeats the weights under other names.
-        return [file for file in files if not file.name.startswith("consolidated")]
+        # Mistral's consolidated.safetensors repeats weights under other names.
+        return {f: None for f in files if not f.name.startswith("consolidated")}
 
     index = folder / "model.safetensors.index.json"
     if not index.exists():
-        if len(files) == 1:  # Single-file fixtures need no index.
-            return files
-        raise ValueError("Expected a single safetensors file or a checkpoint index")
+        if len(files) != 1:
+            raise ValueError("Expected a single safetensors file or a checkpoint index")
+        return {files[0]: None}
     data = json.loads(index.read_text(), object_pairs_hook=_unique_keys)
     weights = data.get("weight_map") if isinstance(data, dict) else None
-    if (
-        not isinstance(weights, dict)
-        or not weights
-        or not all(isinstance(name, str) for name in weights.values())
-    ):
+    if not isinstance(weights, dict) or not all(isinstance(v, str) for v in weights.values()):
         raise ValueError("Invalid weight_map in checkpoint index")
-    if set(weights.values()) != {file.name for file in files}:
+    if not weights or set(weights.values()) != {file.name for file in files}:
         raise ValueError("Checkpoint shards do not match the checkpoint index")
-    for file in files:
-        expected = {key for key, shard in weights.items() if shard == file.name}
-        with safetensors.safe_open(file, framework="pt") as f:
-            if mismatch := expected.symmetric_difference(f.keys()):
-                raise ValueError(f"{file.name} disagrees with index for {sorted(mismatch)[:3]}")
-    return files
+    return {f: {k for k, name in weights.items() if name == f.name} for f in files}
 
 
 def _checkpoint_key(name: str, config: ModelConfig) -> str | None:
@@ -769,6 +760,8 @@ def load_weights(model: nn.Module, model_path: str, config: ModelConfig, pp: Dis
     device = str(next(model.parameters()).device)
     for file in tqdm(files, desc="Loading weights", disable=not get_world_info().is_primary()):
         with safetensors.safe_open(file, framework="pt", device=device) as f:
+            if files[file] is not None and files[file] != set(f.keys()):
+                raise ValueError(f"{file.name} disagrees with index")
             for name in f.keys():
                 key = _checkpoint_key(name, config)
                 if key is None:  # Skip unsupported towers without fetching their payloads.
@@ -784,8 +777,8 @@ def load_weights(model: nn.Module, model_path: str, config: ModelConfig, pp: Dis
                     raise ValueError(f"Checkpoint tensor {name} is loaded twice")
                 seen.add((target, shard))
                 loader = getattr(params[target], "weight_loader", load_whole)
-                if config.is_qwen3_5 and f.get_slice(name).get_dtype() != "BF16":
-                    raise ValueError(f"Expected a BF16 checkpoint tensor for {name}")
+                if config.is_qwen3_5 and f.get_slice(name).get_dtype() not in ("BF16", "F32"):
+                    raise ValueError(f"Expected a BF16 or F32 checkpoint tensor for {name}")
                 try:
                     written[target] += loader(params[target], f.get_tensor(name), shard)
                 except ValueError as error:

@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from make_tiny_checkpoints import make_qwen3_5
-from nanosgl.config import Config
+from nanosgl.config import Config, ModelConfig
 from nanosgl.core import Batch, Request, SamplingParams
 from nanosgl.distributed import DistributedInfo
 from nanosgl.gdn import RecurrentStatePool
@@ -160,6 +160,30 @@ def test_checkpoint_index_covers_exact_shard_membership(checkpoint, tmp_path):
         load()
 
 
+@pytest.mark.parametrize("outer", [False, True])
+def test_tied_embeddings_and_fp32_decay(checkpoint, tmp_path, outer):
+    """Smaller checkpoints can omit the LM head and save A_log at full precision."""
+    from copy import deepcopy
+
+    hf = deepcopy(checkpoint.hf_config)
+    (hf if outer else hf.text_config).tie_word_embeddings = True
+    config = ModelConfig.from_hf(hf)
+    tensors = load_file(checkpoint.model_path + "/model.safetensors")
+    del tensors["lm_head.weight"]
+    key = "model.language_model.layers.0.linear_attn.A_log"
+    tensors[key] = tensors[key].float() + 0.00013
+    save_file(tensors, tmp_path / "model.safetensors")
+    with torch_dtype(torch.bfloat16):
+        model = create_model(config)
+    load_weights(model, str(tmp_path), config, ONE)
+    assert model.lm_head.weight is model.model.embed_tokens.weight
+    assert torch.equal(model.model.layers[0].linear_attn.A_log, tensors[key])
+    last = DistributedInfo(1, 2)
+    stage = create_model(config, last)
+    load_weights(stage, str(tmp_path), config, last)
+    assert torch.equal(stage.lm_head.weight, tensors["model.language_model.embed_tokens.weight"])
+
+
 def test_bad_checkpoint_tensors_are_rejected(checkpoint, tmp_path):
     """Refuse unknown towers, missing layers, wrong shapes and unintended dtype casts."""
     tensors = load_file(checkpoint.model_path + "/model.safetensors")
@@ -178,7 +202,7 @@ def test_bad_checkpoint_tensors_are_rejected(checkpoint, tmp_path):
         ({key.replace("layers.0", "layers.4"): weight}, ValueError, "outside the decoder"),
         ({}, ValueError, "did not fill"),
         ({key: weight[:-1]}, ValueError, "checkpoint shape"),
-        ({key: weight.float()}, ValueError, "BF16"),
+        ({key: weight.int()}, ValueError, "BF16"),
     ]:
         save_file({**tensors, **replacement}, tmp_path / "model.safetensors")
         with pytest.raises(error, match=match):

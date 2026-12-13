@@ -143,7 +143,7 @@ class SDPABackend:
             if (
                 self.tp_size > 1
                 and q.dtype == torch.bfloat16
-                and batch.attention_mask is None  # Masked SDPA does not use FlashAttention.
+                and not expand_kv_heads  # Explicit masks select a different SDPA kernel.
                 and local_query_blocks < self.min_flash_blocks
             ):
                 # [B, heads, length, D] -> [TP * B, heads, length, D].

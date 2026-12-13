@@ -1,0 +1,48 @@
+# Follow one parity score
+
+Use [tests/parity.py](../parity.py) from the repository root in the
+[shared environment](../../README.md#run-it). Try the short France conversation.
+
+```bash
+python tests/parity.py example france --output-dir .parity/prompt-check
+```
+
+Compare `transformers-greedy.json` and `nanosgl-greedy.json` under
+`.parity/prompt-check/france/`. Greedy score `i` predicts token `i + 1` in the
+combined prompt and reply. For a prompt of length `P`, score `P − 1` predicts
+the first generated token. The last score includes EOS when the model stops.
+
+| File | What to follow |
+|---|---|
+| [inputs.py](inputs.py) | `EXAMPLES` holds the messages, local assets and expected answers. `prepare_generation_request` records the exact request. |
+| [runner.py](runner.py) | Transformers uses `generate`. nanosgl observes the decoder output and sampler. Both save the independent reply first. |
+| [scores.py](scores.py) | `compare_generation_results` checks IDs, then compares target log-probabilities and the ordered top five IDs and scores. |
+| [sglang.py](sglang.py) | SGLang reports native scores. Compare greedy text only while histories and targets match. Visual scores remain unverified. |
+
+## Read the comparison
+
+For Transformers and nanosgl, a successful comparison requires complete answers
+through EOS and exact scores. Greedy runs also require identical generated IDs
+and final text. Expected-answer accuracy is reported separately. SGLang
+differences appear in `sglang-*-comparison.json` and do not decide this exit status.
+
+At temperature 1 each library samples freely. If the replies differ, nanosgl
+then scores the Transformers tokens on a separate pass. Those scores live in
+`replay`. Sampled score index zero predicts the first generated token.
+`reasoning.md` counts only the independent replies.
+
+## Investigate a prompt difference
+
+Add a stock SGLang run to the saved Transformers result from the first command.
+The diagnostic reads both greedy traces and loads the model on the GPU.
+It varies one operation at a time without
+modifying the saved results.
+
+```bash
+python tests/parity.py example france --libraries sglang --reuse transformers --output-dir .parity/prompt-check
+python -m tests.replay.diagnose_prompt --output-dir .parity/prompt-check
+```
+
+See [the France experiment](../../docs/parity/README.md#why-the-france-prompt-has-a-larger-error-than-the-reply)
+for the measured effect. Run `python -m pytest -q tests/unit/test_parity.py tests/unit/test_parity_runner.py`
+after editing the runner or scoring code.

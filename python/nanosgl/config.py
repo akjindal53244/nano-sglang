@@ -207,7 +207,7 @@ class Config:
     # GPU execution. A page is the allocator's unit; attention may expose a
     # different page layout over the same physical K/V storage.
     attention_backend: str = "auto"
-    reference: bool = False  # Match the BF16 shapes of one Transformers request.
+    reference: bool | None = None  # Auto uses the accurate BF16 path for Qwen3.5.
     fp32_decoder: bool = False  # Expand one block at a time from BF16 storage.
     page_size: int = 1
     memory_ratio: float = 0.9  # Share of free GPU memory for weights, activations, and KV.
@@ -264,7 +264,17 @@ class Config:
         """Choose capacity and cache policy once the checkpoint architecture is known."""
         model_config = self.model_config
         attention_backend, graph_batch_sizes = self.attention_backend, self.cuda_graph_bs
-        if self.reference and (
+        reference = self.reference
+        if reference is None:
+            # Fast paged decode and packed batches change BF16 scores. Require
+            # an explicit backend or graph request to opt into those kernels.
+            reference = (
+                model_config.is_qwen3_5
+                and not self.fp32_decoder
+                and attention_backend in ("auto", "sdpa")
+                and not graph_batch_sizes
+            )
+        if reference and (
             not model_config.is_qwen3_5
             or self.fp32_decoder
             or graph_batch_sizes
@@ -282,7 +292,7 @@ class Config:
                 raise ValueError("Qwen3.5 requires bfloat16 weights")
             if self.cache_type == "radix":
                 raise ValueError("Reusing KV pages requires a matching recurrent state. Use naive.")
-            if self.reference or self.fp32_decoder:
+            if reference or self.fp32_decoder:
                 attention_backend = "sdpa"
             elif attention_backend in ("auto", "fi"):
                 attention_backend = "sdpa,fi"
@@ -308,6 +318,7 @@ class Config:
         return replace(
             self,
             attention_backend=attention_backend,
+            reference=reference,
             cuda_graph_bs=graph_batch_sizes,
             cache_type=self.cache_type or ("naive" if model_config.is_qwen3_5 else "radix"),
             max_running_req=self.max_running_req or (32 if model_config.is_qwen3_5 else 256),
@@ -327,7 +338,7 @@ class Config:
     @cached_property
     def model_config(self) -> ModelConfig:
         """The decoder's shape, derived once from hf_config."""
-        return replace(ModelConfig.from_hf(self.hf_config), reference=self.reference)
+        return replace(ModelConfig.from_hf(self.hf_config), reference=bool(self.reference))
 
     @cached_property
     def max_visual_tokens_per_item(self) -> int:
@@ -400,7 +411,8 @@ def parse_args(args: list[str]) -> Config:
     parser.add_argument(
         "--reference",
         action="store_true",
-        help="Qwen only. Reproduce Transformers BF16 shapes with per-request projections, full-width TP math and eager SDPA. Slow for serving.",
+        default=None,
+        help="Qwen3.8 default. Compute projections one request at a time with eager SDPA and full-width TP math. Use --attn sdpa,fi for experimental batched decode with different scores.",
     )
     parser.add_argument(
         "--fp32-decoder",

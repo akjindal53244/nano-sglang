@@ -405,7 +405,11 @@ class Engine:
         self.device = torch.device(f"cuda:{config.world.rank % num_gpus}")
         torch.cuda.set_device(self.device)
         if config.reference:
-            logger.info("Qwen reference mode uses per-request projections and eager SDPA")
+            logger.info(
+                "Qwen reference mode runs projections one request at a time with eager SDPA"
+            )
+        elif config.model_config.is_qwen3_5 and not config.fp32_decoder:
+            logger.warning("Experimental batched Qwen execution can change BF16 scores and replies")
         torch.manual_seed(42)
         self.stream = torch.cuda.Stream()
         torch.cuda.set_stream(self.stream)

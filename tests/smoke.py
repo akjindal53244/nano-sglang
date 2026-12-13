@@ -162,12 +162,14 @@ def create_engine(args):
     # A 128-token prefill budget forces the long prompt into multiple chunks.
     backend = args.attn
     if backend == "auto" and not args.reference:
-        backend = "fi"
+        from transformers import AutoConfig
+
+        backend = "sdpa" if AutoConfig.from_pretrained(args.model).model_type == "qwen3_5" else "fi"
     page_size = args.page_size or (64 if "trtllm" in backend else 1)
     return LLM(
         args.model,
         attention_backend=backend,
-        reference=args.reference,
+        reference=args.reference or None,
         overlap=not args.serial,
         page_size=page_size,
         num_page_override=16384 // page_size,

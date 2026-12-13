@@ -246,6 +246,7 @@ def make_cpu_scheduler(checkpoint, model, rows, capacity):
         device=scheduler.device,
     )
     scheduler.engine = SimpleNamespace(
+        config=checkpoint,
         page_table=page_table,
         graph_runner=SimpleNamespace(pad_batch=lambda b: setattr(b, "padded_requests", b.requests)),
         attention=create_attention_backends("sdpa", config, cache, page_table, 1),

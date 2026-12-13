@@ -131,17 +131,18 @@ def test_architecture_and_runtime_options(qwen_config, tmp_path):
     assert (config.max_running_req, config.max_extend_tokens) == (32, 2048)
     assert (config.cache_type, config.attention_backend, config.cuda_graph_bs) == (
         "naive",
-        "sdpa,fi",
-        None,
+        "sdpa",
+        [],
     )
     shell_config = parse_args(["--model", model_path, "--shell"]).resolve_model_defaults()
-    assert (shell_config.attention_backend, shell_config.cuda_graph_bs) == ("sdpa,fi", None)
+    assert (shell_config.attention_backend, shell_config.cuda_graph_bs) == ("sdpa", [])
     fp32_config = parse_args(["--model", model_path, "--fp32-decoder"]).resolve_model_defaults()
     assert fp32_config.dtype == torch.bfloat16 and fp32_config.decoder_dtype == torch.float32
     assert fp32_config.attention_backend == "sdpa" and fp32_config.cuda_graph_bs == []
     for overrides in (
         {"cuda_graph_bs": [4]},
         {"attention_backend": "sdpa,fi"},
+        {"reference": False},
         {"attention_backend": "fi"},
     ):
         assert (
@@ -150,7 +151,8 @@ def test_architecture_and_runtime_options(qwen_config, tmp_path):
     reference = parse_args(["--model", model_path, "--reference"]).resolve_model_defaults()
     assert reference.attention_backend == "sdpa" and reference.cuda_graph_bs == []
     assert reference.model_config.reference
-    assert not config.model_config.reference
+    assert config.model_config.reference
+    assert not Config(model_path, reference=False).resolve_model_defaults().model_config.reference
     shell_options = parse_args(
         ["--model", model_path, "--shell", "--cuda-graph-max-bs", "0", "--max-prefill-length", "17"]
     )

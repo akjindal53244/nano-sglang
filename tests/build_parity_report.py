@@ -157,8 +157,6 @@ def main():
         script = published.read_text()
     else:
         evidence = collect_evidence(args.output_dir)
-        if not args.publish:
-            evidence["local"] = True
         raw = json.dumps(evidence, separators=(",", ":"), allow_nan=False).encode()
         encoded = base64.b64encode(gzip.compress(raw, mtime=0)).decode()
         script = f'window.parityData = "{encoded}";\n'

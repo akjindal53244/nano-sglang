@@ -24,14 +24,14 @@ const pairs = {
   sglang: ["nanosgl", "sglang"],
   "transformers-sglang": ["transformers", "sglang"]
 };
-const titles = {france: "France", "kv-cache": "KV cache", "financial-report": "Financial report",
-  mallard: "Mallard", PIA26811: "Phobos transit", candy: "Candy"};
-const credits = {mallard: "Jon Sullivan · PD Photo.org", PIA26811: "PIA26811 · NASA/JPL-Caltech/ASU/MSSS/SSI",
-  candy: "Hugging Face · Documentation images · CC BY-NC-SA 4.0"};
+const titles = {france: "France", "kv-cache": "KV cache", alice: "Alice in Wonderland",
+  mallard: "Mallard", "border-collie": "Border collie", candy: "Candy"};
+const credits = {mallard: "Jon Sullivan · PD Photo.org", "border-collie": "linoyts · Hugging Face",
+  candy: "Hugging Face · Documentation images"};
 const icons = {
   france: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM2 12h20M12 2q-9 10 0 20 9-10 0-20Z",
   "kv-cache": "m2 7 10-5 10 5-10 5Zm0 5 10 5 10-5M2 17l10 5 10-5",
-  "financial-report": "M5 2h10l4 4v16H5ZM9 17v-3m3 3V9m3 8v-5",
+  alice: "M5 2h10l4 4v16H5ZM9 17v-3m3 3V9m3 8v-5",
   arrow: "m9 5 7 7-7 7", next: "M4 12h16m-7-7 7 7-7 7", close: "M6 6l12 12m0-12L6 18",
   check: "m5 12 5 5 9-10", split: "M3 6h5c6 0 4 12 10 12h3m-3-3 3 3-3 3M3 18h5c6 0 4-12 10-12h3m-3-3 3 3-3 3",
   copy: "M8 8h13v13H8zM3 16V3h13"
@@ -46,7 +46,8 @@ const formatScore = value => value === 0 ? "0" : Math.abs(value) < .0001 ? value
 const $ = selector => document.querySelector(selector);
 const joinHTML = (values, render) => values.map(render).join("");
 const engineLabel = library => `<span class="engine ${library}">${labels[library]}</span>`;
-const reasoningCount = trace => trace.generated_ids.indexOf(248069); // </think>
+const END_THINKING_ID = 248069; // </think>
+const reasoningCount = trace => trace.generated_ids.indexOf(END_THINKING_ID);
 const renderJSON = value => `<pre>${escapeHTML(JSON.stringify(value, null, 2))}</pre>`;
 
 let evidence, inputs, seeds, view;
@@ -96,7 +97,8 @@ function getComparison(input = view.input, seed = view.seed, pair = view.pair) {
 }
 
 function mediaPath(input) {
-  const item = getRun("transformers", input).request.messages.at(-1).content[0];
+  const request = getRun("transformers", input).request;
+  const item = request.messages.at(-1).content[0];
   if (item.type === "text") return null;
   const file = item[item.type].split("/").at(-1);
   return window.parityMedia?.[file] ?? "inputs/media/" + encodeURIComponent(file);
@@ -105,7 +107,7 @@ function mediaPath(input) {
 function thumbnail(input) {
   const path = mediaPath(input);
   if (!path) return `<span class="thumb">${icon(input)}</span>`;
-  return input === "PIA26811" ? `<video class="thumb" muted playsinline preload="auto" src="${path}#t=0.25"></video>`
+  return input === "border-collie" ? `<video class="thumb" muted playsinline preload="auto" src="${path}#t=0.25"></video>`
     : `<img class="thumb ${input}" src="${path}" alt="">`;
 }
 
@@ -121,7 +123,7 @@ function renderSummary(pair) {
   const scored = rows.filter(row => row.positions);
   const exact = sum(scored.map(row => row.exact_logprobs));
   const total = sum(scored.map(row => row.positions));
-  const caption = scored.length ? `${count(exact)} of ${count(total)} exact ${view.seed !== null ? "replay " : ""}log-probabilities`
+  const caption = scored.length ? `${count(exact)} of ${count(total)} exact log-probabilities`
     : view.seed === null ? "No comparable scores" : "Independent samples only · no score replay";
   return `<div class="summary ${pair}">
     <div><strong>nanosgl vs ${labels[pair]}</strong><b>${ratio(hits, rows.length)}</b></div>
@@ -134,11 +136,11 @@ function renderSummary(pair) {
 
 // Use the largest difference in each horizontal bin. Averaging would hide narrow peaks.
 function renderErrorChart() {
-  const input = "financial-report";
+  const input = "alice";
   const reference = getRun("nanosgl", input);
   const comparisons = ["sglang", "transformers"].map(pair => getComparison(input, null, pair));
   if (comparisons.some(row => !row.positions)) {
-    return '<div class="chart"><h2>Financial report</h2><p>The three runs lack comparable scores. Inspect the individual traces below.</p></div>';
+    return `<div class="chart"><h2>${titles[input]}</h2><p>The three runs lack comparable scores. Inspect the individual traces below.</p></div>`;
   }
   const series = ["sglang", "transformers"].map((library, column) => {
     const other = getRun(library, input);
@@ -153,7 +155,8 @@ function renderErrorChart() {
   const axisMax = Math.max(1, Math.ceil(Math.max(maximum, ...series[1]) / 4) * 4);
   const chartLink = score => linkTo({page: "tokens", pair: "sglang", input, source:"compare", score});
   const width = Math.min(680, Math.max(225, Math.round(window.innerWidth * .92) - 105)), height = 146;
-  const ticks = width < 470 ? [0, 5000, 10000] : [0, 2000, 4000, 6000, 8000, 10000];
+  const divisions = width < 470 ? 2 : 5;
+  const ticks = Array.from({length: divisions + 1}, (_, i) => Math.round(i * (chartLength - 1) / divisions));
   const x = index => 38 + index / (chartLength - 1) * width;
   const y = value => 14 + height * (1 - value / axisMax);
   function plot(values, library) {
@@ -172,10 +175,10 @@ function renderErrorChart() {
   }
   const peakLabel = `${maximum.toFixed(3)} nats`;
   return `<div class="chart">
-    <div class="section-title"><h2>Absolute log-probability error</h2><span>Financial report · nats</span></div>
+    <div class="section-title"><h2>Absolute log-probability error</h2><span>${titles[input]} · nats</span></div>
     <div class="legend"><span>${engineLabel("sglang")} vs nanosgl</span><span>${engineLabel("transformers")} vs nanosgl</span></div>
-    <div class="plot-area">
-    <svg class="chart-svg" viewBox="0 0 ${width+72} 195" role="img" aria-label="Financial report. Largest SGLang error ${peakLabel} at score ${peak}. Largest Transformers error ${Math.max(...series[1])} nats.">
+    <div class="plot-area" data-input="${input}">
+    <svg class="chart-svg" viewBox="0 0 ${width+72} 195" role="img" aria-label="${titles[input]}. Largest SGLang error ${peakLabel} at score ${peak}. Largest Transformers error ${Math.max(...series[1])} nats.">
       ${joinHTML([0, 1, 2, 3, 4], tick => {
         const value = tick * axisMax / 4;
         return `<path d="M38 ${y(value)}h${width}" class="gridline"/><text class="y-tick" x="25" y="${y(value)+4}" text-anchor="end">${value}</text>`;
@@ -224,24 +227,28 @@ function renderOverview() {
   const tally = field => sum(selected.map(row => row[field]));
   const maxError = Math.max(...selected.map(row => row.max));
   const identical = rows.filter(row => row.same_ids).length;
-  const coverage = sampled ? (view.pair === "transformers"
-    ? "Scores use Transformers tokens. When replies differ, nanosgl replays those tokens separately."
-    : "SGLang generated independent samples. There is no SGLang replay for comparing scores.")
-    : (view.pair === "transformers" ? "Scores use Transformers histories, including prompt targets and generated tokens. If greedy replies differ, nanosgl replays the Transformers tokens separately."
-      : "Scores cover identical text histories and targets only. SGLang does not expose the visual tensors.");
-  const setup = escapeHTML(getRun("nanosgl").environment?.gpu ?? (evidence.local ? "Local run" : "RTX PRO 6000 Blackwell"));
-  const execution = evidence.execution_mode === "serving" ? "Serving" : "Reference";
+  const coverage = view.pair === "transformers"
+    ? (sampled ? "Scored generated tokens only." : "Scored prompt targets and generated tokens.") +
+      (rows.some(row => row.replayed) ? " When replies differ, nanosgl replays the Transformers tokens for scoring." : " All scores came from independent generations. No replay was needed.")
+    : sampled ? "SGLang generated independent samples. There is no SGLang replay for comparing scores."
+      : "Scores cover identical text histories and targets only. SGLang does not expose the visual tensors.";
+  const setup = escapeHTML(getRun("nanosgl").environment?.gpu ?? "Unknown GPU");
+  const fullRows = selected.filter(row => row.exact_vocab_rows !== undefined);
+  const fullCoverage = fullRows.length ? `<p class="caption"><strong>Full vocabulary</strong> ·
+    ${ratio(sum(fullRows.map(row => row.exact_vocab_rows)), sum(fullRows.map(row => row.positions)))} rows identical across
+    ${count(fullRows[0].vocab_size)} entries each · Maximum KL ${formatScore(Math.max(...fullRows.map(row => row.full_kl_max)))} nats.</p>` : "";
+  const execution = evidence.execution_mode === "serving" ? "Experimental paged" : "Default eager";
   return heading("Qwen3.8-27B parity", `BF16 &nbsp; · &nbsp; ${execution} mode &nbsp; · &nbsp; ${setup} <span class="metadata">xhigh reasoning &nbsp; · &nbsp; Single request</span>`) +
     `<section class="panel hero"><div class="summaries"><h2>Identical replies</h2>
      <p>Every generated token, including reasoning</p>
      ${renderSummary("transformers")}${renderSummary("sglang")}</div>
      ${sampled ? renderReasoningChart() : renderErrorChart()}</section>
      <p class="finding">${icon("check")} <span><strong>${accuracy}</strong> ${sampled ?
-       "Each library sampled independently. The score comparison uses a separate replay." :
+       "Each library sampled independently. See the table for token agreement." :
        "The KV cache explanation is open ended."}</span></p>
      <div class="section-title"><h2>Results by input</h2>${pairSelector()}</div>
      <div class="panel scroll"><table class="overview"><thead><tr>
-       <th>Input</th><th>Expected answer</th><th>Identical replies</th><th>${sampled ? "Replay log-probs" : "Exact log-probs"}</th>
+       <th>Input</th><th>Expected answer</th><th>Identical replies</th><th>Exact log-probs</th>
        <th>Exact top 5</th><th>Max |Δ| (nats)</th><th aria-label="Inspect"></th>
      </tr></thead><tbody>${joinHTML(inputs, input => {
        const group = rows.filter(row => row.example_name === input);
@@ -254,14 +261,15 @@ function renderOverview() {
        return `<tr data-link="${link}"><th><a href="${link}">${thumbnail(input)}${titles[input]}</a></th>
          <td data-label="Expected answer">${expected === null ? '<span class="muted">Open ended</span>' : escapeHTML(expected)}</td>
          <td data-label="Identical replies"><span class="status ${matches === group.length ? "yes" : "no"}">${icon(matches === group.length ? "check" : "split")}${matchesLabel}</span></td>
-         ${positions ? `<td data-label="${sampled ? "Exact on replay" : "Exact log-probs"}"><a href="${scoresLink}">${ratio(sum(group.map(row => row.exact_logprobs)), positions)}</a></td>
+         ${positions ? `<td data-label="Exact log-probs"><a href="${scoresLink}">${ratio(sum(group.map(row => row.exact_logprobs)), positions)}</a></td>
           <td data-label="Exact top 5">${ratio(sum(group.map(row => row.top5_exact)), positions)}</td>
           <td data-label="Max |Δ| (nats)">${formatScore(Math.max(...group.map(row => row.max)))}</td>` :
           `<td class="muted" data-label="Score comparison">${sampled ? "No replay" : "Unverified"}</td><td>—</td><td>—</td>`}
          <td>${icon("arrow")}</td></tr>`;
-     })}</tbody><tfoot><tr><th>All inputs</th><td></td><td data-label="Identical replies">${ratio(identical, rows.length)}</td>
+     })}</tbody><tfoot><tr><th>Measured inputs</th><td></td><td data-label="Identical replies">${ratio(identical, rows.length)}</td>
      ${total ? `<td data-label="Exact log-probs">${ratio(tally("exact_logprobs"), total)}</td><td data-label="Exact top 5">${ratio(tally("top5_exact"), total)}</td>
      <td data-label="Max |Δ| (nats)">${formatScore(maxError)}</td>` : "<td>—</td><td>—</td><td>—</td>"}<td></td></tr></tfoot></table></div>
+     ${fullCoverage}
      <p class="caption">${coverage} Select an input to inspect the original messages and replies.</p>
      <details class="panel"><summary>All metrics · ${labels[left]} vs ${labels[right]}</summary>
        ${renderMetrics(rows)}</details>`;
@@ -275,6 +283,8 @@ function renderMetrics(rows) {
     prefill_max: "Max prefill |Δ|", decode_max: "Max decode |Δ|", first_logprob_mismatch: "First score difference",
     top1: "Same top 1", top5_exact: "Exact top 5", top5_shared: "Shared top 5 IDs",
     top5_mean: "Mean top 5 |Δ|", top5_max: "Max top 5 |Δ|", flip_max: "Max flip margin",
+    vocab_size: "Vocabulary width", exact_vocab_rows: "Exact vocabulary rows",
+    full_kl_mean: "Mean full KL", full_kl_max: "Max full KL",
     kl_mean: "Mean KL lower bound", kl_max: "Max KL lower bound"
   };
   const format = value => {
@@ -290,26 +300,25 @@ function renderMetrics(rows) {
 }
 
 function renderControls() {
-  return `<div class="controls">${select("input", titles, "Input")}
+  return `<div class="controls">${select("input", Object.fromEntries(inputs.map(name => [name, titles[name]])), "Input")}
     ${view.seed !== null ? select("seed", Object.fromEntries(seeds.map(seed => [seed, "Seed " + seed])), "Seed") : ""}
     ${pairSelector()}</div>`;
 }
 
-function renderPrompt(request) {
-  const {input} = view;
+function renderPrompt(request, input = view.input, expected = getComparison().expected) {
   const path = mediaPath(input);
   const user = request.messages.at(-1).content.at(-1).text;
   const system = request.messages.find(message => message.role === "system");
-  const template = path ? "" : getRun("transformers").prompt_ids.map(id => evidence.tokens[id]).join("");
-  const prompt = input === "financial-report" ?
-    `<p>${escapeHTML(user.split("\n\n").at(-1))}</p><details><summary>Read complete financial report and question</summary><pre>${escapeHTML(user)}</pre></details>`
+  const template = path ? "" : getRun("transformers", input).prompt_ids.map(id => evidence.tokens[id]).join("");
+  const prompt = input === "alice" ?
+    `<p>${escapeHTML(user.split("\n\n").at(-1))}</p><details><summary>Read chapters I–V and the question</summary><pre>${escapeHTML(user)}</pre></details>`
     : `<p>${escapeHTML(user)}</p>`;
-  return `<section class="panel prompt">${path ? `<figure>${input === "PIA26811"
-      ? `<video src="${path}" controls playsinline preload="auto" aria-label="Phobos transit"></video>`
+  return `<section class="panel prompt">${path ? `<figure>${input === "border-collie"
+      ? `<video src="${path}" controls playsinline preload="auto" aria-label="Border collie in a field"></video>`
       : `<button id="enlarge" aria-label="Enlarge photo"><img src="${path}" alt="${titles[input]}"></button>`}
       <figcaption>${credits[input]}</figcaption></figure>` : ""}
     <div>${system ? `<h3>System</h3><p>${escapeHTML(system.content)}</p>` : ""}
-    <h3>User</h3>${prompt}<p class="muted">Expected answer &nbsp; <strong>${escapeHTML(getComparison().expected ?? "Open ended")}</strong></p>
+    <h3>User</h3>${prompt}<p class="muted">Expected answer &nbsp; <strong>${escapeHTML(expected ?? "Open ended")}</strong></p>
     ${template ? `<details><summary>Full prompt after applying the Qwen chat template</summary><pre>${escapeHTML(template)}</pre></details>` : ""}
     <details><summary>Original request JSON</summary>${renderJSON(request)}</details></div></section>`;
 }
@@ -612,14 +621,16 @@ function renderMethod() {
   const sampled = getRun("transformers", "france", seeds[0]).request;
   const serving = evidence.execution_mode === "serving";
   const environment = getRun("nanosgl").environment;
-  const published = !evidence.local && !evidence.execution_mode;
   const suffix = serving ? " --serving" : "";
-  const command = "python tests/parity.py --libraries transformers nanosgl sglang" + suffix;
+  const audit = evidence.comparisons.greedy.every(row => row.full_kl_max !== undefined) ? " --full-kl" : "";
+  const budget = request.max_new_tokens === 8192 ? "" : " --max-new-tokens " + request.max_new_tokens;
+  const command = "python tests/parity.py --libraries transformers nanosgl sglang" + suffix + budget + audit;
   const commands = {
+    "Run both modes and build a timestamped report": "python tests/run_parity.py --models Qwen/Qwen3.8-27B" + suffix + budget + (audit || " --no-full-kl") + " --seeds " + seeds.join(" "),
     "Collect greedy generations": command,
-    "Sample independently and replay the reference": command + " --temperature 1",
+    "Collect independent samples": command + " --temperature 1 --seeds " + seeds.join(" "),
     "Rebuild both comparisons and the standalone HTML from saved runs":
-      `python tests/parity.py --reuse transformers nanosgl sglang${suffix}\npython tests/parity.py --temperature 1 --reuse transformers nanosgl sglang${suffix}\npython tests/build_parity_report.py${serving ? " --output-dir .parity/qwen38-serving" : ""}`
+      `python tests/parity.py --reuse transformers nanosgl sglang${suffix}${budget}\npython tests/parity.py --temperature 1 --seeds ${seeds.join(" ")} --reuse transformers nanosgl sglang${suffix}${budget}\npython tests/build_parity_report.py${serving ? " --output-dir .parity/qwen38-serving" : ""}`
   };
   return `<div class="heading"><div><h1>Method & data</h1>
     <p>${count(Object.keys(evidence.runs).length)} independent generations · ${Object.values(evidence.runs).filter(run => run.replay).length} additional replays · Single GPU</p></div></div>
@@ -627,35 +638,32 @@ function renderMethod() {
     <h2>Run configuration</h2><dl>${joinHTML(Object.entries({
       "nanosgl mode": serving ? "Serving" : "BF16 reference",
       Checkpoint: request.model, Revision: request.revision, Weights: "BF16",
-      ...published ? {GPU: "RTX PRO 6000 Blackwell", PyTorch: "2.14.1 · CUDA 13.2"} : {},
       ...environment ? {GPU: environment.gpu, CUDA: environment.cuda, PyTorch: environment.packages.torch, Commit: environment.commit?.slice(0, 10)} : {},
       Transformers: getRun("transformers").version, SGLang: getRun("sglang").version,
       "Reasoning effort": request.thinking_config.reasoning_effort, "Max new tokens": count(request.max_new_tokens),
       "EOS termination": "Enabled", Seeds: seeds.join(", ")
     }), ([key, value]) => `<div><dt>${key}</dt><dd>${escapeHTML(value)}</dd></div>`)}</dl>
     <h3>Sampling parameters</h3>${renderJSON(sampled.sampling)}
+    <details><summary>SGLang engine settings</summary>${renderJSON(getRun("sglang").server_args)}</details>
     <button id="raw">Export all traces</button></aside>
     <article>
     <h2>What the numbers mean</h2>
-    <p>Each engine generates its own replies. Transformers uses AutoProcessor and AutoModelForMultimodalLM. SGLang uses its stock Engine. nanosgl uses ${serving ? "batched projections and paged FlashInfer decode" : "per-request projections and eager SDPA"} with a 2,048-token prefill budget.</p>
+    <p>Each engine generates its own replies. Transformers uses AutoProcessor and AutoModelForMultimodalLM. SGLang uses its stock Engine. nanosgl uses ${serving ? "batched projections and paged FlashInfer decode" : "per-request projections, eager SDPA and PyTorch multinomial sampling"} with a 2,048-token prefill budget.</p>
     <p>nanosgl and Transformers share the template, processor, position builder, vision tower, FLA kernels, prompt scorer and SDPA prefill. Matching scores check how the decoder puts these components together. They cannot rule out a shared defect.</p>
     <h3>Identical replies and correct answers</h3>
-    <p>Identical replies require every generated ID to match, including reasoning and EOS. Accuracy checks only the answer after <code>&lt;/think&gt;</code>, trimming outer whitespace. Five inputs have fixed answers. The KV cache explanation has no unique wording. The reasoning count excludes the closing marker.</p>
+    <p>Identical replies require every generated ID to match, including reasoning and EOS. Accuracy checks only the answer after <code>&lt;/think&gt;</code>, trimming outer whitespace. Every input except the KV cache explanation has a fixed answer. The reasoning count excludes the closing marker.</p>
     <h3>Which scores can be compared?</h3>
     <p>Greedy runs compare targets on identical histories. A prompt of P tokens produces P prefill predictions, ending at the first reply token. A reply of R tokens adds R − 1 cached predictions. Each score uses the raw target log-probability in nats. The runner computes log-softmax in FP32 before sampling filters for Transformers and nanosgl. SGLang supplies its native scores.</p>
     <p>At temperature 1, each library draws independently. The same seed can yield different samples. At either temperature, when outputs differ, nanosgl separately scores the Transformers continuation. That replay measures score agreement and never replaces an answer. SGLang does not replay. A small sample cannot establish distributional equivalence.</p>
     <h3>Exact equality and uncertainty</h3>
     <p>Exact counts compare the saved values with no tolerance. Top one compares the first-ranked ID. Exact top five requires all five ordered IDs and scores. The exported KL lower bound uses shared predictions and bounds the missing probability mass. The flip margin measures how strongly two rankings favor different top choices. Full vocabulary logits were not saved.</p>
-    ${published ? `<h3>Findings from the published reference runs</h3>
-    <p>The 33,991 greedy targets include 10,631 text and control tokens in prompts, 21,828 visual placeholders and 1,532 generated tokens. Placeholder scores probe hidden states. They do not measure language quality.</p>
-    <p>In <a href="${linkTo({page:"tokens", mode:"greedy", input:"france", pair:"transformers-sglang", source:"compare", score:18})}">France at score 18</a>, Qwen’s reasoning template supplied the word <code> validate</code>. Both engines preferred <code> but</code>. Changing the rest of the prompt left the prediction unchanged. The 0.624664-nat score difference is already visible in the logits. Separate experiments found that layer 0 normalization and projection rounding each change this score. All 33 generated tokens matched.</p>
-    <p>All three engines answered 108000. The largest target error was 17.814 nats at score 1,562. The largest KL lower bound, 4.004 nats, occurred at <a href="${linkTo({page:"tokens", mode:"greedy", input:"financial-report", pair:"transformers-sglang", source:"compare", score:2688})}">score 2,688</a>. The SGLang comparison exceeds the earlier dense-model bounds. The cause is unresolved.</p>
-    <p>SGLang reports placeholder IDs as zero and does not return processed visual tensors. Its video prompt contains 35 temporal pairs. The other two libraries form 36. Cross-library visual scores involving SGLang remain unverified.</p>` : ""}
+    <p>Full KL compares Transformers against nanosgl over every vocabulary entry in temporary FP32 tiles. Each identical distribution contributes exactly zero. The report retains the resulting count and mean and maximum divergence. Missing full KL values appear as dashes.</p>
+    <p>Visual placeholders probe the decoder’s internal values. They are separate from the generated reply. SGLang obscures visual placeholder IDs and does not return the processed pixels, so the report leaves its visual scores unverified.</p>
     <h2>Reproduce the report</h2><p>Run from the repository root in the project environment with SGLang installed. Keep input order unchanged because SGLang seeds the engine once per seed.</p>
     ${joinHTML(Object.entries(commands), ([name, command]) =>
       `<h3>${name}</h3><div class="command"><button aria-label="Copy command">${icon("copy")}</button><pre>${command}</pre></div>`)}
     <h3>Input sources</h3>
-    <p>Federal Reserve · February 2025 Monetary Policy Report. Mallard photo · Jon Sullivan, public domain. Phobos transit · NASA/JPL-Caltech/ASU/MSSS/SSI, PIA26811. Candy · <a href="https://huggingface.co/datasets/huggingface/documentation-images/blob/main/p-blog/candy.JPG">Hugging Face documentation images</a> · <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>. Location and device-name metadata removed.</p>
+    <p>Lewis Carroll · <a href="https://huggingface.co/datasets/rwcitek/gutenberg">Alice’s Adventures in Wonderland</a>. Border collie · <a href="https://huggingface.co/datasets/linoyts/repo-to-space-example-videos">linoyts</a>. Mallard · Jon Sullivan. Candy · <a href="https://huggingface.co/datasets/huggingface/documentation-images/blob/main/p-blog/candy.JPG">Hugging Face documentation images</a>.</p>
     </article></section>`;
 }
 
@@ -747,7 +755,7 @@ function bindPage() {
     $(".plot-area").onpointerleave = () => tooltip.hidden = true;
     $(".plot-area").onclick = event => {
       const index = event.target.dataset.index;
-      if (index) location.hash = linkTo({page:"tokens", pair:"sglang", input:"financial-report", source:"compare", score:index});
+      if (index) location.hash = linkTo({page:"tokens", pair:"sglang", input:$(".plot-area").dataset.input, source:"compare", score:index});
     };
   }
 }

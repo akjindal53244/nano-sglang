@@ -1,42 +1,80 @@
 # Qwen/Qwen3.8-27B · sampling · xhigh
 
-BF16 · 37561816e66b5b9153b1b64c10968c18c1e6f4a0 · Transformers vs nanosgl
+BF16 · 37561816e66b5b9153b1b64c10968c18c1e6f4a0 · Transformers vs nanosgl reference
 
 Scores include EOS. Log-probability errors are absolute differences in nats.
+When free replies differ, scores use a separate replay of the Transformers tokens.
 Scores cover the generated tokens on Transformers histories. Answers come from independent samples.
 
-| Input | Seed | Exact log-probabilities | Max prefill | Max decode | Exact top 5 | Same generated IDs | Same answer |
-|---|---:|---:|---:|---:|---:|---|---|
-| france | 42 | 200/200 | 0 | 0 | 200 | False | True |
-| kv-cache | 42 | 63/63 | 0 | 0 | 63 | False | False |
-| financial-report | 42 | 191/191 | 0 | 0 | 191 | False | True |
-| mallard | 42 | 60/60 | 0 | 0 | 60 | False | True |
-| PIA26811 | 42 | 398/398 | 0 | 0 | 398 | False | True |
-| candy | 42 | 155/155 | 0 | 0 | 155 | False | True |
-| france | 123 | 37/37 | 0 | 0 | 37 | False | True |
-| kv-cache | 123 | 60/60 | 0 | 0 | 60 | False | False |
-| financial-report | 123 | 187/187 | 0 | 0 | 187 | False | True |
-| mallard | 123 | 59/59 | 0 | 0 | 59 | False | True |
-| PIA26811 | 123 | 184/184 | 0 | 0 | 184 | False | True |
-| candy | 123 | 121/121 | 0 | 0 | 121 | False | True |
-| france | 456 | 139/139 | 0 | 0 | 139 | False | True |
-| kv-cache | 456 | 55/55 | 0 | 0 | 55 | False | False |
-| financial-report | 456 | 194/194 | 0 | 0 | 194 | False | True |
-| mallard | 456 | 76/76 | 0 | 0 | 76 | False | True |
-| PIA26811 | 456 | 710/710 | 0 | 0 | 710 | False | True |
-| candy | 456 | 148/148 | 0 | 0 | 148 | False | True |
-| france | 789 | 35/35 | 0 | 0 | 35 | False | True |
-| kv-cache | 789 | 99/99 | 0 | 0 | 99 | False | False |
-| financial-report | 789 | 171/171 | 0 | 0 | 171 | False | True |
-| mallard | 789 | 64/64 | 0 | 0 | 64 | False | True |
-| PIA26811 | 789 | 574/574 | 0 | 0 | 574 | False | True |
-| candy | 789 | 138/138 | 0 | 0 | 138 | False | True |
-| france | 1024 | 38/38 | 0 | 0 | 38 | False | True |
-| kv-cache | 1024 | 103/103 | 0 | 0 | 103 | False | False |
-| financial-report | 1024 | 188/188 | 0 | 0 | 188 | False | True |
-| mallard | 1024 | 58/58 | 0 | 0 | 58 | False | True |
-| PIA26811 | 1024 | 683/683 | 0 | 0 | 683 | False | True |
-| candy | 1024 | 194/194 | 0 | 0 | 194 | False | True |
+| Input | Seed | Exact log-probabilities | Max prefill | Max decode | Exact top 5 | Within historical score bounds | Same generated IDs | Same answer |
+|---|---:|---:|---:|---:|---:|---|---|---|
+| france | 42 | 200/200 | 0 | 0 | 200 | True | True | True |
+| kv-cache | 42 | 63/63 | 0 | 0 | 63 | True | True | True |
+| alice | 42 | 165/165 | 0 | 0 | 165 | True | True | True |
+| mallard | 42 | 60/60 | 0 | 0 | 60 | True | True | True |
+| border-collie | 42 | 126/126 | 0 | 0 | 126 | True | True | True |
+| candy | 42 | 155/155 | 0 | 0 | 155 | True | True | True |
+| france | 123 | 37/37 | 0 | 0 | 37 | True | True | True |
+| kv-cache | 123 | 60/60 | 0 | 0 | 60 | True | True | True |
+| alice | 123 | 261/261 | 0 | 0 | 261 | True | True | True |
+| mallard | 123 | 59/59 | 0 | 0 | 59 | True | True | True |
+| border-collie | 123 | 122/122 | 0 | 0 | 122 | True | True | True |
+| candy | 123 | 121/121 | 0 | 0 | 121 | True | True | True |
+| france | 456 | 139/139 | 0 | 0 | 139 | True | True | True |
+| kv-cache | 456 | 55/55 | 0 | 0 | 55 | True | True | True |
+| alice | 456 | 218/218 | 0 | 0 | 218 | True | True | True |
+| mallard | 456 | 76/76 | 0 | 0 | 76 | True | True | True |
+| border-collie | 456 | 89/89 | 0 | 0 | 89 | True | True | True |
+| candy | 456 | 148/148 | 0 | 0 | 148 | True | True | True |
+| france | 789 | 35/35 | 0 | 0 | 35 | True | True | True |
+| kv-cache | 789 | 99/99 | 0 | 0 | 99 | True | True | True |
+| alice | 789 | 201/201 | 0 | 0 | 201 | True | True | True |
+| mallard | 789 | 64/64 | 0 | 0 | 64 | True | True | True |
+| border-collie | 789 | 104/104 | 0 | 0 | 104 | True | True | True |
+| candy | 789 | 138/138 | 0 | 0 | 138 | True | True | True |
+| france | 1024 | 38/38 | 0 | 0 | 38 | True | True | True |
+| kv-cache | 1024 | 103/103 | 0 | 0 | 103 | True | True | True |
+| alice | 1024 | 251/251 | 0 | 0 | 251 | True | True | True |
+| mallard | 1024 | 58/58 | 0 | 0 | 58 | True | True | True |
+| border-collie | 1024 | 115/115 | 0 | 0 | 115 | True | True | True |
+| candy | 1024 | 194/194 | 0 | 0 | 194 | True | True | True |
+
+## Full vocabulary
+
+Exact rows require every vocabulary log probability to agree. KL is measured in nats.
+
+| Input | Seed | Exact vocabulary rows | Mean KL | Max KL |
+|---|---:|---:|---:|---:|
+| france | 42 | 200/200 | 0 | 0 |
+| kv-cache | 42 | 63/63 | 0 | 0 |
+| alice | 42 | 165/165 | 0 | 0 |
+| mallard | 42 | 60/60 | 0 | 0 |
+| border-collie | 42 | 126/126 | 0 | 0 |
+| candy | 42 | 155/155 | 0 | 0 |
+| france | 123 | 37/37 | 0 | 0 |
+| kv-cache | 123 | 60/60 | 0 | 0 |
+| alice | 123 | 261/261 | 0 | 0 |
+| mallard | 123 | 59/59 | 0 | 0 |
+| border-collie | 123 | 122/122 | 0 | 0 |
+| candy | 123 | 121/121 | 0 | 0 |
+| france | 456 | 139/139 | 0 | 0 |
+| kv-cache | 456 | 55/55 | 0 | 0 |
+| alice | 456 | 218/218 | 0 | 0 |
+| mallard | 456 | 76/76 | 0 | 0 |
+| border-collie | 456 | 89/89 | 0 | 0 |
+| candy | 456 | 148/148 | 0 | 0 |
+| france | 789 | 35/35 | 0 | 0 |
+| kv-cache | 789 | 99/99 | 0 | 0 |
+| alice | 789 | 201/201 | 0 | 0 |
+| mallard | 789 | 64/64 | 0 | 0 |
+| border-collie | 789 | 104/104 | 0 | 0 |
+| candy | 789 | 138/138 | 0 | 0 |
+| france | 1024 | 38/38 | 0 | 0 |
+| kv-cache | 1024 | 103/103 | 0 | 0 |
+| alice | 1024 | 251/251 | 0 | 0 |
+| mallard | 1024 | 58/58 | 0 | 0 |
+| border-collie | 1024 | 115/115 | 0 | 0 |
+| candy | 1024 | 194/194 | 0 | 0 |
 
 ## Exact answers
 
@@ -52,7 +90,7 @@ The KV explanation is open ended and excluded from accuracy.
 
 Paris
 
-**nanosgl** · 39 tokens · eos
+**nanosgl** · 200 tokens · eos
 
 Paris
 
@@ -62,19 +100,19 @@ Paris
 
 KV caching stores the key and value tensors computed from earlier tokens so a transformer can reuse them instead of recomputing attention for all previous tokens.
 
-**nanosgl** · 99 tokens · eos
+**nanosgl** · 63 tokens · eos
 
-KV caching stores the previously computed key and value vectors for earlier tokens during decoding, so the model doesn’t need to recompute them for each new token.
+KV caching stores the key and value tensors computed from earlier tokens so a transformer can reuse them instead of recomputing attention for all previous tokens.
 
-### financial-report · seed 42
+### alice · seed 42
 
-**transformers** · 191 tokens · eos
+**transformers** · 165 tokens · eos
 
-108000
+7
 
-**nanosgl** · 215 tokens · eos
+**nanosgl** · 165 tokens · eos
 
-108000
+7
 
 ### mallard · seed 42
 
@@ -82,19 +120,19 @@ KV caching stores the previously computed key and value vectors for earlier toke
 
 Yellow
 
-**nanosgl** · 77 tokens · eos
+**nanosgl** · 60 tokens · eos
 
 Yellow
 
-### PIA26811 · seed 42
+### border-collie · seed 42
 
-**transformers** · 398 tokens · eos
+**transformers** · 126 tokens · eos
 
-DOWN
+TOWARD
 
-**nanosgl** · 977 tokens · eos
+**nanosgl** · 126 tokens · eos
 
-DOWN
+TOWARD
 
 ### candy · seed 42
 
@@ -102,7 +140,7 @@ DOWN
 
 Turtle
 
-**nanosgl** · 162 tokens · eos
+**nanosgl** · 155 tokens · eos
 
 Turtle
 
@@ -112,7 +150,7 @@ Turtle
 
 Paris
 
-**nanosgl** · 34 tokens · eos
+**nanosgl** · 37 tokens · eos
 
 Paris
 
@@ -122,19 +160,19 @@ Paris
 
 KV caching stores previously computed key and value tensors for tokens in a transformer, allowing future attention computations to reuse them instead of recomputing from scratch.
 
-**nanosgl** · 77 tokens · eos
+**nanosgl** · 60 tokens · eos
 
-KV caching stores the previously computed key and value tensors from attention layers, so when generating new tokens the model only computes attention for the new token instead of reprocessing the entire sequence.
+KV caching stores previously computed key and value tensors for tokens in a transformer, allowing future attention computations to reuse them instead of recomputing from scratch.
 
-### financial-report · seed 123
+### alice · seed 123
 
-**transformers** · 187 tokens · eos
+**transformers** · 261 tokens · eos
 
-108000
+7
 
-**nanosgl** · 195 tokens · eos
+**nanosgl** · 261 tokens · eos
 
-108000
+7
 
 ### mallard · seed 123
 
@@ -142,19 +180,19 @@ KV caching stores the previously computed key and value tensors from attention l
 
 Yellow
 
-**nanosgl** · 73 tokens · eos
+**nanosgl** · 59 tokens · eos
 
 Yellow
 
-### PIA26811 · seed 123
+### border-collie · seed 123
 
-**transformers** · 184 tokens · eos
+**transformers** · 122 tokens · eos
 
-DOWN
+TOWARD
 
-**nanosgl** · 552 tokens · eos
+**nanosgl** · 122 tokens · eos
 
-DOWN
+TOWARD
 
 ### candy · seed 123
 
@@ -162,7 +200,7 @@ DOWN
 
 Turtle
 
-**nanosgl** · 97 tokens · eos
+**nanosgl** · 121 tokens · eos
 
 Turtle
 
@@ -172,7 +210,7 @@ Turtle
 
 Paris
 
-**nanosgl** · 185 tokens · eos
+**nanosgl** · 139 tokens · eos
 
 Paris
 
@@ -182,19 +220,19 @@ Paris
 
 KV caching stores the attention keys and values computed for previous tokens so new tokens don’t have to recompute them, speeding up autoregressive text generation.
 
-**nanosgl** · 61 tokens · eos
+**nanosgl** · 55 tokens · eos
 
-KV caching stores the previously computed key and value vectors for each token so that, when generating new tokens, the model doesn’t need to recompute them for the entire context.
+KV caching stores the attention keys and values computed for previous tokens so new tokens don’t have to recompute them, speeding up autoregressive text generation.
 
-### financial-report · seed 456
+### alice · seed 456
 
-**transformers** · 194 tokens · eos
+**transformers** · 218 tokens · eos
 
-108000
+7
 
-**nanosgl** · 195 tokens · eos
+**nanosgl** · 218 tokens · eos
 
-108000
+7
 
 ### mallard · seed 456
 
@@ -202,19 +240,19 @@ KV caching stores the previously computed key and value vectors for each token s
 
 Yellow
 
-**nanosgl** · 65 tokens · eos
+**nanosgl** · 76 tokens · eos
 
 Yellow
 
-### PIA26811 · seed 456
+### border-collie · seed 456
 
-**transformers** · 710 tokens · eos
+**transformers** · 89 tokens · eos
 
-DOWN
+TOWARD
 
-**nanosgl** · 1674 tokens · eos
+**nanosgl** · 89 tokens · eos
 
-DOWN
+TOWARD
 
 ### candy · seed 456
 
@@ -222,7 +260,7 @@ DOWN
 
 Turtle
 
-**nanosgl** · 93 tokens · eos
+**nanosgl** · 148 tokens · eos
 
 Turtle
 
@@ -232,7 +270,7 @@ Turtle
 
 Paris
 
-**nanosgl** · 40 tokens · eos
+**nanosgl** · 35 tokens · eos
 
 Paris
 
@@ -242,19 +280,19 @@ Paris
 
 KV caching stores previously computed key and value vectors for generated tokens so the model only computes attention for the new token instead of recomputing the entire sequence each step.
 
-**nanosgl** · 55 tokens · eos
+**nanosgl** · 99 tokens · eos
 
-KV caching stores the attention keys and values from previous tokens so a large language model doesn’t need to recompute them when generating new tokens.
+KV caching stores previously computed key and value vectors for generated tokens so the model only computes attention for the new token instead of recomputing the entire sequence each step.
 
-### financial-report · seed 789
+### alice · seed 789
 
-**transformers** · 171 tokens · eos
+**transformers** · 201 tokens · eos
 
-108000
+7
 
-**nanosgl** · 138 tokens · eos
+**nanosgl** · 201 tokens · eos
 
-108000
+7
 
 ### mallard · seed 789
 
@@ -262,19 +300,19 @@ KV caching stores the attention keys and values from previous tokens so a large 
 
 Yellow
 
-**nanosgl** · 94 tokens · eos
+**nanosgl** · 64 tokens · eos
 
 Yellow
 
-### PIA26811 · seed 789
+### border-collie · seed 789
 
-**transformers** · 574 tokens · eos
+**transformers** · 104 tokens · eos
 
-DOWN
+TOWARD
 
-**nanosgl** · 898 tokens · eos
+**nanosgl** · 104 tokens · eos
 
-DOWN
+TOWARD
 
 ### candy · seed 789
 
@@ -282,7 +320,7 @@ DOWN
 
 Turtle
 
-**nanosgl** · 140 tokens · eos
+**nanosgl** · 138 tokens · eos
 
 Turtle
 
@@ -292,7 +330,7 @@ Turtle
 
 Paris
 
-**nanosgl** · 160 tokens · eos
+**nanosgl** · 38 tokens · eos
 
 Paris
 
@@ -302,19 +340,19 @@ Paris
 
 KV caching stores the key and value vectors already computed for previous tokens, so each new token only needs to compute attention with them instead of recomputing the entire context.
 
-**nanosgl** · 60 tokens · eos
+**nanosgl** · 103 tokens · eos
 
-KV caching stores previously computed key and value vectors during transformer decoding so new tokens only need to compute attention for the latest token, reducing repeated work and speeding up inference.
+KV caching stores the key and value vectors already computed for previous tokens, so each new token only needs to compute attention with them instead of recomputing the entire context.
 
-### financial-report · seed 1024
+### alice · seed 1024
 
-**transformers** · 188 tokens · eos
+**transformers** · 251 tokens · eos
 
-108000
+7
 
-**nanosgl** · 189 tokens · eos
+**nanosgl** · 251 tokens · eos
 
-108000
+7
 
 ### mallard · seed 1024
 
@@ -322,19 +360,19 @@ KV caching stores previously computed key and value vectors during transformer d
 
 Yellow
 
-**nanosgl** · 77 tokens · eos
+**nanosgl** · 58 tokens · eos
 
 Yellow
 
-### PIA26811 · seed 1024
+### border-collie · seed 1024
 
-**transformers** · 683 tokens · eos
+**transformers** · 115 tokens · eos
 
-DOWN
+TOWARD
 
-**nanosgl** · 454 tokens · eos
+**nanosgl** · 115 tokens · eos
 
-DOWN
+TOWARD
 
 ### candy · seed 1024
 
@@ -342,6 +380,6 @@ DOWN
 
 Turtle
 
-**nanosgl** · 172 tokens · eos
+**nanosgl** · 194 tokens · eos
 
 Turtle

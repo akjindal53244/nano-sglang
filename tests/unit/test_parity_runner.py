@@ -20,7 +20,7 @@ from tests.replay.inputs import (
     prepare_input_messages,
     thinking_config,
 )
-from tests.replay.scores import compare_with_transformers
+from tests.replay.scores import compare_with_transformers, exact_parity
 
 
 def test_published_html_matches_comparisons(tmp_path):
@@ -28,9 +28,44 @@ def test_published_html_matches_comparisons(tmp_path):
     script = (directory / "evidence.js").read_text()
     encoded = script.split('"')[1]
     evidence = json.loads(gzip.decompress(base64.b64decode(encoded, validate=True)))
+    # Replacing an input must never attach a previous conversation’s scores to it.
+    measured = {row["example_name"] for row in evidence["comparisons"]["greedy"]}
+    assert measured == EXAMPLES.keys()
+    assert evidence["execution_mode"] == "reference"
+    # Enforce the published Qwen claim without loading the checkpoint in CI.
+    for mode, seeds in (("greedy", [None]), ("sampling", parity.DEFAULT_SEEDS)):
+        rows = evidence["comparisons"][mode]
+        assert [(row["example_name"], row["seed"]) for row in rows] == [
+            (name, seed) for seed in seeds for name in EXAMPLES
+        ]
+        for row in rows:
+            assert exact_parity(row) and not row["replayed"]
+            assert row["vocab_size"] == 248320 and row["positions"] == row["exact_vocab_rows"]
+            assert row["full_kl_mean"] == row["full_kl_max"] == 0
+            # The bundle stores equal blocks once. Equal block indices therefore
+            # compare the underlying raw traces without expanding the whole report.
+            suffix = "greedy" if row["seed"] is None else f"sample-{row['seed']}"
+            reference, candidate = (
+                evidence["runs"][f"{row['example_name']}/{library}-{suffix}"]
+                for library in ("transformers", "nanosgl")
+            )
+            for field in (
+                "prompt_ids",
+                "generated_ids",
+                "logprobs",
+                "top5",
+                "answer",
+                "stop_reason",
+            ):
+                assert candidate[field] == reference[field]
     for name in build_parity_report.COMPARISONS:
         assert evidence["comparisons"][name] == json.loads((directory / f"{name}.json").read_text())
     for trace in evidence["runs"].values():
+        request = trace["request"]
+        assert request["example_name"] in measured
+        assert request == prepare_generation_request(
+            request["example_name"], request["max_new_tokens"], request["seed"]
+        )
         for scores in [trace, trace["replay"]] if "replay" in trace else [trace]:
             lengths = [
                 sum(len(evidence["chunks"][index]) for index in scores[key])

@@ -344,10 +344,10 @@ output = query @ state</pre>
   <p>For a one-number example, let the key be 1, the value 6 and beta ½. Ignore decay. An empty memory predicts 0, so we write 3. Repeat the input and the prediction is 3. We add 1.5, leaving <strong>4.5</strong>. The query reads the updated state.</p>
   <p>A separate <code>in_proj_z</code> produces <code>[T, 6144]</code>, one gate per output feature. Normalize each 128-wide head in FP32, round to BF16, multiply by a plain learned scale and apply <code>SiLU(z)</code> computed in FP32. The output projection turns the 6,144 features back into 5,120. Read the PyTorch loop first. Flash Linear Attention (FLA) groups prompt tokens into chunks so the GPU can work on many rows together. Single-token decode uses the recurrent form directly. Both carry the same key-by-value matrix into the next step.</p>
   <div class="sources">
-    <a href="../python/nanosgl/gdn.py#L114-L161">Projections and gates</a>
-    <a href="../python/nanosgl/gdn.py#L252-L334">Convolution</a>
-    <a href="../python/nanosgl/gdn.py#L229-L250">Delta rule loop</a>
-    <a href="../python/nanosgl/gdn.py#L164-L249">GPU dispatch</a>
+    <a href="../python/nanosgl/gdn.py#L102-L149">Projections and gates</a>
+    <a href="../python/nanosgl/gdn.py#L240-L322">Convolution</a>
+    <a href="../python/nanosgl/gdn.py#L217-L238">Delta rule loop</a>
+    <a href="../python/nanosgl/gdn.py#L152-L237">GPU dispatch</a>
   </div>
 </section>
 
@@ -435,7 +435,7 @@ query for E         ✓  ✓  ✓  ✓  ✓</pre>
   <p>This explains the private cache policy. If a second request shares a prefix, its KV pages alone cannot restore the recurrent matrices and convolution inputs at that boundary. nanosgl recomputes the prefix for this model.</p>
   <div class="sources">
     <a href="../python/nanosgl/kvcache.py#L34-L92">PagedKVCache</a>
-    <a href="../python/nanosgl/gdn.py#L41-L65">RecurrentStatePool</a>
+    <a href="../python/nanosgl/gdn.py#L41-L53">RecurrentStatePool</a>
     <a href="../python/nanosgl/engine.py#L168-L244">Prepare table rows</a>
     <a href="../python/nanosgl/config.py#L276-L330">Model defaults</a>
   </div>
@@ -502,7 +502,7 @@ rotary position  = cached_len + rope_delta   = 194
     <a href="../python/nanosgl/distributed.py#L70-L75">get_stage_layers</a>
     <a href="../python/nanosgl/model.py#L288-L339">Parallel projections and embedding</a>
     <a href="../python/nanosgl/model.py#L361-L376">ParallelLMHead</a>
-    <a href="../python/nanosgl/gdn.py#L100-L113">_load_qkv</a>
+    <a href="../python/nanosgl/gdn.py#L88-L101">_load_qkv</a>
   </div>
 </section>
 
@@ -513,17 +513,17 @@ rotary position  = cached_len + rope_delta   = 194
   <p>In this single-request BF16 reference run with eager SDPA, nanosgl and Transformers 5.19.0 matched on every target log probability and ordered top five. SGLang returned the same answer. Its visual prompt scores remain unverified.</p>
   <details>
     <summary>Why does reference mode pad the last chunk?</summary>
-    <p>The experimental paged path computes 1,672 real rows on this last chunk. The default path also accounts for how the shape affects rounding. Changing the number of rows can change how the GPU sums products in BF16. To keep the same rounding, <a href="../python/nanosgl/model.py#L679-L730">the decoder pads projections</a> to 2,048 rows on the last chunk. Two small <a href="../python/nanosgl/gdn.py#L114-L161">gate projections</a> even use the full prompt length. Only 1,672 new rows update either cache.</p>
+    <p>The experimental paged path computes 1,672 real rows on this last chunk. The default path also accounts for how the shape affects rounding. Changing the number of rows can change how the GPU sums products in BF16. To keep the same rounding, <a href="../python/nanosgl/model.py#L679-L730">the decoder pads projections</a> to 2,048 rows on the last chunk. Two small <a href="../python/nanosgl/gdn.py#L102-L149">gate projections</a> even use the full prompt length. Only 1,672 new rows update either cache.</p>
     <p>For continuous traffic in <code>--reference</code> mode, <a href="../python/nanosgl/model.py#L169-L180">apply_per_request</a> gives each request its own matrix shape. <code>prefill_padding</code> accounts for the 376 extra rows in this last chunk. When splitting heads across devices, <a href="../python/nanosgl/model.py#L182-L207">total_heads</a> restores the original head count for the normalization reduction.</p>
     <p>For this single photo, each chunk runs the two small gates on 11,912 rows. Twice the prompt length means roughly twice as many chunks with twice as many gate rows each. This cost buys reproducible BF16 rounding. Opting into <code>--attn sdpa,fi</code> batches the projections, computes local shards and uses paged FlashInfer decode. This changes measured log probabilities and some replies.</p>
   </details>
   <h3>What changes with two photos?</h3>
-  <p>Submit two copies of the Candy conversation to <code>LLM.chat</code>. When <a href="../python/nanosgl/scheduler.py#L155-L200">plan_offline_batch</a> can group them, the vision encoder processes their patches together and returns 11,844 features to each request. With a 2,048-token budget the decoder advances 1,024 tokens per photo in each full chunk. One projection reads all 2,048 rows together. Attention sees two sequences, each with its own KV pages and recurrent history. Consecutive state rows let the <a href="../python/nanosgl/gdn.py#L164-L199">FLA decode kernel</a> update the matrices in place.</p>
+  <p>Submit two copies of the Candy conversation to <code>LLM.chat</code>. When <a href="../python/nanosgl/scheduler.py#L155-L200">plan_offline_batch</a> can group them, the vision encoder processes their patches together and returns 11,844 features to each request. With a 2,048-token budget the decoder advances 1,024 tokens per photo in each full chunk. One projection reads all 2,048 rows together. Attention sees two sequences, each with its own KV pages and recurrent history. Consecutive state rows let the <a href="../python/nanosgl/gdn.py#L152-L187">FLA decode kernel</a> update the matrices in place.</p>
   <p>If one reply reaches EOS first, it stops emitting tokens. Its row stays in the offline batch until both replies end. That keeps the same matrix shapes and random draws as a two-row Transformers call.</p>
   <h3>Three places to start reading</h3>
   <ol>
     <li>Open <a href="../python/nanosgl/model.py#L549-L560">DecoderLayer.forward</a>. Find the branch that changes between layers 2 and 3. Trace where the MLP result gets added.</li>
-    <li>Follow one token in <a href="../python/nanosgl/gdn.py#L164-L249">apply_delta_rule</a> and <a href="../python/nanosgl/attention.py#L74-L168">SDPABackend.forward</a>. Which data survives until the next token?</li>
+    <li>Follow one token in <a href="../python/nanosgl/gdn.py#L152-L237">apply_delta_rule</a> and <a href="../python/nanosgl/attention.py#L74-L168">SDPABackend.forward</a>. Which data survives until the next token?</li>
     <li>Open <a href="../tests/unit/test_qwen_model.py#L275-L334">the tiny decoder test</a>. It splits a prompt inside an image and a video and compares against a whole-sequence Transformers forward.</li>
   </ol>
   <p>From the repository root with the project environment active, run the tiny test on CPU or replay the full conversation on a GPU with room for the checkpoint.</p>
@@ -550,7 +550,7 @@ python tests/run_parity.py --models Qwen/Qwen3.8-27B --examples candy \
 </article>
 </main>
 <script>
-const source = "https://github.com/akjindal53244/nano-sglang/blob/c06afc51b327c961da5950cf305e894cda226cee/";
+const source = "https://github.com/akjindal53244/nano-sglang/blob/41642bc550b3583e51a84ddbb7cefbebfbf8f8ca/";
 for (const link of document.querySelectorAll('a[href^="../"]')) {
   const path = link.getAttribute("href").slice(3);
   if (!/\.py(?:#|$)/.test(path)) continue;

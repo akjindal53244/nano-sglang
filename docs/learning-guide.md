@@ -269,6 +269,10 @@ projection while keeping requests independent.
    and the convolution recover `[2, 1024, ...]`. Each row gathers its own
    KV prefix, convolution history and recurrent state. The vision encoder
    processes each modality together and splits the features by placeholder count.
+   During decode the scheduler assigns consecutive state rows. At batch size 32
+   those matrices occupy 4.5 GiB across the 48 recurrent layers. A slice lets
+   [FLA update them in place](../python/nanosgl/gdn.py). Shuffled rows still
+   need an indexed gather and scatter.
 3. **Early EOS.** Suppose row one stops at step 50 and row two at step 70.
    Only row two returns tokens after step 50. Both rows still participate
    in the matrix products and the batched random draw through step 70. This

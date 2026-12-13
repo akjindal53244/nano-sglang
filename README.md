@@ -283,6 +283,29 @@ See [test commands](tests/README.md) for resuming partial runs and
 
 ### Batch speed and exactness
 
+**All 72 replies in two-request batches matched Transformers** across the six
+examples, greedy and five sampled seeds. All 82,760 scored positions matched
+over the whole vocabulary, with zero KL. The separate mixed-length pair and
+the KV-cache checks at batch sizes 1, 8 and 32 also passed.
+
+On one RTX PRO 6000 Blackwell, the 60-token KV-cache prompt gave the following
+medians over three timed pairs. Each request produced 33 tokens. Decode tok/s
+counts all requests and excludes the first token. The latency columns include
+preprocessing, prefill, decoding and detokenization.
+
+| Batch | Transformers decode tok/s | nanosgl decode tok/s | Transformers latency | nanosgl latency |
+|---:|---:|---:|---:|---:|
+| 1 | 23.08 | 22.97 | 1.440 s | 1.444 s |
+| 8 | 166.79 | 168.23 | 1.633 s | 1.616 s |
+| 32 | 561.30 | 625.95 | 2.162 s | 1.962 s |
+
+Across all six two-request batches through EOS, the engines produced the same
+1,194 tokens. Transformers took 46.75 s and nanosgl took 46.94 s in one timed
+run. See the [per-input timings and exactness checks](docs/parity/qwen3.8-27b/batches.md).
+These are offline batches. The HTTP server uses continuous scheduling.
+A prompt can produce different tokens alone and in a group even in Transformers.
+The tests compare the engines using the same batch shape and order.
+
 Time the default engines without score collection. Then check every score on
 the same chat through EOS. Each engine generates its own replies.
 

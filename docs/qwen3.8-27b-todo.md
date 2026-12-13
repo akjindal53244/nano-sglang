@@ -12,6 +12,7 @@ General engine work lives in the [project checklist](../TODO.md).
 
 ## Serving
 
-- [ ] Measure prompt latency and inter-token latency separately across batch sizes. Include retained visual features, paged decode and the cost of gathering long KV prefixes.
+- [x] [Compare offline throughput and latency with Transformers](parity/qwen3.8-27b/batches.md) on all six examples, and check exact scores in matching batches.
+- [ ] Measure streaming latency during continuous arrivals over HTTP, including retained visual features and the cost of gathering long KV prefixes.
 - [ ] Check score drift and throughput together before fusing projections or changing the attention kernels.
 - [ ] If adding prefix reuse, key on the visual inputs and rotary positions and restore the convolution history and recurrent matrices at the same boundary as the KV pages.

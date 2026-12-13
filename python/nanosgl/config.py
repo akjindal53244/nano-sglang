@@ -6,11 +6,25 @@ import argparse
 import os
 from dataclasses import dataclass, replace
 from functools import cached_property
-from typing import Any
+from typing import Any, Literal, get_args
 
 import torch
 from nanosgl.distributed import DistributedInfo
 from transformers import AutoConfig, PretrainedConfig
+
+ReasoningEffort = Literal["low", "medium", "xhigh"]
+REASONING_EFFORTS = get_args(ReasoningEffort)
+
+
+def validate_reasoning_effort(enable_thinking, reasoning_effort):
+    """The CLI, HTTP and offline chat agree on which thinking settings can coexist."""
+    if reasoning_effort is None:
+        return
+    if enable_thinking is False:
+        raise ValueError("Cannot set reasoning_effort with thinking disabled")
+    if reasoning_effort not in REASONING_EFFORTS:
+        raise ValueError(f"Unknown reasoning_effort. Choose one of {REASONING_EFFORTS}")
+
 
 # Without an override, the number of query heads per KV head guides the choice.
 _TENSOR_CORE_OVERRIDE = os.getenv("NANOSGL_FLASHINFER_USE_TENSOR_CORES")
@@ -225,15 +239,12 @@ class Config:
     shell: bool = False
     served_model_name: str | None = None  # Public name before resolving a Hub snapshot.
     enable_thinking: bool | None = None
-    reasoning_effort: str | None = None
+    reasoning_effort: ReasoningEffort | None = None
     preserve_thinking: bool | None = None
 
     def __post_init__(self):
         """Reject values that no engine can run with."""
-        if self.reasoning_effort is not None and (
-            self.enable_thinking is False or self.reasoning_effort not in ("low", "medium", "xhigh")
-        ):
-            raise ValueError("reasoning_effort requires thinking and must be low, medium or xhigh")
+        validate_reasoning_effort(self.enable_thinking, self.reasoning_effort)
         if self.page_size < 1:
             raise ValueError("page_size must be positive")
         for name in (
@@ -396,7 +407,7 @@ def add_thinking_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--reasoning-effort",
-        choices=["low", "medium", "xhigh"],
+        choices=REASONING_EFFORTS,
         help="Reasoning effort (medium by default for Qwen3.8)",
     )
 

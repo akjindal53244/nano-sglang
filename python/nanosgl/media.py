@@ -15,6 +15,7 @@ from io import BytesIO
 from pathlib import Path
 
 import torch
+from nanosgl.config import validate_reasoning_effort
 from nanosgl.utils import load_tokenizer
 from PIL import Image, ImageOps
 
@@ -291,14 +292,7 @@ class PromptEncoder:
             raise ValueError("enable_thinking must be a boolean")
         if "preserve_thinking" in options and not isinstance(options["preserve_thinking"], bool):
             raise ValueError("preserve_thinking must be a boolean")
-        if "reasoning_effort" in options and options["reasoning_effort"] not in (
-            "low",
-            "medium",
-            "xhigh",
-        ):
-            raise ValueError("Unknown reasoning_effort")
-        if not thinking and "reasoning_effort" in options:
-            raise ValueError("Cannot set reasoning_effort with thinking disabled")
+        validate_reasoning_effort(thinking, options.get("reasoning_effort"))
         if thinking and isinstance(self.tokenizer, Qwen3_5Tokenizer):
             options["enable_thinking"] = True
             options.setdefault("reasoning_effort", "medium")

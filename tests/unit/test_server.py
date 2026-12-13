@@ -800,10 +800,11 @@ def test_shell_keeps_the_conversation_and_forgets_a_turn_that_failed(monkeypatch
     assert "<5><6>" in capsys.readouterr().out and not steps
 
 
-@pytest.mark.parametrize("marker", [["<think>\n"], ["<think>", "\n"], ["<", "think", ">\n"]])
 @pytest.mark.parametrize("closed", [False, True])
-def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch, marker, closed):
+def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch, closed):
     """A complete thought can be hidden. A truncated reply must survive the next turn."""
+    from transformers import Qwen3_5Tokenizer
+
     user_inputs = iter(["hi", "next", "/exit"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(user_inputs))
     chat_history = []
@@ -811,18 +812,13 @@ def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch, mark
     def apply_chat_template(history, **kwargs):
         """Record a snapshot before the shell appends its next reply."""
         chat_history.append((list(history), kwargs))
-        return [0, *range(3, 3 + len(marker))]
+        return [0]
 
-    pieces = {
-        0: "assistant\n",
-        1: "note</thi" if closed else "no",
-        2: "nk>answer" if closed else "te",
-    }
-    pieces.update(enumerate(marker, start=3))
-    tokenizer = make_tokenizer(
-        apply_chat_template=apply_chat_template,
-        decode=lambda ids: "".join(pieces[token_id] for token_id in ids),
-    )
+    pieces = {1: "note</thi" if closed else "no", 2: "nk>answer" if closed else "te"}
+    tokenizer = Mock(spec=Qwen3_5Tokenizer)
+    tokenizer.apply_chat_template.side_effect = apply_chat_template
+    # Decoding the input (ID 0) would fail. Only generated text needs decoding.
+    tokenizer.decode.side_effect = lambda ids: "".join(pieces[token_id] for token_id in ids)
     monkeypatch.setattr("nanosgl.media.load_tokenizer", lambda path: tokenizer)
     steps = [[Output(0, 1)], [Output(0, 2, "length")], [Output(1, EOS, "stop")]]
     config = Config("model", shell=True, reasoning_effort="medium", preserve_thinking=False)
@@ -836,7 +832,7 @@ def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch, mark
         template_options["reasoning_effort"] == "medium"
         and template_options["preserve_thinking"] is False
     )
-    assert "enable_thinking" not in template_options
+    assert template_options["enable_thinking"] is True
 
 
 def test_shell_attachments_are_local_and_follow_the_conversation(monkeypatch, capsys):

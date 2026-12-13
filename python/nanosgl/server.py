@@ -37,7 +37,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from jinja2 import TemplateError
-from nanosgl.config import Config, parse_args
+from nanosgl.config import Config, ReasoningEffort, parse_args
 from nanosgl.core import Output, SamplingParams
 from nanosgl.distributed import DistributedInfo
 from nanosgl.media import MediaPrompt, PromptEncoder
@@ -243,7 +243,7 @@ class ChatCompletionRequest(BaseModel):
     chat_template_kwargs: (
         dict[Literal["enable_thinking", "preserve_thinking"], StrictBool] | None
     ) = None
-    reasoning_effort: Literal["low", "medium", "xhigh"] | None = None
+    reasoning_effort: ReasoningEffort | None = None
     preserve_thinking: StrictBool | None = None
     # KV for the whole budget is reserved at admission, so keep the default finite.
     max_tokens: int = Field(default=SamplingParams.max_tokens, gt=0)
@@ -496,9 +496,6 @@ def run_shell(config: Config, request_queue, reply_pipe, workers: list) -> None:
             print(f"Error: {error}")
             history.pop()
             continue
-        prompt_ids = (
-            prepared_prompt if isinstance(prepared_prompt, list) else prepared_prompt.input_ids
-        )
         request_queue.put((uid, prepared_prompt, sampling_params))
         del prepared_prompt
         decoder, reply_text = IncrementalDecoder(encoder.tokenizer), ""
@@ -516,13 +513,8 @@ def run_shell(config: Config, request_queue, reply_pipe, workers: list) -> None:
             history.pop()
             continue
         print()
-        # A truncated thought is still visible even when the template drops old reasoning.
-        assistant = {"role": "assistant", "content": reply_text}
-        if "</think>" in reply_text and encoder.tokenizer.decode(prompt_ids).endswith("<think>\n"):
-            assistant["reasoning_content"], _, assistant["content"] = reply_text.partition(
-                "</think>"
-            )
-        history.append(assistant)
+        # PromptEncoder separates completed reasoning when it renders the next turn.
+        history.append({"role": "assistant", "content": reply_text})
 
 
 def _receive_scheduler_messages(

@@ -32,7 +32,7 @@ env/
 .vscode/
 .coverage
 
-# reference-engine virtual environments for parity tests
+# generated checkpoints and staged parity reports
 .parity/
 
 # committed parity evidence

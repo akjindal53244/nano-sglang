@@ -1,4 +1,4 @@
-ARG CUDA_VERSION=12.8.1
+ARG CUDA_VERSION=13.2.1
 ARG UBUNTU_VERSION=24.04
 ARG PYTHON_VERSION=3.12
 
@@ -29,8 +29,9 @@ COPY python/ ./python/
 # bridge that tvm-ffi (FlashInfer) would otherwise compile in every new container.
 RUN uv venv --python=python${PYTHON_VERSION} /app/.venv \
     && . /app/.venv/bin/activate \
-    && uv pip install -e . -c constraints.txt --torch-backend cu128 \
-    && uv pip install torch-c-dlpack-ext==0.1.5
+    && uv pip install -e . -c constraints.txt \
+    && uv pip install torch-c-dlpack-ext==0.1.5 \
+    && uv pip check
 
 # Runtime stage
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS runtime

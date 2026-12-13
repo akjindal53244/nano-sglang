@@ -10,12 +10,17 @@ import torch
 if TYPE_CHECKING:
     from nanosgl.attention import AttentionMetadata
     from nanosgl.engine import BatchSamplingArgs
-    from nanosgl.kvcache import CacheHandle
+    from nanosgl.gdn import RecurrentStatePool
+    from nanosgl.kvcache import RadixTreeNode
+    from nanosgl.media import MediaPrompt
 
 
 @dataclass
 class SamplingParams:
     """Per-request generation settings; ``max_tokens`` counts newly sampled tokens."""
+
+    # Dividing a masked logit (-inf) by an infinite temperature produces NaN.
+    MAX_TEMPERATURE = torch.finfo(torch.float32).max
 
     temperature: float = 0.0
     top_k: int = -1
@@ -24,14 +29,20 @@ class SamplingParams:
     max_tokens: int = 1024
 
     def __post_init__(self) -> None:
-        """Reject an output budget that could never hold a token."""
+        """Reject invalid sampling inputs before they reach the GPU."""
+        if not 0 <= self.temperature <= self.MAX_TEMPERATURE:
+            raise ValueError("temperature must be nonnegative and finite in float32")
+        if self.top_k < -1:
+            raise ValueError("top_k must be -1, zero or positive")
+        if not 0 < self.top_p <= 1:
+            raise ValueError("top_p must be in (0, 1]")
         if self.max_tokens < 1:
             raise ValueError("max_tokens must be at least 1")
 
     @property
     def is_greedy(self) -> bool:
         """Whether sampling reduces to argmax: zero temperature, or a top-k of one."""
-        return self.temperature <= 0.0 or self.top_k == 1
+        return self.temperature == 0.0 or self.top_k == 1
 
 
 class Output(NamedTuple):
@@ -61,21 +72,29 @@ class Request:
     uid: int
     input_ids: list[int] = field(repr=False)
     sampling_params: SamplingParams
-    table_idx: int = -1  # Row in page_table and next_tokens, assigned at admission.
-    cache_handle: CacheHandle | None = field(default=None, repr=False)
+    table_row: int = -1  # Shared by page_table, next_tokens and GDN state from admission.
+    cached_prefix: RadixTreeNode | None = field(default=None, repr=False)
     cached_len: int = 0
+    left_padding: int = 0  # Leading, masked KV positions in a rectangular offline batch.
     prompt_len: int = field(init=False)
     scheduled_len: int = field(init=False)
     max_total_len: int = field(init=False)  # Prompt plus the whole output budget.
     is_finished: bool = field(default=False, init=False)
+    media: MediaPrompt | None = field(default=None, repr=False)
+    # Modality ID -> [merged visual tokens, hidden size], reused across chunks.
+    visual_features: dict[int, torch.Tensor] = field(default_factory=dict, repr=False)
+    # Offset from a KV position to its rotary text coordinate after media.
+    rope_delta: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         """Start from the prompt: its length, all of it scheduled, and the total budget."""
         self.prompt_len = self.scheduled_len = len(self.input_ids)
         self.max_total_len = self.prompt_len + self.sampling_params.max_tokens
+        if self.media is not None:
+            self.rope_delta = self.media.rope_delta
 
     @property
-    def is_prefill_chunk(self) -> bool:
+    def is_intermediate_prefill(self) -> bool:
         """Whether the scheduled tokens end before the prompt does, so that no output follows."""
         return self.scheduled_len < self.prompt_len
 
@@ -87,8 +106,16 @@ class Request:
     def advance_after_forward(self) -> None:
         """Advance logical GPU state without waiting for the sampled CPU token."""
         self.cached_len = self.scheduled_len
-        if not self.is_prefill_chunk:  # The sampled token is real: the next forward computes it.
+        # During prefill, only the final chunk produces a token for decode.
+        if not self.is_intermediate_prefill:
             self.scheduled_len += 1
+            if self.media is not None:
+                self.release_media()
+
+    def release_media(self) -> None:
+        """After the last prefill chunk or an abort, only the rotary offset is needed."""
+        self.media = None
+        self.visual_features.clear()
 
     @property
     def num_output_tokens(self) -> int:
@@ -98,38 +125,60 @@ class Request:
     @property
     def can_decode(self) -> bool:
         """Whether one more decode step may be scheduled for this request."""
-        budget_left = self.scheduled_len < self.max_total_len
-        return budget_left and not self.is_prefill_chunk and not self.is_finished
+        has_output_budget = self.scheduled_len < self.max_total_len
+        return has_output_budget and not self.is_intermediate_prefill and not self.is_finished
 
 
 @dataclass
 class Batch:
-    """Ragged tokens flattened across requests, with padding only for decode graphs.
+    """Ragged tokens flattened across requests. Decode graphs can add dummy requests.
 
-    input_ids/positions/out_loc have one entry per newly processed token.
-    ``positions`` are logical sequence offsets; ``out_loc`` are physical KV
-    token slots. These two address spaces must never be interchanged.
+    B counts requests including graph padding. T counts the tokens processed
+    this step. For two prefill chunks of lengths 3 and 2, B = 2 and T = 5.
+    Decode has one token per request, so T = B.
+
+    For token i, ``positions[i]`` is its offset in its own sequence and
+    ``kv_write_slots[i]`` is the physical slot that receives its new key and value.
 
     A batch owns every tensor its forward reads. With overlap they are made on one
     CUDA stream and read later on another, so the scheduler keeps the batch until
     its tokens reach the CPU: freed GPU memory could be reused before that read.
     """
 
-    reqs: list[Request]
+    requests: list[Request]
     phase: Literal["prefill", "decode"]
     # Filled by the scheduler before submitting GPU work.
-    input_ids: torch.Tensor = field(init=False)
-    positions: torch.Tensor = field(init=False)
-    last_token_indices: torch.Tensor = field(init=False)  # Prefill rows selected for logits.
-    out_loc: torch.Tensor = field(init=False)
-    padded_reqs: list[Request] = field(init=False)
-    rows: torch.Tensor = field(init=False)  # [padded_size] each request's table_idx.
+    input_ids: torch.Tensor = field(init=False)  # [T] flattened in request order.
+    positions: torch.Tensor = field(init=False)  # [T] logical offsets, including cached tokens.
+    # Visual prefill uses [3, T] for time, height and width. A decoded text
+    # token has the same coordinate on all three axes, so [T] is enough.
+    rotary_positions: torch.Tensor | None = field(init=False, default=None)
+    # Extra rows for BF16 projections on a short final chunk. They own no cache slots.
+    prefill_padding: int = field(init=False, default=0)
+    last_token_indices: torch.Tensor = field(init=False)  # [B] prefill rows for the LM head.
+    kv_write_slots: torch.Tensor = field(init=False)  # [T] physical KV slots.
+    padded_requests: list[Request] = field(init=False)
+    # [B] page_table, next_tokens and GDN rows, including graph padding.
+    table_rows: torch.Tensor = field(init=False)
     sampling_args: BatchSamplingArgs = field(init=False)
-    # Requests whose sampled token is output. Recorded at scheduling: with overlap, a
-    # chunked request has moved on to its next chunk by the time this batch completes.
-    emits: list[bool] = field(init=False)
+    # One flag per real request. Snapshot it now because overlap can advance
+    # a chunked request to its next chunk before this batch completes.
+    emits_token: list[bool] = field(init=False)
+    # Uniform requests form one [B, L, ...] tensor in SDPA and Gated DeltaNet.
+    uniform: bool = field(init=False, default=False)
+    # Only continuous reference batches split projections and norms by request.
+    request_splits: list[int] | None = field(init=False, default=None)
+    # Consecutive decode rows can update their large recurrent matrices in place.
+    state_slice: slice | None = field(init=False, default=None)
+    # Present only when an offline batch contains leading padding.
+    attention_mask: torch.Tensor | None = field(init=False, default=None)  # [B, 1, L, S]
     # Filled by the selected attention backend.
     attn_metadata: AttentionMetadata = field(init=False)
+    state_pool: RecurrentStatePool | None = field(init=False, default=None, repr=False)
+
+    # The engine fills both after sampling. Read the CPU copy only once its event completes.
+    next_tokens_cpu: torch.Tensor = field(init=False)  # One ID per real request.
+    copy_done_event: torch.cuda.Event = field(init=False)
 
     @property
     def is_prefill(self) -> bool:
@@ -144,9 +193,9 @@ class Batch:
     @property
     def size(self) -> int:
         """The number of real requests."""
-        return len(self.reqs)
+        return len(self.requests)
 
     @property
     def padded_size(self) -> int:
         """The number of rows the GPU computes: the requests, plus any CUDA-graph padding."""
-        return len(self.padded_reqs)
+        return len(self.padded_requests)

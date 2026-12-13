@@ -1,816 +1,249 @@
-r"""Measure how closely nano-sglang reproduces SGLang, and keep the README table current.
+"""Compare a configured checkpoint on one or more conversations.
 
-    python tests/parity.py run                # Every model in MODELS; rewrites the tables.
-    python tests/parity.py run qwen3-0.6b     # One model.
-    python tests/parity.py table              # Rewrite the tables only; needs no GPU.
-    python tests/parity.py compare docs/parity/qwen3-0.6b/sglang.json \
-        docs/parity/qwen3-0.6b/nanosgl.json
+Default: greedy Transformers vs stock nanosgl. Use --serving for experimental batched Qwen3.8 decode.
+Use --temperature 1 for one draw per seed. See tests/README.md for report files.
 
-To add a model, add an entry to MODELS and run it. Commit its reports and the tables.
-
-SGLang needs its own environment. Without it, `run` reuses the committed reference:
-
-    uv venv .parity/sglang --python 3.12
-    uv pip install --python .parity/sglang/bin/python 'sglang==0.5.23' \
-        --prerelease=allow --torch-backend cu130
-
-The reference tokenizes the prompts and generates 32 greedy tokens for each. Its request
-returns a log-probability for every prompt token after the first and for every generated
-token, and its five likeliest tokens at the last 288 of those positions. Prefill computes
-the prompt's scores and the first generated token's; each later token takes a decode
-step. The reference then generates once more with stop tokens active.
-
-Nano-sglang receives the same prompt IDs and the reference's 32 tokens. It scores the
-prompt in prefill and is forced through the reference's tokens one decode step at a
-time, so prefill is compared with prefill and decode with decode, and a rounding-induced
-argmax change cannot shorten the comparison. Its own greedy
-output is recorded separately. Last, it is given the reference's free run and must
-end it where the reference did: it may stop at no earlier token, and must treat the
-final token as the reference did, as a stop token or as an ordinary one.
-Prefix caching stays off so that every prompt position is computed; tests/smoke.py
-checks cache reuse.
-
-Keep imports independent of nanosgl so this script also runs in the reference venv.
+python tests/parity.py
+python tests/parity.py example list
+python tests/parity.py example candy --libraries transformers
+python tests/parity.py example candy --libraries nanosgl --reuse transformers
+python tests/parity.py --temperature 1 --seeds 42 123 456 789 1024
 """
 
-from __future__ import annotations
-
 import argparse
-import importlib.metadata
 import json
-import math
-import os
-import queue
-import signal
-import statistics
-import subprocess
 import sys
-import time
+from itertools import product
+from multiprocessing import get_context
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[1]
-REPORTS = ROOT / "docs/parity"
-CHAT = [
-    "What is 2+2? Answer briefly.",
-    "Explain KV caching in one sentence.",
-    "Write a haiku about GPUs.",
-    "List the planets of the solar system in order.",
-]
-RAW = ["The capital of France is", "def fibonacci(n):\n    if n < 2:\n        return n\n"]
-MAX_NEW_TOKENS = 32
-STOP_BUDGET = 512  # Tokens the reference may generate while it looks for a stop token.
-TOP_K = 5
-TOP_WINDOW = 288  # Top-5 is kept for a sequence's last 288 positions: prompt tail + 32 new.
-CERTAIN_LOGPROB = -0.05
-LIKELY = math.log(0.01)  # Top-5 differences skip tokens under 1% of the top token's chance.
-FORMAT_VERSION = 3
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-# 128-token prefill chunks, every decode batch padded into a captured graph, overlap.
-CHUNKED = {
-    "num_page_override": 8192,
-    "max_seq_len_override": 8192,
-    "max_extend_tokens": 128,
-    "cuda_graph_bs": [4, 8],
-    "overlap": True,
-}
-# Report directory -> checkpoint, limits, extra configurations, and deliberate faults.
-MODELS = {
-    "qwen3-0.6b": {
-        "model": "Qwen/Qwen3-0.6B",
-        "limits": "dense",
-        "variants": {"graphs": CHUNKED, "tp2": {**CHUNKED, "tp": 2}, "pp2": {**CHUNKED, "pp": 2}},
-        "faults": ["decode-rope-shift"],
-    },
-    "qwen2.5-0.5b": {"model": "unsloth/Qwen2.5-0.5B", "limits": "dense"},
-    "llama-3.2-1b": {"model": "NousResearch/Llama-3.2-1B", "limits": "dense"},
-    "qwen3-30b-a3b": {
-        "model": "Qwen/Qwen3-30B-A3B",
-        "limits": "moe",
-        "variants": {"tp2": {"tp": 2}, "pp2": {"pp": 2}},
-        "faults": ["no-topk-renorm"],
-    },
-    # Random weights from tests/make_tiny_checkpoints.py, against Transformers: code paths
-    # that no small trained checkpoint has.
-    "tiny-moe": {"model": ".parity/tiny/moe", "reference": "hf", "limits": "dense"},
-    "tiny-moe-norm": {
-        "model": ".parity/tiny/moe_norm",
-        "reference": "hf",
-        "limits": "dense",
-        "variants": {"tp2": {"tp": 2}, "pp2": {"pp": 2}},  # Experts on two ranks, on any GPU.
-    },
-    "tiny-mistral": {"model": ".parity/tiny/mistral", "reference": "hf", "limits": "dense"},
-    "tiny-yarn": {
-        "model": ".parity/tiny/yarn",
-        "reference": "hf",
-        "dtype": "float16",
-        "limits": "dense",
-    },
-}
-# A report passes when no metric exceeds its limit. docs/parity/README.md shows how
-# far healthy and deliberately broken runs sit from each one.
-DENSE = {
-    "median": 0.06,
-    "max": 0.75,
-    "decode_max": 0.2,
-    "flip_max": 0.5,
-    "kl_mean": 1e-3,
-    "kl_max": 0.05,
-    "prompt_id_mismatches": 0,
-    "stop_mismatches": 0,
-}
-# One rounding difference in a router can change a token's experts, and with them its
-# score by whole nats: a trained MoE has wider tails without any bug.
-MOE = {**DENSE, "max": 5.0, "decode_max": 0.6, "flip_max": 1.0, "kl_mean": 5e-3, "kl_max": 0.5}
-LIMITS = {"dense": DENSE, "moe": MOE}
-COLUMNS = [
-    "Prompt IDs equal",
-    "Log-prob error: median / max / decode max",
-    "Same top token",
-    "Top-5 log-prob difference: mean / max",
-    "KL: mean / max",
-    "Greedy identical",
-    "Stops agree",
-]
+from tests.replay.inputs import EXAMPLES, MODEL, MODELS, prepare_generation_request, trace_path
+from tests.replay.runner import run_nanosgl, run_transformers
+from tests.replay.scores import write_parity_report, write_reasoning_report
+from tests.replay.sglang import run_sglang, write_sglang_report
+
+LIBRARIES = ("transformers", "nanosgl", "sglang")
+DEFAULT_SEEDS = [42, 123, 456, 789, 1024]
 
 
-def long_text() -> str:
-    """220 numbered facts, then a question whose answer is near the start."""
-    # Low RoPE frequencies need long-range evidence; short prompts hide base errors.
-    facts = " ".join(f"Item {i} has code {i * 7919 % 10007}." for i in range(220))
-    return f"{facts} Question: what code does item 5 have? Answer: Item 5 has code"
-
-
-def prompt_texts(tokenizer) -> list[str | list[dict]]:
-    """Raw strings, and one-message chats if the tokenizer has a chat template."""
-    chats = [[{"role": "user", "content": text}] for text in CHAT]
-    return [*RAW, long_text(), *(chats if tokenizer.chat_template else [])]
-
-
-def tokenize(tokenizer, prompt) -> list[int]:
-    """Token IDs of a raw string, or of a chat rendered through the tokenizer's template."""
-    if isinstance(prompt, str):
-        return tokenizer.encode(prompt)
-    # Transformers 5 returns a dictionary unless told otherwise.
-    return tokenizer.apply_chat_template(
-        prompt, tokenize=True, add_generation_prompt=True, return_dict=False
-    )
-
-
-def dump_hf(model_path, dtype) -> dict:
-    """Record a reference report with Transformers, as for the tiny random checkpoints.
-
-    Every step recomputes the whole sequence, so no KV cache is involved.
-    """
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    model = AutoModelForCausalLM.from_pretrained(model_path, dtype=getattr(torch, dtype))
-    model = model.cuda().eval()
-    stop_ids = model.generation_config.eos_token_id
-    stop_ids = stop_ids if isinstance(stop_ids, list) else [stop_ids]
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
-    report = {key: [] for key in ("greedy", "logprobs", "top_ids", "top_logprobs")}
-    report.update(natural=[], finish=[])
-    report["tokenized"] = [tokenize(tokenizer, prompt) for prompt in prompt_texts(tokenizer)]
-    with torch.inference_mode():
-        for prompt in report["tokenized"]:
-            ids = torch.tensor([prompt], device="cuda")
-            for _ in range(MAX_NEW_TOKENS):  # No KV cache: each step recomputes everything.
-                ids = torch.cat([ids, model(ids).logits[:, -1:].argmax(-1)], dim=1)
-            report["greedy"].append(ids[0, len(prompt) :].tolist())
-            # Input excludes the last target, so every continuation ID is scored.
-            logprobs = model(ids[:, :-1]).logits[0].float().log_softmax(-1)  # [P+31, V]
-            report["logprobs"].append(logprobs.gather(1, ids[0, 1:, None])[:, 0].tolist())
-            values, tokens = logprobs[-TOP_WINDOW:].topk(TOP_K)
-            report["top_ids"].append(tokens.tolist())
-            report["top_logprobs"].append(values.tolist())
-            natural = model.generate(
-                ids[:, : len(prompt)], max_new_tokens=STOP_BUDGET, do_sample=False
-            )[0, len(prompt) :].tolist()
-            report["natural"].append(natural)
-            stopped = natural[-1] in stop_ids
-            report["finish"].append(["stop" if stopped else "length", len(natural) - stopped])
-    return report
-
-
-def dump_sglang(model_path, dtype) -> dict:
-    """Record a reference report with SGLang: one scored request per prompt, then a free run."""
-    import sglang
-
-    engine = sglang.Engine(
-        model_path=model_path,
-        dtype=dtype,
-        mem_fraction_static=0.85,  # Engines run one at a time; 30B MoE needs ~61 GB.
-        disable_cuda_graph=True,
-        disable_radix_cache=True,
-        disable_overlap_schedule=True,
-        random_seed=0,
-        log_level="error",
-    )
-    report = {key: [] for key in ("greedy", "logprobs", "top_ids", "top_logprobs")}
-    report.update(natural=[], finish=[])
-    try:
-        tokenizer = engine.tokenizer_manager.tokenizer
-        report["tokenized"] = [tokenize(tokenizer, prompt) for prompt in prompt_texts(tokenizer)]
-        greedy = {"temperature": 0, "max_new_tokens": MAX_NEW_TOKENS, "ignore_eos": True}
-        for prompt in report["tokenized"]:
-            # One request: prefill scores the prompt tokens, decode scores each new token.
-            result = engine.generate(
-                input_ids=prompt,
-                sampling_params=greedy,
-                return_logprob=True,
-                logprob_start_len=0,
-                top_logprobs_num=TOP_K,
-            )
-            meta = result["meta_info"]
-            report["greedy"].append(result["output_ids"])
-            scores = meta["input_token_logprobs"][1:] + meta["output_token_logprobs"]
-            report["logprobs"].append([logprob for logprob, _, _ in scores])
-            tops = (meta["input_top_logprobs"][1:] + meta["output_top_logprobs"])[-TOP_WINDOW:]
-            report["top_ids"].append([[token for _, token, _ in row] for row in tops])
-            report["top_logprobs"].append([[logprob for logprob, _, _ in row] for row in tops])
-            result = engine.generate(
-                input_ids=prompt,
-                sampling_params={"temperature": 0, "max_new_tokens": STOP_BUDGET},
-            )
-            natural = result["output_ids"]  # Ends with the stop token, if one was hit.
-            stopped = result["meta_info"]["finish_reason"]["type"] == "stop"
-            report["natural"].append(natural)
-            report["finish"].append(["stop" if stopped else "length", len(natural) - stopped])
-    finally:
-        engine.shutdown()
-    return report
-
-
-def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
-    """Record nano-sglang's report on the reference's prompt IDs and forced tokens.
-
-    Three taps are placed on the engine and removed afterwards: forward_batch notes the
-    current batch, a hook scores the prompt positions, and sample scores the logits
-    and returns the forced token. ``fault`` plants a known bug.
-    """
-    import nanosgl.engine as engine
-    import torch
-    from nanosgl.core import SamplingParams
-    from nanosgl.llm import LLM
-    from nanosgl.server import tokenize as server_tokenize
-
-    options = {
-        "num_page_override": 32768,
-        "max_running_req": 8,
-        "max_seq_len_override": 8192,
-        "cuda_graph_bs": [],
-        "overlap": False,
-        "cache_type": "naive",
-    }
-    options.update(settings)
-    if options["cache_type"] != "naive":
-        raise ValueError("Parity needs cache_type='naive' to score every prompt position")
-    prompts = reference["prompts"]
-    report = {key: [] for key in ("logprobs", "top_ids", "top_logprobs", "finish")}
-    scores, tops = [], []  # One sequence at a time: forced-token scores and top-5 rows.
-    current = prompt = forced = None  # forced is None while the engine samples freely.
-    original_forward, original_sample = engine.Engine.forward_batch, engine.sample
-
-    def forward_batch(self, batch, args):
-        """Note the batch that is about to run, and plant the RoPE fault if asked."""
-        nonlocal current
-        current = batch  # Also runs for decode graphs, outside the captured forward.
-        if fault == "decode-rope-shift" and not batch.is_prefill:
-            batch.positions = batch.positions + 1  # RoPE rotates each new token too far.
-        return original_forward(self, batch, args)
-
-    def keep(logprobs, targets):  # logprobs: [N, V]. targets: [N] token IDs.
-        """Record each target's score, and each row's top five."""
-        scores.extend(logprobs.gather(1, targets[:, None])[:, 0].tolist())
-        values, tokens = logprobs.topk(TOP_K)
-        tops.extend(zip(tokens.tolist(), values.tolist()))
-
-    def score_prefill(_module, inputs, hidden):
-        """Forward hook: score the prompt tokens that a prefill chunk's hidden states predict."""
-        batch = inputs[0]
-        if forced is None or hidden is None or not batch.is_prefill:
-            return
-        request = batch.reqs[0]  # Scoring sends one prompt at a time.
-        end = min(request.scheduled_len, len(prompt) - 1)
-        count = end - request.cached_len
-        if count > 0:
-            # The engine projects only the last row. Project the others here, and stay
-            # on the GPU: a [prompt_len, vocab] matrix is too large to copy.
-            targets = torch.tensor(prompt[request.cached_len + 1 : end + 1], device=hidden.device)
-            keep(model.lm_head(hidden[:count]).float().log_softmax(-1), targets)
-
-    def sample(logits, args):  # logits: [1, V] while scoring, which sends one request.
-        """While scoring, record the logits' scores and return the forced token, not a sample."""
-        if forced is None or current.reqs[0].is_prefill_chunk:
-            return original_sample(logits, args)  # The scheduler discards a chunk's token.
-        token = forced[len(scores) - (len(prompt) - 1)]  # Prompt scores come first.
-        keep(logits.float().log_softmax(-1), torch.tensor([token], device=logits.device))
-        return logits.new_full((1,), token, dtype=torch.int32)
-
-    with LLM(model_path, dtype=getattr(torch, dtype), **options) as llm:
-        model = llm.scheduler.engine.model
-        world = llm.scheduler.engine.config.world
-        if fault == "no-topk-renorm":
-            for module in model.modules():
-                if hasattr(module, "renormalize"):
-                    module.renormalize = False  # Expert weights no longer sum to one.
-        tokenizer = llm.tokenizer
-        report["tokenized"] = [server_tokenize(tokenizer, p) for p in prompt_texts(tokenizer)]
-        hook = model.model.register_forward_hook(score_prefill)
-        engine.Engine.forward_batch, engine.sample = forward_batch, sample
-        try:
-            params = SamplingParams(temperature=0, max_tokens=MAX_NEW_TOKENS, ignore_eos=True)
-            report["greedy"] = [result["token_ids"] for result in llm.generate(prompts, params)]
-            if any(len(ids) != MAX_NEW_TOKENS for ids in report["greedy"]):
-                raise ValueError("Generation was clipped: increase the context limit or KV pool")
-            given = zip(prompts, reference["continuations"], reference["natural"], strict=True)
-            for prompt, forced, natural in given:
-                scores.clear(), tops.clear()
-                llm.generate([prompt], SamplingParams(max_tokens=len(forced), ignore_eos=True))
-                complete = len(scores) == len(prompt) - 1 + len(forced)
-                if world.rank == world.size - 1 and not complete:  # Only the last rank samples.
-                    raise ValueError("Incomplete scoring: check the context limit and KV pool")
-                report["logprobs"].append(list(scores))
-                report["top_ids"].append([tokens for tokens, _ in tops[-TOP_WINDOW:]])
-                report["top_logprobs"].append([values for _, values in tops[-TOP_WINDOW:]])
-                # The reference's free run: prefill all but its last token, then emit that
-                # token with stop tokens active. A token that stops is not returned. An
-                # earlier token that stops only us ends the run there: a different row.
-                stops = llm.scheduler.eos_token_ids
-                end = next((i for i, t in enumerate(natural) if t in stops), len(natural) - 1)
-                prompt, forced = prompt + natural[:end], natural[end : end + 1]
-                scores.clear(), tops.clear()
-                kept = len(llm.generate([prompt], SamplingParams(max_tokens=1))[0]["token_ids"])
-                report["finish"].append(["length" if kept else "stop", end + kept])
-            forced = None
-        finally:
-            engine.Engine.forward_batch, engine.sample = original_forward, original_sample
-            hook.remove()
-    return report
-
-
-def _nanosgl_rank(rank, size, kind, results, model_path, dtype, reference, settings):
-    """One rank's process of a TP or PP run. Only the sampling rank sends its report."""
-    from nanosgl.distributed import DistributedInfo
-
-    info = {f"{kind}_info": DistributedInfo(rank, size)}
-    report = dump_nanosgl(model_path, dtype, reference, **info, **settings)
-    if rank == size - 1:  # The sampling rank; see Engine.forward_batch.
-        results.put(report)
-
-
-def dump_nanosgl_ranks(model_path, dtype, reference, kind, size, **settings) -> dict:
-    """Run dump_nanosgl as ``size`` TP or PP rank processes; return the last rank's report.
-
-    A rank that fails, or 15 minutes without a report, raises. No worker is left running.
-    """
-    import multiprocessing as mp
-
-    context = mp.get_context("spawn")
-    results, workers = context.Queue(), []
-    try:
-        for rank in range(size):
-            args = (rank, size, kind, results, model_path, dtype, reference, settings)
-            worker = context.Process(target=_nanosgl_rank, args=args)
-            worker.start()
-            workers.append(worker)
-        deadline = time.monotonic() + 900
-        while True:
-            try:
-                report = results.get(timeout=1)
-                break
-            except queue.Empty:
-                if any(worker.exitcode not in (None, 0) for worker in workers):
-                    raise RuntimeError("A parity worker failed; see its traceback above")
-                if all(worker.exitcode is not None for worker in workers):
-                    # Queue's feeder can finish just after the timed get. Exited
-                    # producers have flushed it, so check once more before failing.
-                    try:
-                        report = results.get(timeout=1)
-                        break
-                    except queue.Empty:
-                        raise RuntimeError("All parity workers exited without a report") from None
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Parity workers did not finish within 15 minutes")
-        for worker in workers:
-            worker.join(timeout=10)
-            if worker.exitcode != 0:
-                raise RuntimeError("A parity worker failed or did not shut down")
-        return report
-    finally:
-        for worker in workers:
-            if worker.is_alive():
-                try:
-                    os.kill(worker.pid, signal.SIGINT)
-                except ProcessLookupError:
-                    pass
-        for worker in workers:
-            worker.join(timeout=5)
-            if worker.is_alive():
-                worker.kill()
-                worker.join()
-        results.close()
-        results.join_thread()
-
-
-def validate_report(report: dict) -> None:
-    """Raise ValueError unless the report is complete, well formed, and consistent with itself."""
-    if not isinstance(report, dict) or report.get("format_version") != FORMAT_VERSION:
-        raise ValueError("Unsupported report format: record it again with this tool")
-    if report.get("dtype") not in ("bfloat16", "float16") or not report.get("model"):
-        raise ValueError("Report must identify its model and dtype")
-    prompts = report["prompts"]
-    rows = ("tokenized", "continuations", "greedy", "logprobs", "top_ids", "top_logprobs")
-    if not prompts or not all(len(report[key]) == len(prompts) for key in (*rows, "finish")):
-        raise ValueError("Report must have one row per prompt in: finish, " + ", ".join(rows))
-    for i, prompt in enumerate(prompts):
-        forced, scores = report["continuations"][i], report["logprobs"][i]
-        reason, count = report["finish"][i]
-        if reason not in ("stop", "length") or type(count) is not int or count < 0:
-            raise ValueError("A finish row is ['stop' or 'length', token count]")
-        for ids in (prompt, forced, report["greedy"][i]):
-            if not ids or any(type(token) is not int or token < 0 for token in ids):
-                raise ValueError("Token sequences must contain nonnegative integer IDs")
-        if len(scores) != len(prompt) - 1 + len(forced):
-            raise ValueError(
-                "Missing scores: every prompt target and continuation token must be scored"
-            )
-        top_ids, top_logprobs = report["top_ids"][i], report["top_logprobs"][i]
-        if not len(top_ids) == len(top_logprobs) == min(len(scores), TOP_WINDOW):
-            raise ValueError("Missing top-5 rows for the last positions of a sequence")
-        if any(len(set(row)) != TOP_K for row in top_ids) or any(
-            len(row) != TOP_K for row in top_logprobs
-        ):
-            raise ValueError(f"Every top-5 row needs {TOP_K} different tokens and their scores")
-        if any(not math.isfinite(x) or x > 1e-5 for x in scores + sum(top_logprobs, [])):
-            raise ValueError("Logprobs must be finite and nonpositive")
-        if any(row != sorted(row, reverse=True) for row in top_logprobs):
-            raise ValueError("Top-5 rows must list the likeliest token first")
-        # A forced token's score must fit its position's top-5 row. Rows that are
-        # shifted by one position fail here, before they can distort a comparison.
-        targets = (prompt + forced)[-len(top_ids) :]
-        for target, score, ids, values in zip(
-            targets, scores[-len(top_ids) :], top_ids, top_logprobs, strict=True
-        ):
-            listed = dict(zip(ids, values)).get(target)
-            off = score - min(values) if listed is None else abs(score - listed)
-            if off > 2e-5:  # Unlisted tokens score at or below the fifth; listed ones match.
-                raise ValueError("Top-5 rows do not line up with the forced-token scores")
-
-
-def logprob_errors(report: dict, reference: dict) -> tuple[list[float], list[float], list[float]]:
-    """Errors at all positions, at uncertain positions, and at decode positions."""
-    validate_report(reference)
-    validate_report(report)
-    for key in ("model", "model_commit", "dtype", "prompts", "continuations"):
-        if report.get(key) != reference.get(key):
-            raise ValueError(
-                f"Different {key}: reports must score the same checkpoint, dtype, and IDs"
-            )
-    errors, uncertain, decode = [], [], []
-    rows = zip(report["logprobs"], reference["logprobs"], reference["continuations"], strict=True)
-    for ours, theirs, forced in rows:
-        # The final prefill position scores forced[0]; each later token needs a decode step.
-        first_decode = len(ours) - len(forced) + 1
-        for position, (a, b) in enumerate(zip(ours, theirs, strict=True)):
-            error = abs(a - b)
-            errors.append(error)
-            if position >= first_decode:
-                decode.append(error)
-            # Keep asymmetric confidence errors. NaNs have already failed validation.
-            if min(a, b) < CERTAIN_LOGPROB:
-                uncertain.append(error)
-    return errors, uncertain, decode
-
-
-def kl_lower_bound(theirs: dict[int, float], ours: dict[int, float]) -> float:
-    """A lower bound on KL(reference || ours) from two top-five rows, at one position.
-
-    Merging tokens into one outcome can only lower a KL. Keep each token that both rows
-    list, and merge the others into two outcomes: the tokens that only the reference
-    lists, and everything else. Ours gives the first outcome some chance x that no row
-    records. A token outside its five is no likelier than the fifth, and x is part of
-    what ours has left outside its five. Those two facts cap x. The KL is smallest when
-    ours splits its chance between the two outcomes as the reference does, or as near
-    to that as the cap allows. The same holds with the roles swapped, for the tokens
-    that only ours lists. Both results are lower bounds, so return the larger.
-    """
-
-    def part(p: float, q: float) -> float:  # One outcome's share of a KL. 0 log 0 = 0.
-        """p * log(p / q), with q kept above zero."""
-        return p * math.log(p / max(q, 1e-300)) if p > 0 else 0.0
-
-    p, q = ({token: math.exp(value) for token, value in row.items()} for row in (theirs, ours))
-    shared = p.keys() & q.keys()
-    known = sum(p[token] * (theirs[token] - ours[token]) for token in shared)
-    alone = TOP_K - len(shared)  # How many tokens each row lists alone.
-    p_alone, q_alone = (sum(row[token] for token in row.keys() - shared) for row in (p, q))
-    # What each engine has left outside its five. Reports keep five decimals, so a sum
-    # of probabilities is known to about 1e-5: allow for that much more.
-    p_out, q_out = (max(1 - sum(row.values()), 0.0) + 1e-5 for row in (p, q))
-    p_rest, q_rest = p_alone + p_out, q_alone + q_out  # Not on a shared token.
-    x = min(alone * min(q.values()), q_out, q_rest * p_alone / p_rest)
-    y = min(alone * min(p.values()), p_out, p_rest * q_alone / q_rest)  # The roles swapped.
-    return max(
-        known + part(p_alone, x) + part(p_out, q_rest - x),
-        known + part(y, q_alone) + part(p_rest - y, q_out),
-        0.0,
-    )
-
-
-def metrics(report: dict, reference: dict) -> dict:
-    """Every number of the parity table, for one report against its reference."""
-    errors, uncertain, decode = logprob_errors(report, reference)
-    same, flips, differences, divergences = 0, [0.0], [], []
-    rows = zip(
-        *(sum(r[key], []) for r in (report, reference) for key in ("top_ids", "top_logprobs")),
-        strict=True,
-    )
-    for our_ids, our_values, their_ids, their_values in rows:
-        ours, theirs = dict(zip(our_ids, our_values)), dict(zip(their_ids, their_values))
-        shared = ours.keys() & theirs.keys()
-        differences += [
-            abs(ours[token] - theirs[token])
-            for token in shared  # Far-tail tokens differ by whole nats and matter to nobody.
-            if max(ours[token] - our_values[0], theirs[token] - their_values[0]) >= LIKELY
-        ]
-        if our_ids[0] == their_ids[0]:
-            same += 1
-        else:
-            # How far the engines disagree about these two tokens: each one's preference
-            # for its own choice. A token outside a top five scores at most the fifth
-            # value there, so the flip is then at least this large.
-            flips.append(
-                ours[our_ids[0]]
-                - ours.get(their_ids[0], our_values[-1])
-                + theirs[their_ids[0]]
-                - theirs.get(our_ids[0], their_values[-1])
-            )
-        divergences.append(kl_lower_bound(theirs, ours))
-    greedy = list(zip(report["greedy"], reference["greedy"], strict=True))
-    stops = list(zip(report["finish"], reference["finish"], strict=True))
-    tokenized = zip(report["tokenized"], reference["prompts"], strict=True)
-    return {
-        "prompts": len(greedy),
-        "median": statistics.median(uncertain) if uncertain else 0.0,
-        "max": max(errors),
-        "decode_max": max(decode, default=0.0),
-        "same_top": same / len(divergences),
-        "flip_max": max(flips),
-        "top5_mean": statistics.fmean(differences) if differences else math.inf,
-        "top5_max": max(differences, default=math.inf),
-        "kl_mean": statistics.fmean(divergences),
-        "kl_max": max(divergences),
-        "prompt_id_mismatches": sum(a != b for a, b in tokenized),
-        "greedy_identical": sum(a == b for a, b in greedy),
-        "stop_mismatches": sum(a != b for a, b in stops),
-        "stops_by_token": sum(theirs[0] == "stop" for _, theirs in stops),
-    }
-
-
-def verdict(report: dict, reference: dict, limits: str) -> tuple[dict, list[str]]:
-    """The metrics, and the names of those beyond their limit."""
-    measured = metrics(report, reference)
-    return measured, [name for name, limit in LIMITS[limits].items() if measured[name] > limit]
-
-
-def cells(m: dict) -> list[str]:
-    """One table cell per entry of COLUMNS."""
-    n = m["prompts"]
-    return [
-        f"{n - m['prompt_id_mismatches']}/{n}",
-        f"{m['median']:.3f} / {m['max']:.3f} / {m['decode_max']:.3f}",
-        f"{m['same_top']:.1%} (largest flip {m['flip_max']:.3f})",
-        f"{m['top5_mean']:.3f} / {m['top5_max']:.3f}",
-        f"{m['kl_mean']:.1e} / {m['kl_max']:.1e}",
-        f"{m['greedy_identical']}/{n}",
-        f"{n - m['stop_mismatches']}/{n} ({m['stops_by_token']} at a stop token)",
-    ]
-
-
-def compare(paths: list[str], limits: str = "dense") -> int:
-    """Print a verdict for each candidate against the first report. Return 1 if any fails."""
-    if len(paths) < 2:
-        raise ValueError("Provide a reference report and at least one candidate")
-    reference = json.loads(Path(paths[0]).read_text())
-    print(f"reference: {paths[0]}, {limits} limits")
-    failed = False
-    for path in paths[1:]:
-        try:
-            measured, beyond = verdict(json.loads(Path(path).read_text()), reference, limits)
-            labelled = "; ".join(f"{a}: {b}" for a, b in zip(COLUMNS, cells(measured)))
-            print(f"{path}: {'FAIL on ' + ', '.join(beyond) if beyond else 'PASS'}\n  {labelled}")
-            failed |= bool(beyond)
-        except (OSError, KeyError, TypeError, ValueError) as error:
-            print(f"{path}: FAIL {error}")
-            failed = True
-    return int(failed)
-
-
-def candidates(spec: dict) -> dict[str, list[str]]:
-    """A model's reports besides the reference: file name -> extra `dump` arguments."""
-    variants = spec.get("variants", {}).items()
-    return {
-        "nanosgl": [],
-        **{f"nanosgl-{label}": ["--options", json.dumps(options)] for label, options in variants},
-        **{f"broken-{fault}": ["--fault", fault] for fault in spec.get("faults", [])},
-    }
-
-
-def tables() -> tuple[str, str, bool]:
-    """README's block, docs/parity/README.md's block, and whether all is as expected."""
-    head = " | ".join(COLUMNS) + " | Result |\n" + "|---" * (len(COLUMNS) + 2) + "|"
-    summary, details, setups, ok = [f"| Model | {head}"], [f"| Report | {head}"], set(), True
-    for name, spec in MODELS.items():
-        rows, passed, caught, faults = [], 0, 0, len(spec.get("faults", []))
-        try:
-            path = REPORTS / name / f"{spec.get('reference', 'sglang')}.json"
-            reference = json.loads(path.read_text())
-            validate_report(reference)  # Here, so that the error names this file.
-            for stem in candidates(spec):
-                path = REPORTS / name / f"{stem}.json"
-                measured, beyond = verdict(json.loads(path.read_text()), reference, spec["limits"])
-                rows.append(" | ".join(cells(measured)))
-                if stem.startswith("broken"):  # A deliberate fault must be caught.
-                    result = f"FAIL, as intended ({', '.join(beyond)})" if beyond else "NOT CAUGHT"
-                    caught += bool(beyond)
-                else:
-                    result = f"FAIL ({', '.join(beyond)})" if beyond else "PASS"
-                    passed += not beyond
-                details.append(f"| `{name}/{stem}.json` | {rows[-1]} | {result} |")
-        except (OSError, KeyError, TypeError, ValueError) as error:
-            raise ValueError(f"{path}: {error!r}. To record it: parity.py run {name}") from None
-        healthy = len(rows) - faults
-        good = passed == healthy and caught == faults
-        ok &= good
-        if reference["engine"] == "sglang":  # rows[0] is the default configuration.
-            result = f"{'PASS' if good else 'FAIL'}: {passed} of {healthy} runs"
-            result += f", {caught} of {faults} faults caught" if faults else ""
-            summary.append(f"| {spec['model']} | {rows[0]} | {result} |")
-            version = reference["packages"]["sglang"]
-            setups.add(f"SGLang {version}, {reference['dtype']}, {reference['gpu']}")
-    summary.append(f"\nMeasured against {'; '.join(sorted(setups))}.")
-    for kind, limits in LIMITS.items():
-        details.append(f"\nLimits, {kind}: " + ", ".join(f"`{k}` ≤ {v}" for k, v in limits.items()))
-    return "\n".join(summary), "\n".join(details), ok
-
-
-def write_tables() -> int:
-    """Rewrite the block between the parity markers of both READMEs. Return 0 if all is well."""
-    summary, details, ok = tables()
-    for path, body in ((ROOT / "README.md", summary), (REPORTS / "README.md", details)):
-        head, start, rest = path.read_text().partition("<!-- parity:start -->\n")
-        _, end, tail = rest.partition("<!-- parity:end -->")
-        if not start or not end:
-            raise ValueError(f"{path} needs <!-- parity:start --> and <!-- parity:end --> lines")
-        path.write_text(f"{head}{start}{body}\n{end}{tail}")
-    print(details)
-    return int(not ok)
-
-
-def run(names: list[str]) -> int:
-    """Record every report of the named models (default: all), then rewrite the tables."""
-    if unknown := set(names) - set(MODELS):
-        raise ValueError(f"Not in MODELS: {', '.join(sorted(unknown))}")
-    os.chdir(ROOT)  # Local checkpoints are named relative to the repository.
-    for name in names or MODELS:
-        spec = MODELS[name]
-        engine = spec.get("reference", "sglang")
-        folder = REPORTS / name
-        folder.mkdir(parents=True, exist_ok=True)
-        reference = folder / f"{engine}.json"
-        script = Path(__file__).resolve()
-        dump = [script, "dump", "--model", spec["model"]]
-        if engine == "hf" and not Path(spec["model"]).is_dir():
-            tiny = script.with_name("make_tiny_checkpoints.py")
-            subprocess.run([sys.executable, tiny, Path(spec["model"]).parent], check=True)
-        python = ROOT / ".parity/sglang/bin/python" if engine == "sglang" else sys.executable
-        if Path(python).exists():
-            command = [python, *dump, "--engine", engine, "--out", reference]
-            command += ["--dtype", spec.get("dtype", "bfloat16")]
-            if reference.exists():  # Keep the checkpoint revision the last run recorded.
-                revision = json.loads(reference.read_text()).get("model_commit")
-                command += ["--revision", revision] if revision else []
-            # Skip an optional JIT step that needs a newer nvcc than CUDA 12.8 has.
-            environment = {**os.environ, "SGLANG_ENABLE_JIT_DEEPGEMM": "0"}
-            subprocess.run(command, check=True, env=environment)
-        elif not reference.exists():
-            raise SystemExit(f"{name}: install SGLang to record its reference; see --help")
-        else:
-            print(f"{name}: no SGLang environment, so {reference} is reused")
-        nanosgl = [sys.executable, *dump, "--engine", "nanosgl", "--reference", reference]
-        for stem, arguments in candidates(spec).items():
-            subprocess.run([*nanosgl, *arguments, "--out", folder / f"{stem}.json"], check=True)
-    return write_tables()
-
-
-def dump(args) -> None:
-    """Record one report file: pin the checkpoint, run the chosen engine, validate, and write."""
-    import torch
-    from huggingface_hub import snapshot_download
-
-    reference = json.loads(Path(args.reference).read_text()) if args.reference else None
-    if (args.engine == "nanosgl") != bool(args.reference):
-        raise ValueError("nanosgl needs --reference; hf and sglang record one")
-    if args.reference:
-        validate_report(reference)
-        if args.model != reference["model"] or "natural" not in reference:
-            raise ValueError("--reference must be an hf or sglang report of the same --model")
-    elif args.fault or args.options != "{}":
-        raise ValueError("--options and --fault configure nanosgl only")
-    dtype = reference["dtype"] if reference else args.dtype
-    pinned = reference["model_commit"] if reference else args.revision
-    model_path, revision = args.model, None  # A local directory has no revision to record.
-    if not Path(model_path).is_dir():
-        # Freeze weights, config, and tokenizer together, even if the Hub name moves.
-        model_path = snapshot_download(
-            args.model,
-            revision=pinned,
-            allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.model", "*.txt", "*.tiktoken"],
-        )
-        # The Hub returns snapshots/<commit>: record the files that were actually used.
-        revision = Path(model_path).name
-    if reference and revision != pinned:
-        raise ValueError("The checkpoint is not the revision that the reference scored")
-    options = json.loads(args.options)
-    if args.engine == "nanosgl":
-        settings = {**options, "fault": args.fault}
-        if "pp" in settings and "tp" in settings:
-            raise ValueError("Choose TP or PP, not both")
-        kind = "pp" if "pp" in settings else "tp"
-        size = settings.pop(kind, 1)
-        if type(size) is not int or size < 1:
-            raise ValueError("Parallel size must be a positive integer")
-        measured = (
-            dump_nanosgl_ranks(model_path, dtype, reference, kind, size, **settings)
-            if size > 1
-            else dump_nanosgl(model_path, dtype, reference, **settings)
-        )
-        measured.update(prompts=reference["prompts"], continuations=reference["continuations"])
-    else:
-        measured = {"hf": dump_hf, "sglang": dump_sglang}[args.engine](model_path, dtype)
-        measured.update(prompts=measured["tokenized"], continuations=measured["greedy"])
-    packages = {}
-    for name in ("torch", "transformers", "flashinfer-python", "sglang"):
-        try:
-            packages[name] = importlib.metadata.version(name)
-        except importlib.metadata.PackageNotFoundError:
-            pass
-    report = {
-        "format_version": FORMAT_VERSION,
-        "engine": args.engine,
-        "model": args.model,
-        "model_commit": revision,
-        "dtype": dtype,
-        "gpu": torch.cuda.get_device_name(0),  # The first device that the engine sees.
-        "packages": packages,
-        "options": options,
-        "fault": args.fault,
-        **measured,
-    }
-    for key in ("logprobs", "top_logprobs"):  # Five decimals keep the files small.
-        text = json.dumps(report[key], allow_nan=False)
-        report[key] = json.loads(text, parse_float=lambda number: round(float(number), 5))
-    validate_report(report)
-    Path(args.out).write_text(json.dumps(report, allow_nan=False) + "\n")
-    print(f"{args.engine}: wrote {args.out}")
-
-
-def main() -> int:
-    """Parse the command line and run one command. The return value is the exit status."""
+def parse_arguments(argv):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    commands = parser.add_subparsers(dest="command", required=True)
-    runner = commands.add_parser("run", help="Record reports for models in MODELS")
-    runner.add_argument("names", nargs="*", help=f"Default: all of {', '.join(MODELS)}")
-    commands.add_parser("table", help="Rewrite the README tables from the reports")
-    comparer = commands.add_parser("compare", help="Check reports against a reference")
-    comparer.add_argument("reports", nargs="+", help="The reference, then candidates")
-    comparer.add_argument("--limits", choices=list(LIMITS), default="dense")
-    dumper = commands.add_parser("dump", help="Record one report; `run` calls this")
-    dumper.add_argument("--engine", choices=["hf", "nanosgl", "sglang"], required=True)
-    dumper.add_argument("--model", required=True)
-    dumper.add_argument("--out", required=True)
-    dumper.add_argument("--reference", help="nanosgl: the report whose token IDs to score")
-    dumper.add_argument("--options", default="{}", help="nanosgl LLM options as JSON")
-    dumper.add_argument("--fault", choices=["decode-rope-shift", "no-topk-renorm"])
-    dumper.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
-    dumper.add_argument("--revision", help="Hub revision for a new reference")
-    args = parser.parse_args()
-    try:
-        if args.command == "run":
-            return run(args.names)
-        if args.command == "table":
-            return write_tables()
-        if args.command == "compare":
-            return compare(args.reports, args.limits)
-        dump(args)
+    parser.add_argument("command", nargs="?", choices=["example"])
+    parser.add_argument("example_name", nargs="?", choices=["list", *EXAMPLES])
+    parser.add_argument("--model", choices=MODELS, default=MODEL)
+    parser.add_argument("--examples", nargs="+", choices=EXAMPLES)
+    parser.add_argument("--libraries", nargs="+", choices=LIBRARIES, default=LIBRARIES[:2])
+    saved = parser.add_mutually_exclusive_group()
+    saved.add_argument(
+        "--reuse",
+        nargs="+",
+        choices=LIBRARIES,
+        default=(),
+        help="Require existing traces for these libraries and include them in the comparison.",
+    )
+    saved.add_argument(
+        "--resume",
+        action="store_true",
+        help="Run only missing requests for the selected libraries.",
+    )
+    parser.add_argument("--temperature", type=float, choices=[0, 1], default=0)
+    parser.add_argument("--seeds", type=int, nargs="+", default=DEFAULT_SEEDS)
+    parser.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=8192,
+        help="Token budget per reply, including reasoning. Defaults to %(default)s.",
+    )
+    parser.add_argument(
+        "--serving",
+        action="store_true",
+        help="Opt in to batched projections and paged FlashInfer decode for Qwen3.8",
+    )
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument(
+        "--full-kl",
+        action="store_true",
+        help="Compare every vocab score from fresh Transformers and nanosgl runs. Allow 55 GiB scratch for Qwen3.8 greedy.",
+    )
+    args = parser.parse_args(argv)
+    if args.model != MODEL:
+        args.serving = True  # Only the hybrid decoder has a reference mode.
+        if args.output_dir is None:
+            args.output_dir = Path(".parity") / args.model.split("/")[-1].lower()
+    if args.output_dir is None:
+        args.output_dir = Path(".parity/qwen38-serving" if args.serving else ".parity/qwen38")
+    if args.command and not args.example_name:
+        parser.error("Choose an example or list")
+    if len(set(args.seeds)) != len(args.seeds):
+        parser.error("Provide distinct seeds for independent samples")
+    if args.max_new_tokens < 1:
+        parser.error("--max-new-tokens must be positive")
+
+    if args.examples and args.example_name:
+        parser.error("Choose either example NAME or --examples")
+    available = [
+        name
+        for name, example in EXAMPLES.items()
+        if MODELS[args.model]["media"] or "media" not in example
+    ]
+    args.example_names = (
+        [args.example_name]
+        if args.example_name and args.example_name != "list"
+        else args.examples or available
+    )
+    if not set(args.example_names) <= set(available):
+        parser.error(f"{args.model} accepts only {', '.join(available)}")
+    if len(set(args.example_names)) != len(args.example_names):
+        parser.error("Choose each example only once")
+    if not args.temperature:
+        args.seeds = [None]  # Greedy generation runs once, without a random seed.
+
+    if args.full_kl and (
+        args.resume or not {"transformers", "nanosgl"} <= set(args.libraries) - set(args.reuse)
+    ):
+        parser.error("--full-kl needs fresh transformers and nanosgl runs")
+    args.libraries = set(args.libraries) | set(args.reuse)
+    return args
+
+
+def prepare_runs(args):
+    """Pair requests with their output paths and check references before loading weights."""
+    runs, saved_results = [], {}
+    for seed, example_name in product(args.seeds, args.example_names):
+        request = prepare_generation_request(
+            example_name, args.max_new_tokens, seed, model=args.model
+        )
+        output_paths = {}
+        for library in args.libraries:
+            path = args.output_dir / trace_path(example_name, library, seed)
+            output_paths[library] = path
+            if not args.resume and library not in args.reuse:
+                continue
+            if not path.exists():
+                if library in args.reuse:
+                    raise SystemExit(f"Missing reference {path}")
+                continue
+            result = json.loads(path.read_text())
+            if library == "nanosgl" and result.get("execution_mode", "reference") != (
+                "serving" if args.serving else "reference"
+            ):
+                raise SystemExit(f"Different nanosgl execution mode in {path}")
+            if result.get("request") != request:
+                raise SystemExit(f"Different request in {path}")
+            if library == "sglang" and seed is not None:
+                if result["example_order"] != args.example_names:
+                    raise SystemExit(f"Different SGLang sample order in {path}")
+            print(f"Reusing {path}\n{result['answer']}", flush=True)
+            saved_results[path] = result
+        runs.append((request, output_paths))
+    return runs, saved_results
+
+
+def run_transformers_isolated(batches, score_dir):
+    # Even a small cuBLAS workspace can keep the entire 51 GiB weight allocation
+    # reserved. Exiting the process releases both before loading the next engine.
+    worker = get_context("spawn").Process(target=run_transformers, args=(batches, score_dir))
+    worker.start()
+    worker.join()
+    if worker.exitcode:
+        raise RuntimeError(f"Transformers exited with code {worker.exitcode}")
+
+
+def run_models(args, score_dir=None):
+    """Load one model at a time. Every library saves its own free reply."""
+    runs, saved_results = prepare_runs(args)
+    if "transformers" in args.libraries:
+        batches = [
+            [(request, output_paths["transformers"])]
+            for request, output_paths in runs
+            if output_paths["transformers"] not in saved_results
+        ]
+        if batches and len(args.libraries) > 1:
+            run_transformers_isolated(batches, score_dir)
+        elif batches:
+            run_transformers(batches)
+
+    if "nanosgl" in args.libraries:
+        nanosgl_runs = []
+        for request, output_paths in runs:
+            output_path = output_paths["nanosgl"]
+            saved_reply = saved_results.get(output_path)
+            # A free reply may diverge. Score identical histories on a separate pass.
+            reference_token_ids = None
+            if "transformers" in output_paths:
+                path = output_paths["transformers"]
+                reference = saved_results.get(path) or json.loads(path.read_text())
+                reference_token_ids = reference["generated_ids"]
+            if saved_reply and reference_token_ids in (
+                None,
+                saved_reply["generated_ids"],
+                saved_reply.get("replay", {}).get("generated_ids"),
+            ):
+                continue
+            nanosgl_runs.append((request, output_path, saved_reply, reference_token_ids))
+        if nanosgl_runs:
+            run_nanosgl(nanosgl_runs, reference=not args.serving, score_dir=score_dir)
+
+    if "sglang" in args.libraries:
+        for seed in args.seeds:
+            runs_for_seed = [
+                (request, output_paths["sglang"])
+                for request, output_paths in runs
+                if request["seed"] == seed
+            ]
+            run_sglang(runs_for_seed, saved_results)
+    return [paths for _, paths in runs]
+
+
+def write_reports(args, result_paths):
+    if not args.temperature and len(args.libraries) == 1:
         return 0
-    except (OSError, KeyError, TypeError, ValueError) as error:
-        parser.error(str(error))
+    output_dir = args.output_dir / args.example_name if args.example_name else args.output_dir
+    mode = "sampling" if args.temperature else "greedy"
+    results = [
+        {library: json.loads(path.read_text()) for library, path in output_paths.items()}
+        for output_paths in result_paths
+    ]
+    if args.temperature:
+        write_reasoning_report(results, output_dir)
+    if "sglang" in args.libraries and len(args.libraries) > 1:
+        write_sglang_report(results, output_dir, mode)
+    if {"transformers", "nanosgl"} <= args.libraries:
+        return write_parity_report(
+            results, output_dir, mode, serving=args.serving, require_full_kl=args.full_kl
+        )
+    return 0
+
+
+def main(argv=None):
+    args = parse_arguments(argv)
+    if args.example_name == "list":
+        for example_name in args.example_names:
+            example = EXAMPLES[example_name]
+            print(f"{example_name:18} {example['question'].splitlines()[-1]}")
+        return 0
+
+    print(
+        f"{args.model} · {MODELS[args.model]['thinking']} · temperature {args.temperature} · "
+        f"{args.output_dir.resolve()}",
+        flush=True,
+    )
+    if "nanosgl" in args.libraries:
+        print("nanosgl mode:", "serving" if args.serving else "reference", flush=True)
+    if args.full_kl:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=args.output_dir) as scratch:
+            result_paths = run_models(args, Path(scratch))
+    else:
+        result_paths = run_models(args)
+    return write_reports(args, result_paths)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

@@ -3,65 +3,77 @@
 import shutil
 import time
 import urllib.request
+from itertools import islice
 from pathlib import Path
 
-import pyarrow.parquet as pq
+import pyarrow.parquet as parquet
 from nanosgl.core import SamplingParams
 from nanosgl.llm import LLM
 
-SHARD = "train-00000-of-00086.parquet"
-URL = "https://huggingface.co/datasets/allenai/WildChat-4.8M/resolve/main/data/" + SHARD
+SHARD_FILENAME = "train-00000-of-00086.parquet"
+SHARD_URL = (
+    "https://huggingface.co/datasets/allenai/WildChat-4.8M/resolve/main/data/" + SHARD_FILENAME
+)
 
 
-def prompt_ids(tokenizer):
+def iter_wildchat_prompts(tokenizer):
     """Yield chat-template token IDs for usable first user turns, downloading the shard once."""
-    path = Path(__file__).parent / SHARD
-    if not path.exists():
-        print(f"Downloading {URL}")
-        with urllib.request.urlopen(URL, timeout=300) as response, path.open("wb") as output:
+    shard_path = Path(__file__).parent / SHARD_FILENAME
+    if not shard_path.exists():
+        print(f"Downloading {SHARD_URL}")
+        with (
+            urllib.request.urlopen(SHARD_URL, timeout=300) as response,
+            shard_path.open("wb") as output,
+        ):
             shutil.copyfileobj(response, output)
-    parquet = pq.ParquetFile(path)
-    for batch in parquet.iter_batches(batch_size=256, columns=["conversation"]):
+    shard = parquet.ParquetFile(shard_path)
+    for batch in shard.iter_batches(batch_size=256, columns=["conversation"]):
         for conversation in batch.to_pydict()["conversation"]:
-            turn = next((turn for turn in conversation or [] if turn.get("role") == "user"), None)
-            if not turn or turn.get("language") not in {"English", "Chinese"}:
+            first_user_turn = next(
+                (turn for turn in conversation or [] if turn.get("role") == "user"), None
+            )
+            if not first_user_turn or first_user_turn.get("language") not in {"English", "Chinese"}:
                 continue
-            text = (turn.get("content") or "").strip()
-            if not text or turn.get("redacted") or turn.get("toxic"):
+            text = (first_user_turn.get("content") or "").strip()
+            if not text or first_user_turn.get("redacted") or first_user_turn.get("toxic"):
                 continue
             yield tokenizer.apply_chat_template(
-                [{"role": "user", "content": text}], tokenize=True, add_generation_prompt=True
+                [{"role": "user", "content": text}],
+                tokenize=True,
+                add_generation_prompt=True,
+                return_dict=False,
             )
 
 
-def length_statistics(label, lengths):
+def print_length_statistics(label, token_counts):
     """Print the minimum, p50/p90/p99, and maximum of a list of token counts."""
-    lengths = sorted(lengths)
-    percentiles = [lengths[min(int(len(lengths) * p), len(lengths) - 1)] for p in (0.5, 0.9, 0.99)]
-    print(f"{label}: min={lengths[0]}, p50/p90/p99={percentiles}, max={lengths[-1]}")
+    counts = sorted(token_counts)
+    percentiles = [
+        counts[min(int(len(counts) * quantile), len(counts) - 1)] for quantile in (0.5, 0.9, 0.99)
+    ]
+    print(f"{label}: min={counts[0]}, p50/p90/p99={percentiles}, max={counts[-1]}")
 
 
 def main():
-    """Generate for 256 WildChat prompts; print length statistics and output tokens per second."""
-    from itertools import islice
-
+    """Generate for 256 WildChat prompts and print token counts and throughput."""
     num_requests, max_output_tokens = 256, 4096
     with LLM("Qwen/Qwen3-0.6B") as llm:
-        prompts = list(islice(prompt_ids(llm.tokenizer), num_requests))
+        prompts = list(islice(iter_wildchat_prompts(llm.tokenizer), num_requests))
         if not prompts:
             raise ValueError("No matching prompts in the shard")
-        settings = SamplingParams(temperature=0.6, max_tokens=max_output_tokens)
-        warmup = llm.generate(prompts[:1], settings)[0]
-        print("Warmup:", warmup["text"][:200])
-        started = time.perf_counter()
-        results = llm.generate(prompts, settings)
-        elapsed = time.perf_counter() - started
-    lengths = [len(result["token_ids"]) for result in results]
-    length_statistics("Input tokens", [len(ids) for ids in prompts])
-    length_statistics("Output tokens", lengths)
+        sampling_params = SamplingParams(temperature=0.6, max_tokens=max_output_tokens)
+        warmup_reply = llm.generate(prompts[:1], sampling_params)[0]
+        print("Warmup:", warmup_reply["text"][:200])
+        start_time = time.perf_counter()
+        results = llm.generate(prompts, sampling_params)
+        elapsed_seconds = time.perf_counter() - start_time
+    output_lengths = [len(result["token_ids"]) for result in results]
+    print_length_statistics("Input tokens", [len(prompt) for prompt in prompts])
+    print_length_statistics("Output tokens", output_lengths)
+    output_tokens = sum(output_lengths)
     print(
-        f"{len(results)} requests, {sum(lengths)} output tokens, {elapsed:.2f} s, "
-        f"{sum(lengths) / elapsed:.2f} tokens/s"
+        f"{len(results)} requests, {output_tokens} output tokens, {elapsed_seconds:.2f} s, "
+        f"{output_tokens / elapsed_seconds:.2f} tokens/s"
     )
 
 

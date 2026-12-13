@@ -556,18 +556,20 @@ def test_graph_replay_replaces_old_owners_with_spare_row():
     assert decode.positions[0] == 10  # KV still counts all visual tokens.
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch, dtype):
+@pytest.mark.parametrize("dtype,tp", [(torch.float32, 1), (torch.bfloat16, 1), (torch.bfloat16, 2)])
+def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch, dtype, tp):
     """After two cached tokens, query 2 sees tokens 0..2. A second prompt starts at zero."""
     from nanosgl.attention import SDPABackend
 
-    monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, 1))
-    shape = SimpleNamespace(reference=True, head_dim=2, num_qo_heads=2, num_kv_heads=1)
+    monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, tp))
+    shape = SimpleNamespace(reference=True, head_dim=2, num_qo_heads=2 * tp, num_kv_heads=tp)
     # Zero keys make attention a uniform mean. Physical slots hold values in reverse order.
     values = torch.tensor([4, 3, 2, 1], dtype=dtype).view(1, 2, 2, 1, 1).expand(-1, -1, -1, -1, 2)
     cache = SimpleNamespace(k=torch.zeros_like(values), v=values, store_kv=Mock())
     table = torch.tensor([[3, 2, 1, 0], [4, 5, -1, -1]])
     backend = SDPABackend(shape, cache, table)
+    if tp > 1:
+        backend.min_flash_blocks = 300  # Force the explicit mask for a short resumed chunk.
     resumed_request = Request(1, [1, 2, 3, 4], SamplingParams(), table_row=0, cached_len=2)
     fresh_request = Request(2, [8, 6], SamplingParams(), table_row=1)
     batch = Batch([resumed_request, fresh_request], "prefill")
@@ -616,8 +618,11 @@ def test_tensor_parallel_sdpa_keeps_left_padding_mask_per_request(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("length,padding", [(2048, 0), (17, 0), (61, 1987), (1, 2047)])
-def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length, padding):
+@pytest.mark.parametrize(
+    "length,padding,tp",
+    [(2048, 0, 1), (61, 1987, 1), (1, 2047, 1), (17, 0, 1), (17, 0, 2), (17, 0, 4)],
+)
+def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length, padding, tp):
     """Compare a full second chunk to whole-prompt FlashAttention and a short tail to masked SDPA."""
     from nanosgl.attention import SDPABackend
     from torch.nn import functional as F
@@ -628,20 +633,29 @@ def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length, padding
         or torch.cuda.get_device_capability()[0] < 8
     ):
         pytest.skip("BF16 FlashAttention required")
-    monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, 1))
     shape = SimpleNamespace(reference=True, head_dim=256, num_qo_heads=24, num_kv_heads=4)
     total = 2048 + length
     q = torch.randn(total, 24, 256, device="cuda", dtype=torch.bfloat16)
     k, v = torch.randn(2, total, 4, 256, device="cuda", dtype=torch.bfloat16)
-    # The cache already contains the prefix and the current KV rows.
-    cache = SimpleNamespace(k=k[None, :, None], v=v[None, :, None], store_kv=Mock())
     slots = torch.arange(total, device="cuda")
-    backend = SDPABackend(shape, cache, slots[None])
     request = Request(1, [0] * total, SamplingParams(), table_row=0, cached_len=2048)
     batch = Batch([request], "prefill")
     batch.positions = batch.kv_write_slots = slots[2048:]
     batch.prefill_padding = padding
-    backend.prepare_metadata(batch)
+    # Run each head shard on one GPU, including the small, explicitly masked
+    # tail. The cache already contains the prefix and the current KV rows.
+    outputs = []
+    for rank in range(tp):
+        monkeypatch.setattr("nanosgl.distributed._TP_INFO", DistributedInfo(rank, tp))
+        local_q, local_k, local_v = [x.chunk(tp, 1)[rank].contiguous() for x in (q, k, v)]
+        cache = SimpleNamespace(k=local_k[None, :, None], v=local_v[None, :, None], store_kv=Mock())
+        backend = SDPABackend(shape, cache, slots[None])
+        backend.prepare_metadata(batch)
+        outputs.append(
+            backend.forward(
+                local_q[2048:], local_k[2048:].flatten(1), local_v[2048:].flatten(1), 0, batch
+            )
+        )
 
     query, keys, values = (x[None].transpose(1, 2) for x in (q, k, v))
     # On small GPU partitions even one query block per head fills the device.
@@ -658,9 +672,9 @@ def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length, padding
             values.repeat_interleave(6, 1),
             attn_mask=slots <= slots[2048:, None],
         )
-    # Leave nanosgl on automatic dispatch so a mask that changes kernels is visible.
-    actual = backend.forward(q[2048:], k[2048:].flatten(1), v[2048:].flatten(1), 0, batch)
-    torch.testing.assert_close(actual, expected[0].transpose(0, 1), atol=0, rtol=0)
+    torch.testing.assert_close(
+        torch.cat(outputs, dim=1), expected[0].transpose(0, 1), atol=0, rtol=0
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

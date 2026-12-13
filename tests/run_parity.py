@@ -15,6 +15,7 @@ import json
 import shutil
 import subprocess
 import sys
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -268,12 +269,14 @@ def main(argv=None, *, batch=False):
                 report["environment"] = execution_environment()
             else:
                 run_job(args, directory, job)
-        except (OSError, ValueError, KeyError, RuntimeError) as error:
-            job.update(status="Error", error=str(error))
+        except Exception as error:
+            # A job can fail inside a model library. Keep its traceback and
+            # continue the suite. Interrupts still stop the whole run.
+            job.update(status="Error", error=f"{type(error).__name__}: {error}")
             if args.batch:
                 job["log"] = f"temperature-{job['temperature']}.log"
             with (directory / job["log"]).open("a") as log:
-                print(error, file=log)
+                traceback.print_exc(file=log)
             print(f"Error: {error}. See {directory / job['log']}", file=sys.stderr)
         write_dashboard(directory, report)
 

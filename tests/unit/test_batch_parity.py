@@ -149,6 +149,21 @@ def test_live_batch_suite_exits_nonzero_on_either_temperature(tmp_path, monkeypa
     assert args.batch_sizes == [2, 4] and args.full_kl
 
 
+def test_batch_exception_is_visible_and_next_temperature_still_runs(tmp_path, monkeypatch):
+    jobs = Mock(side_effect=[TypeError("unexpected option"), [{"status": "Pass"}]])
+    monkeypatch.setattr(batch_parity, "run_batches", jobs)
+    assert (
+        run_parity.main(["--mixed", "--temperatures", "0", "1", "--output-root", str(tmp_path)])
+        == 1
+    )
+    (directory,) = tmp_path.iterdir()
+    report = json.loads((directory / "results.json").read_text())
+    greedy, sampling = report["jobs"]
+    assert report["finished"] and (greedy["status"], sampling["status"]) == ("Error", "Pass")
+    assert "Traceback" in (directory / greedy["log"]).read_text()
+    assert "TypeError: unexpected option" in (directory / "report.html").read_text()
+
+
 def test_batch_options_preserve_shortcut_and_reject_unsupported_combinations():
     shortcut = run_parity.parse_arguments(["--temperature", "1.0"], batch=True)
     assert shortcut.batch_sizes == [2] and shortcut.temperatures == [1]

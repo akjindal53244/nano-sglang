@@ -31,33 +31,6 @@ def _store_kv_kernel(
     tl.store(v_cache + cache_offsets, tl.load(v + token * v_stride + offsets, mask=mask), mask)
 
 
-def store_kv(
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    kv_write_slots: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-) -> None:
-    """Scatter K and V from [T, row_width] into [slots, row_width] using kv_write_slots [T]."""
-    assert k.stride(-1) == v.stride(-1) == 1 and k_cache.is_contiguous() and v_cache.is_contiguous()
-    if not k_cache.is_cuda:  # The same scatter for CPU model tests.
-        k_cache[kv_write_slots], v_cache[kv_write_slots] = k, v
-        return
-    row_width = k_cache.shape[1]  # local_kv_heads * head_dim
-    grid = (len(kv_write_slots),)
-    _store_kv_kernel[grid](
-        k,
-        v,
-        k_cache,
-        v_cache,
-        kv_write_slots,
-        k.stride(0),
-        v.stride(0),
-        row_width,
-        BLOCK=triton.next_power_of_2(row_width),
-    )
-
-
 class PagedKVCache:
     """Paged storage: [K/V, layer, page, token, local KV head, head dimension]."""
 
@@ -93,16 +66,29 @@ class PagedKVCache:
 
     def store_kv(
         self, k: torch.Tensor, v: torch.Tensor, kv_write_slots: torch.Tensor, cache_id: int
-    ):
+    ) -> None:
         """Write one layer's new K and V rows [T, heads * head_dim] to the slots in kv_write_slots."""
-        # Flatten [page, token, head, dim] to [slot, head * dim]: kv_write_slots holds
-        # physical token slots even when attention kernels address whole pages.
-        store_kv(
-            self.k[cache_id].flatten(0, 1).flatten(1),
-            self.v[cache_id].flatten(0, 1).flatten(1),
-            kv_write_slots,
+        # [page, token, head, dim] -> [slot, head * dim]. Attention addresses pages,
+        # but each new token writes to a physical slot, even inside a partial page.
+        _, _, local_heads, head_dim = self.layout
+        row_width = local_heads * head_dim
+        k_cache = self.k[cache_id].view(-1, row_width)
+        v_cache = self.v[cache_id].view(-1, row_width)
+        assert k_cache.is_contiguous() and v_cache.is_contiguous()
+        assert k.stride(-1) == v.stride(-1) == 1
+        if not k_cache.is_cuda:  # The same scatter for CPU model tests.
+            k_cache[kv_write_slots], v_cache[kv_write_slots] = k, v
+            return
+        _store_kv_kernel[(len(kv_write_slots),)](
             k,
             v,
+            k_cache,
+            v_cache,
+            kv_write_slots,
+            k.stride(0),
+            v.stride(0),
+            row_width,
+            BLOCK=triton.next_power_of_2(row_width),
         )
 
 

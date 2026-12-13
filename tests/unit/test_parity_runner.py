@@ -359,7 +359,7 @@ def test_sampled_reuse_only_scores_missing_reference(tmp_path, monkeypatch):
             "1",
             "--seeds",
             "42",
-            "--reuse",
+            "--resume",
             "--output-dir",
             str(tmp_path),
         ]

@@ -34,11 +34,18 @@ def parse_arguments(argv):
     parser.add_argument("command", nargs="?", choices=["example"])
     parser.add_argument("example_name", nargs="?", choices=["list", *EXAMPLES])
     parser.add_argument("--libraries", nargs="+", choices=LIBRARIES, default=LIBRARIES[:2])
-    parser.add_argument(
+    saved = parser.add_mutually_exclusive_group()
+    saved.add_argument(
         "--reuse",
-        nargs="*",
+        nargs="+",
         choices=LIBRARIES,
-        help="Add saved references by name. Without names, resume the selected libraries.",
+        default=(),
+        help="Require existing traces for these libraries and include them in the comparison.",
+    )
+    saved.add_argument(
+        "--resume",
+        action="store_true",
+        help="Run only missing requests for the selected libraries.",
     )
     parser.add_argument("--temperature", type=float, choices=[0, 1], default=0)
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 123, 456, 789, 1024])
@@ -68,15 +75,13 @@ def parse_arguments(argv):
     if not args.temperature:
         args.seeds = [None]  # Greedy generation runs once, without a random seed.
 
-    args.libraries = set(args.libraries) | set(args.reuse or ())
+    args.libraries = set(args.libraries) | set(args.reuse)
     return args
 
 
 def prepare_runs(args):
     """Pair requests with their output paths and check references before loading weights."""
     runs, saved_results = [], {}
-    # Named references are required. Bare --reuse takes any existing results.
-    reuse = args.libraries if args.reuse == [] else args.reuse or ()
     for seed, example_name in product(args.seeds, args.example_names):
         request = prepare_generation_request(example_name, args.max_new_tokens, seed)
         run_label = "greedy" if seed is None else f"sample-{seed}"
@@ -84,10 +89,10 @@ def prepare_runs(args):
         for library in args.libraries:
             path = args.output_dir / example_name / f"{library}-{run_label}.json"
             output_paths[library] = path
-            if library not in reuse:
+            if not args.resume and library not in args.reuse:
                 continue
             if not path.exists():
-                if args.reuse:
+                if library in args.reuse:
                     raise SystemExit(f"Missing reference {path}")
                 continue
             result = json.loads(path.read_text())

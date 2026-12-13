@@ -14,8 +14,9 @@ The Transformers video processor needs FFmpeg shared libraries.
 ## Unit tests
 
 ```bash
-python -m pytest -q
-CUDA_VISIBLE_DEVICES="" python -m pytest -q
+export NANOSGL_QWEN_PATH="$HOME/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots/37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+python -m pytest -q -rs
+CUDA_VISIBLE_DEVICES="" python -m pytest -q -rs
 ```
 
 The second command runs the CPU subset. Pytest skips GPU checks and any
@@ -36,20 +37,19 @@ python tests/smoke.py --attn fi,trtllm --compare /tmp/nanosgl-reference.json
 
 [smoke.py](smoke.py) reports the logit change after prefix reuse. This check
 allows BF16 rounding differences. The Qwen3.8 default uses private recurrent
-state and eager SDPA. Its smoke test compares each prompt alone and in a
-batch and checks cancellation and slot reuse. Run the optional paged decode
-path separately.
+state and paged FA2 decode. Both smoke runs check cancellation and row reuse.
+Reference mode compares each prompt alone and in a batch.
 
 ```bash
 python tests/smoke.py --model Qwen/Qwen3.8-27B
-python tests/smoke.py --model Qwen/Qwen3.8-27B --attn sdpa,fi
+python tests/smoke.py --model Qwen/Qwen3.8-27B --reference
 ```
 
 ## Parity runs
 
 [parity.py](parity.py) runs one conversation at a time. Start with the
 [six inputs](../docs/parity/inputs/README.md). The default pair is Transformers
-and nanosgl. Each loads the same BF16 checkpoint and generates independently
+and nanosgl in reference mode. Each loads the same BF16 checkpoint and generates independently
 with thinking enabled, `xhigh` effort and EOS stopping.
 
 ```bash
@@ -58,6 +58,10 @@ python tests/parity.py example list
 python tests/parity.py
 python tests/parity.py --temperature 1
 ```
+
+Add `--serving` to exercise batched projections and paged decode on the same
+inputs. Results go to `.parity/qwen38-serving`. The runner checks the recorded
+execution mode before reusing a nanosgl trace. Reference runs use `.parity/qwen38`.
 
 The default run is greedy. At temperature 1 the runner samples five times per input.
 `--seeds 42` selects one draw. `--max-new-tokens 8192` is the default budget
@@ -80,15 +84,15 @@ the metrics. The [replay guide](replay/README.md) explains each score.
 ### Resume or compare all three libraries
 
 Use the [full run commands](../README.md#reproduce-the-full-table-and-html-report)
-to start fresh. To resume interrupted runs, use `--reuse` without names.
+to start fresh. To resume interrupted runs, use `--resume`.
 It runs missing requests for the selected libraries.
 
 ```bash
-python tests/parity.py --libraries transformers nanosgl sglang --reuse
-python tests/parity.py --libraries transformers nanosgl sglang --temperature 1 --reuse
+python tests/parity.py --libraries transformers nanosgl sglang --resume
+python tests/parity.py --libraries transformers nanosgl sglang --temperature 1 --resume
 ```
 
-To run only nanosgl again, name the saved libraries. Their traces must exist.
+To run only nanosgl again, name the saved libraries. Their per-library traces must already exist in `.parity/qwen38` from your own run. The checked-in summaries cannot be used with `--reuse`.
 
 ```bash
 python tests/parity.py --libraries nanosgl --reuse transformers sglang

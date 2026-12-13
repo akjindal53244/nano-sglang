@@ -157,11 +157,17 @@ def test_transformers_keeps_native_generation_and_scores_hidden_prompt():
     model.device = "cpu"
     model.lm_head = torch.nn.Identity()
     model.generation_config.eos_token_id = 5  # Also accept a single configured stop ID.
-    model.generate.return_value = SimpleNamespace(
-        sequences=torch.tensor([[1, 2, 3, 4, 5]]),
-        hidden_states=((torch.eye(6)[[2, 3]].unsqueeze(0),),),
-        logits=[torch.eye(6)[[index]] for index in (3, 4, 5)],
-    )
+    norm = model.model.language_model.norm = torch.nn.Identity()
+
+    def generate(**kwargs):
+        norm(torch.eye(6)[[2, 3]].unsqueeze(0))  # Prompt.
+        norm(torch.eye(6)[[4]].unsqueeze(0))  # Decode must not replace the prompt.
+        return SimpleNamespace(
+            sequences=torch.tensor([[1, 2, 3, 4, 5]]),
+            logits=[torch.eye(6)[[index]] for index in (3, 4, 5)],
+        )
+
+    model.generate.side_effect = generate
     from transformers import BatchEncoding
 
     processor = Mock()
@@ -177,7 +183,6 @@ def test_transformers_keeps_native_generation_and_scores_hidden_prompt():
         "input_ids",
         "do_sample",
         "max_new_tokens",
-        "output_hidden_states",
         "output_logits",
         "return_dict_in_generate",
     }

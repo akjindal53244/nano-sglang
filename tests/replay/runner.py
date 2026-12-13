@@ -83,11 +83,9 @@ def generate_with_transformers(model, processor, requests, score_files):
         if prompt_hidden is None:
             prompt_hidden = output
 
-    if batched and seed is None:
-        hook = model.model.language_model.norm.register_forward_hook(capture_prompt)
-    else:
-        hook = nullcontext()
-        options["output_hidden_states"] = seed is None
+    has_media = MODELS[request["model"]]["media"]
+    decoder = model.model.language_model if has_media else model.model
+    hook = decoder.norm.register_forward_hook(capture_prompt) if seed is None else nullcontext()
     with hook:
         generation = model.generate(
             **inputs,
@@ -96,10 +94,8 @@ def generate_with_transformers(model, processor, requests, score_files):
             return_dict_in_generate=True,
             output_logits=True,
         )
-    if not batched and seed is None:
-        prompt_hidden = generation.hidden_states[0][-1]  # First step, last layer.
 
-    tokenizer = processor.tokenizer if MODELS[request["model"]]["media"] else processor
+    tokenizer = processor.tokenizer if has_media else processor
     eos_ids = model.generation_config.eos_token_id
     if isinstance(eos_ids, int):
         eos_ids = (eos_ids,)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 from nanosgl.config import Config
 from nanosgl.core import SamplingParams
@@ -30,16 +32,12 @@ class LLM:
         **template_options,
     ) -> list[dict]:
         """Render chats with optional image and video blocks, then generate in a batch."""
-        if self.scheduler is None:
-            raise RuntimeError("LLM is closed")
-        prepared_prompts = [
-            self.encoder.encode(conversation, **template_options) for conversation in conversations
-        ]
-        return self._generate_batch(prepared_prompts, sampling_params)
+        prompts = (self.encoder.encode(chat, **template_options) for chat in conversations)
+        return self.generate(prompts, sampling_params)
 
     def generate(
         self,
-        prompts: list[str | list[int] | MediaPrompt],
+        prompts: Iterable[str | list[int] | MediaPrompt],
         sampling_params: list[SamplingParams] | SamplingParams,
     ) -> list[dict]:
         """Return one {"text", "token_ids"} dict per prompt in input order.
@@ -60,10 +58,7 @@ class LLM:
             else:
                 prompt = list(prompt)
             prepared_prompts.append(prompt)
-        return self._generate_batch(prepared_prompts, sampling_params)
-
-    def _generate_batch(self, prepared_prompts, sampling_params):
-        """Submit only after every prompt has been prepared successfully."""
+        prompt = prompts = None  # Release the final image as soon as prefill consumes it.
         if not self.scheduler.idle:  # An interrupted call left requests numbered like ours.
             raise RuntimeError("An earlier generate() did not finish; create a new LLM")
         if isinstance(sampling_params, SamplingParams):

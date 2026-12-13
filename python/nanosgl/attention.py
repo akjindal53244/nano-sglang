@@ -21,7 +21,7 @@ if TYPE_CHECKING:
         BatchPrefillWithPagedKVCacheWrapper,
     )
     from nanosgl.config import ModelConfig
-    from nanosgl.kvcache import MHAKVCache
+    from nanosgl.kvcache import PagedKVCache
 
 
 class SDPABackend:
@@ -31,9 +31,9 @@ class SDPABackend:
     at every step, so CUDA graphs need the paged decode backend instead.
     """
 
-    def __init__(self, config: ModelConfig, kv_cache: MHAKVCache, page_table: torch.Tensor):
+    def __init__(self, config: ModelConfig, kv_cache: PagedKVCache, page_table: torch.Tensor):
         """Keep the KV pool, address table and per-device attention geometry."""
-        self.kvcache, self.page_table = kv_cache, page_table
+        self.kv_cache, self.page_table = kv_cache, page_table
         self.head_dim = config.head_dim
         self.tp_size = get_tp_info().size
         self.query_heads_per_kv_head = div_even(config.num_qo_heads, self.tp_size) // div_even(
@@ -42,8 +42,8 @@ class SDPABackend:
         # Estimate when FlashAttention may split KV across workers. Below
         # 80% occupancy with two 64-row query blocks per SM, a split can
         # change BF16 rounding. Keep the explicit mask for those small tails.
-        self.min_flash_blocks = float("inf")
-        if page_table.is_cuda:
+        self.min_flash_blocks = 0
+        if config.reference and page_table.is_cuda:
             multiprocessors = torch.cuda.get_device_properties(
                 page_table.device
             ).multi_processor_count
@@ -58,7 +58,7 @@ class SDPABackend:
             for request in batch.requests
         ]
 
-    def forward(self, q, k, v, layer_id, batch):
+    def forward(self, q, k, v, cache_id, batch):
         """Fresh prompts use projected KV directly. Continuations read the whole prefix."""
         from torch.nn import functional as F
         from torch.nn.attention.bias import causal_lower_right
@@ -69,7 +69,7 @@ class SDPABackend:
             # also splits the last dimension of freshly projected K and V.
             return projection.view(1, len(projection), -1, self.head_dim).transpose(1, 2)
 
-        self.kvcache.store_kv(k, v, batch.kv_write_slots, layer_id)
+        self.kv_cache.store_kv(k, v, batch.kv_write_slots, cache_id)
         request_outputs = []
         token_start = 0
         for request, kv_slots in zip(batch.requests, batch.attn_metadata, strict=True):
@@ -84,8 +84,8 @@ class SDPABackend:
                 # Flatten [pages, page_size] into physical slots. The page-table
                 # row gathers those slots in sequence order, including the new KV.
                 keys, values = (
-                    as_sdpa_input(cache[layer_id].flatten(0, 1).index_select(0, kv_slots))
-                    for cache in (self.kvcache.k, self.kvcache.v)
+                    as_sdpa_input(cache[cache_id].flatten(0, 1).index_select(0, kv_slots))
+                    for cache in (self.kv_cache.k, self.kv_cache.v)
                 )
                 # Queries are the last rows of the full causal triangle.
                 # With 2 cached tokens and 2 new ones the rows are 1110, 1111.
@@ -97,6 +97,7 @@ class SDPABackend:
                         # causal rows. No extra keys or values enter attention.
                         if batch.prefill_padding:
                             query = F.pad(query, (0, 0, batch.prefill_padding, 0))
+                        # Query i sees keys 0 through S - query_length + i.
                         attention_mask = causal_lower_right(query_length, request.scheduled_len)
                     else:
                         # Broadcasting [kv_length] against [new_tokens, 1] gives
@@ -163,16 +164,18 @@ class FlashInferBackend:
     A batch is planned once, by the first layer that runs it. Later layers reuse the plan.
     """
 
-    def __init__(self, config: ModelConfig, kv_cache: MHAKVCache, page_table: torch.Tensor) -> None:
+    def __init__(
+        self, config: ModelConfig, kv_cache: PagedKVCache, page_table: torch.Tensor
+    ) -> None:
         """Create the prefill and decode wrappers over one shared workspace."""
         from flashinfer import (
             BatchDecodeWithPagedKVCacheWrapper,
             BatchPrefillWithPagedKVCacheWrapper,
         )
 
-        self.kvcache = kv_cache
+        self.kv_cache = kv_cache
         self.page_table = page_table
-        self.device = self.kvcache.device
+        self.device = self.kv_cache.device
         # FA2 decode normally uses tensor cores with at least four queries per KV head.
         self.use_tensor_cores = config.num_qo_heads // config.num_kv_heads >= 4
         if FLASHINFER_USE_TENSOR_CORES is not None:
@@ -237,8 +240,8 @@ class FlashInferBackend:
             "page_size": 1,
             "pos_encoding_mode": "NONE",
             "seq_lens": metadata.kv_lengths,
-            "q_data_type": self.kvcache.dtype,
-            "kv_data_type": self.kvcache.dtype,
+            "q_data_type": self.kv_cache.dtype,
+            "kv_data_type": self.kv_cache.dtype,
             "non_blocking": True,
         }
         if batch.is_prefill:
@@ -257,24 +260,25 @@ class FlashInferBackend:
                 indices=metadata.kv_slots,
                 last_page_len=last_page_lengths,
                 head_dim=self.head_dim,
-                data_type=self.kvcache.dtype,
+                data_type=self.kv_cache.dtype,
                 **geometry,
             )
         self.plan_ready.record()
         metadata.wrapper = wrapper
 
     def forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cache_id: int, batch: Batch
     ) -> torch.Tensor:
         """Store the new K and V, then attend: q [T, q_heads, head_dim] -> the same shape."""
 
-        self.kvcache.store_kv(k, v, batch.kv_write_slots, layer_id)
+        self.kv_cache.store_kv(k, v, batch.kv_write_slots, cache_id)
         if batch.attn_metadata.wrapper is None:
             self._plan(batch, self.prefill_wrapper if batch.is_prefill else self.decode_wrapper)
         # [pages, page_size, heads, dim] -> [slots, 1, heads, dim] without copying.
         # Physical slot IDs then work for any allocator page size.
         kv_cache = tuple(
-            cache[layer_id].flatten(0, 1).unsqueeze(1) for cache in (self.kvcache.k, self.kvcache.v)
+            cache[cache_id].flatten(0, 1).unsqueeze(1)
+            for cache in (self.kv_cache.k, self.kv_cache.v)
         )
         return batch.attn_metadata.wrapper.run(q=q, paged_kv_cache=kv_cache)
 
@@ -318,30 +322,30 @@ class TRTLLMBackend:
     def __init__(
         self,
         config: ModelConfig,
-        kv_cache: MHAKVCache,
+        kv_cache: PagedKVCache,
         page_table: torch.Tensor,
         page_size: int,
     ):
         """Keep the KV pool and its page size, and allocate a zeroed kernel workspace."""
-        self.kvcache = kv_cache
+        self.kv_cache = kv_cache
         self.page_table = page_table
         self.page_size = page_size
         self.scale = config.head_dim**-0.5
         # XQA uses this workspace for synchronization counters; first use needs zeros.
         # https://docs.flashinfer.ai/generated/flashinfer.decode.xqa_batch_decode_with_kv_cache.html
         self.workspace_buffer = torch.zeros(
-            128 * 1024 * 1024, dtype=torch.uint8, device=self.kvcache.device
+            128 * 1024 * 1024, dtype=torch.uint8, device=self.kv_cache.device
         )
 
     def forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, batch: Batch
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cache_id: int, batch: Batch
     ) -> torch.Tensor:
         """Store the new K and V, then run the prefill or decode kernel: [T, q_heads, head_dim]."""
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
         from flashinfer.prefill import trtllm_batch_context_with_kv_cache
 
-        self.kvcache.store_kv(k, v, batch.kv_write_slots, layer_id)
-        kv_cache = (self.kvcache.k[layer_id], self.kvcache.v[layer_id])
+        self.kv_cache.store_kv(k, v, batch.kv_write_slots, cache_id)
+        kv_cache = (self.kv_cache.k[cache_id], self.kv_cache.v[cache_id])
         # Q is a strided slice of fused QKV, but these kernels read packed rows. A
         # single-request batch hides the mismatch; later rows would read garbage.
         kernel = (
@@ -365,7 +369,7 @@ class TRTLLMBackend:
         requests = batch.padded_requests
         kv_lengths = [request.scheduled_len for request in requests]
         max_kv_length = max(kv_lengths)
-        device = self.kvcache.device
+        device = self.kv_cache.device
         # With 16-token pages, slots [32, 33, ..., 47, 0, 1] give starts [32, 0]
         # and then page numbers [2, 0]. Sequence lengths bound each row's reads.
         page_numbers = torch.stack(
@@ -395,7 +399,7 @@ class TRTLLMBackend:
 
     def init_capture_graph(self, max_seq_len: int, max_batch_size: int) -> None:
         """Decode only needs a length and a row of whole page numbers per request."""
-        device = self.kvcache.device
+        device = self.kv_cache.device
         max_pages = div_ceil(max_seq_len, self.page_size)
         self.graph_lengths = torch.ones(max_batch_size, dtype=torch.int32, device=device)
         self.graph_pages = torch.zeros(
@@ -438,7 +442,7 @@ AttentionMetadata = list[torch.Tensor | None] | FlashInferMetadata | dict[str, t
 def create_attention_backends(
     backend: str,
     config: ModelConfig,
-    kv_cache: MHAKVCache,
+    kv_cache: PagedKVCache,
     page_table: torch.Tensor,
     page_size: int,
 ) -> dict[str, AttentionBackend]:

@@ -1,6 +1,6 @@
 """Dense and hybrid decoders, their building blocks, and the checkpoint loader.
 
-Read RotaryAttention -> DecoderLayer -> DecoderModel -> DecoderForCausalLM.
+Start at DecoderForCausalLM.forward, then follow DecoderLayer into GatedDeltaNet or RotaryAttention.
 T counts new token rows across the batch. Each decode request contributes one.
 H is the decoder hidden size. Each attention head has its own width D.
 The model receives its batch and attention backend explicitly, as in a normal
@@ -56,7 +56,7 @@ def compute_rope_frequencies(config: ModelConfig) -> tuple[torch.Tensor, float]:
     """Return one frequency per rotated pair, plus the Q/K amplitude."""
     dim, base = config.rotary_dim, config.rope_theta
     inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-    scaling = config.rope_scaling or {"rope_type": "default"}
+    scaling = config.rope_parameters or {"rope_type": "default"}
     match scaling.get("rope_type", scaling.get("type")):  # "type" is the older key.
         case "default":
             return inv_freq, 1.0
@@ -110,7 +110,7 @@ class RotaryEmbedding:
         """Cache only the positions the engine serves and the coordinates it rotates."""
         assert config.head_dim in (64, 128, 256, 512), "FlashInfer RoPE head sizes"
         self.head_dim = config.head_dim
-        self.mrope_sections = config.rope_scaling["mrope_section"] if config.is_qwen3_5 else None
+        self.mrope_sections = config.rope_parameters["mrope_section"] if config.is_qwen3_5 else None
         inv_freq, amplitude = compute_rope_frequencies(config)
         positions = torch.arange(max_seq_len or config.max_position, dtype=torch.float)
         # Each position multiplies every frequency, one per pair of rotated features.
@@ -119,7 +119,7 @@ class RotaryEmbedding:
         # omitting its amplitude changes attention scores even at position zero.
         self.cos_sin_cache = torch.cat((angles.cos(), angles.sin()), dim=-1) * amplitude
 
-    def forward(
+    def rotate(
         self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Rotate by text positions [T] or time, height and width positions [3, T]."""
@@ -132,11 +132,13 @@ class RotaryEmbedding:
                 # height and width in the same columns of both cos and sin.
                 time_table, height_table, width_table = table.view(3, len(query), 2, -1).unbind()
                 for axis, source in enumerate((height_table, width_table), start=1):
+                    # Interleave T,H,W. For [11,11,10], height uses 1,4,…,31 and width
+                    # uses 2,5,…,29. All other frequency pairs keep the time axis.
                     columns = slice(axis, 3 * self.mrope_sections[axis], 3)
                     time_table[..., columns] = source[..., columns]
                 table = time_table.flatten(1)  # [T, rotary_dim]
             # HF rounds both trigonometric factors and each product to the model dtype.
-            cos, sin = table.to(query.dtype).chunk(2, dim=-1)
+            cos, sin = table.to(query.dtype).chunk(2, dim=-1)  # each [T, rotary_dim / 2]
             rotary_dim = cos.size(-1) * 2
             for tensor in (query, key):
                 # Pair corresponding features across the two halves of each head's
@@ -164,17 +166,17 @@ class RotaryEmbedding:
         return query, key
 
 
-def apply_per_request(operation, x, lengths):
+def apply_per_request(operation, x, request_lengths):
     """Preserve the single-request reduction order on the BF16 reference path.
 
     Even independent rows can round differently when a larger matrix changes
     PyTorch's kernel. Split only the affected math. Request slots, attention
     metadata and the recurrent update still belong to one scheduler batch.
     """
-    if lengths is None:
+    if request_lengths is None:
         return operation(x)
     # Split the packed token axis, then restore the original request order.
-    return torch.cat([operation(request_rows) for request_rows in x.split(lengths)])
+    return torch.cat([operation(rows) for rows in x.split(request_lengths)])
 
 
 class GemmaRMSNorm(nn.RMSNorm):
@@ -192,7 +194,7 @@ class GemmaRMSNorm(nn.RMSNorm):
         # Each Q/K head has its own mean, but PyTorch chooses how to sum it
         # from the whole tensor shape. Restore the head count for that sum
         # alone so a shard of 12 heads rounds like the original 24.
-        if self.total_heads and x.size(1) < self.total_heads and x.dtype == torch.bfloat16:
+        if self.total_heads and x.size(1) < self.total_heads:
             local_heads = x.size(1)
             squares = F.pad(squares, (0, 0, 0, self.total_heads - local_heads))
             mean_square = squares.mean(-1, keepdim=True)[:, :local_heads]
@@ -204,13 +206,13 @@ class GemmaRMSNorm(nn.RMSNorm):
 
 
 def add_and_normalize(
-    norm: nn.RMSNorm, x: torch.Tensor, residual: torch.Tensor | None, lengths=None
+    norm: nn.RMSNorm, x: torch.Tensor, residual: torch.Tensor | None, request_lengths=None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the normalized input and the running sum, both [T, hidden]."""
     if isinstance(norm, GemmaRMSNorm):
         # Qwen3.5 rounds the addition to the model dtype before normalizing.
         residual = x if residual is None else residual + x
-        return apply_per_request(norm, residual, lengths), residual
+        return apply_per_request(norm, residual, request_lengths), residual
 
     from flashinfer import fused_add_rmsnorm, rmsnorm
 
@@ -276,6 +278,7 @@ def load_padded_shard(
     if len(value) != rows:
         raise ValueError(f"checkpoint rows {len(value)} != config {rows}")
     _, start, end = get_shard_range(rows)
+    # Keep padded output rows defined when the final shard is short.
     parameter[end - start :].zero_()
     load_shard(parameter[: end - start], value[start:end], projection)
     return parameter.numel()
@@ -284,18 +287,17 @@ def load_padded_shard(
 class ColumnParallelLinear(nn.Linear):
     """Keep one shard of the output rows and the full input to every dot product."""
 
-    def __init__(self, input_size: int, local_size: int, tp=None):
+    def __init__(self, input_size: int, local_size: int, tp=None, *, reference=False):
         super().__init__(input_size, local_size, bias=False)
         tp = tp or get_tp_info()
-        self.tp_size = tp.size
+        self.reference_width = local_size * tp.size if reference else local_size
         self.weight.weight_loader = partial(load_shard, tp=tp)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # cuBLAS can change the reduction order when the output width changes.
-        # Keep the checkpoint width for BF16, discarding the temporary zero
-        # rows immediately. Only this rank's real weights live between calls.
-        if self.tp_size > 1 and x.dtype == torch.bfloat16:
-            padding_rows = (self.tp_size - 1) * self.out_features
+        # Reference only. cuBLAS can change reduction order at smaller widths.
+        # [local, in] -> [global, in] -> project, then retain [T, local].
+        if self.reference_width > self.out_features:
+            padding_rows = self.reference_width - self.out_features
             padded_weight = F.pad(self.weight, (0, 0, 0, padding_rows))
             return F.linear(x, padded_weight)[:, : self.out_features].contiguous()
         return F.linear(x, self.weight)
@@ -345,7 +347,7 @@ class GatheredLinear(ColumnParallelLinear):
     """
 
     def __init__(self, input_size: int, output_size: int):
-        super().__init__(input_size, get_shard_range(output_size)[0])
+        super().__init__(input_size, get_shard_range(output_size)[0], reference=True)
         self.output_size = output_size
         self.weight.weight_loader = partial(load_padded_shard, rows=output_size)
 
@@ -366,6 +368,7 @@ class ParallelLMHead(nn.Linear):
     @torch.cuda.nvtx.range("LMHead")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         logits = F.linear(x, self.weight.to(x.dtype))
+        # Gather [T, ceil(V/TP)] per rank, then drop padded vocabulary columns.
         return gather_features(logits)[:, : self.vocab_size]
 
 
@@ -383,12 +386,16 @@ class GatedFeedForward(nn.Module):
         local_size = div_even(config.intermediate_size, get_tp_info().size)
         self.gate_up_proj = None
         if config.is_qwen3_5:
-            self.gate_proj = ColumnParallelLinear(config.hidden_size, local_size)
-            self.up_proj = ColumnParallelLinear(config.hidden_size, local_size)
+            self.gate_proj = ColumnParallelLinear(
+                config.hidden_size, local_size, reference=config.reference
+            )
+            self.up_proj = ColumnParallelLinear(
+                config.hidden_size, local_size, reference=config.reference
+            )
         else:
             self.gate_up_proj = nn.Linear(config.hidden_size, 2 * local_size, bias=False)
             self.gate_up_proj.weight.weight_loader = load_gate_up_shard
-        projection = GatheredLinear if config.is_qwen3_5 else RowParallelLinear
+        projection = GatheredLinear if config.reference else RowParallelLinear
         self.down_proj = projection(config.intermediate_size, config.hidden_size)
 
     @torch.cuda.nvtx.range("MLP")
@@ -402,21 +409,21 @@ class GatedFeedForward(nn.Module):
 
 
 class RotaryAttention(nn.Module):
-    """Self-attention with rotary positions and an optional per-head output gate.
+    """Self-attention with rotary positions and an optional sigmoid output gate per feature.
 
     The backend does the attention itself, and writes the new K and V to the cache.
     """
 
-    def __init__(self, config: ModelConfig, layer_id: int):
+    def __init__(self, config: ModelConfig, cache_id: int):
         """Shard whole heads so a query and its gate always live on the same rank."""
         super().__init__()
         tp = get_tp_info()
         self.num_q_heads = div_even(config.num_qo_heads, tp.size)
         self.num_kv_heads = div_even(config.num_kv_heads, tp.size, allow_replicate=True)
-        self.head_dim, self.layer_id = config.head_dim, layer_id
+        self.head_dim, self.cache_id = config.head_dim, cache_id
         self.gated = config.is_qwen3_5
-        self.query_rows = self.num_q_heads * self.head_dim
-        self.kv_rows = self.num_kv_heads * self.head_dim
+        self.q_width = self.num_q_heads * self.head_dim
+        self.kv_width = self.num_kv_heads * self.head_dim
         # When ranks outnumber KV heads, adjacent ranks replicate one head.
         total_kv_heads = config.num_kv_heads
         self.kv_tp = (
@@ -425,19 +432,29 @@ class RotaryAttention(nn.Module):
             else tp
         )
         if self.gated:
-            self.q_proj = ColumnParallelLinear(config.hidden_size, 2 * self.query_rows)
-            self.k_proj = ColumnParallelLinear(config.hidden_size, self.kv_rows, self.kv_tp)
-            self.v_proj = ColumnParallelLinear(config.hidden_size, self.kv_rows, self.kv_tp)
+            self.q_proj = ColumnParallelLinear(
+                config.hidden_size, 2 * self.q_width, reference=config.reference
+            )
+            self.k_proj = ColumnParallelLinear(
+                config.hidden_size, self.kv_width, self.kv_tp, reference=config.reference
+            )
+            self.v_proj = ColumnParallelLinear(
+                config.hidden_size, self.kv_width, self.kv_tp, reference=config.reference
+            )
             self.q_norm = GemmaRMSNorm(
-                self.head_dim, config.rms_norm_eps, total_heads=config.num_qo_heads
+                self.head_dim,
+                config.rms_norm_eps,
+                total_heads=config.num_qo_heads if config.reference else None,
             )
             self.k_norm = GemmaRMSNorm(
-                self.head_dim, config.rms_norm_eps, total_heads=config.num_kv_heads
+                self.head_dim,
+                config.rms_norm_eps,
+                total_heads=config.num_kv_heads if config.reference else None,
             )
         else:
             self.qkv_proj = nn.Linear(
                 config.hidden_size,
-                self.query_rows + 2 * self.kv_rows,
+                self.q_width + 2 * self.kv_width,
                 bias=config.architecture == "Qwen2ForCausalLM",
             )
             for parameter in self.qkv_proj.parameters():
@@ -445,17 +462,17 @@ class RotaryAttention(nn.Module):
             qk_norm = config.architecture in ("Qwen3ForCausalLM", "Qwen3MoeForCausalLM")
             self.q_norm = nn.RMSNorm(self.head_dim, config.rms_norm_eps) if qk_norm else None
             self.k_norm = nn.RMSNorm(self.head_dim, config.rms_norm_eps) if qk_norm else None
-        projection = GatheredLinear if self.gated else RowParallelLinear
+        projection = GatheredLinear if config.reference else RowParallelLinear
         self.o_proj = projection(config.num_qo_heads * self.head_dim, config.hidden_size)
 
     def _load_qkv(self, parameter: nn.Parameter, value: torch.Tensor, projection: str) -> int:
         """Place this rank's heads of q_proj, k_proj, or v_proj in the packed [Q | K | V]."""
         if projection == "q":
-            return load_shard(parameter[: self.query_rows], value, tp=get_tp_info())
+            return load_shard(parameter[: self.q_width], value, tp=get_tp_info())
         if projection not in ("k", "v"):
             raise ValueError("Expected separate q_proj, k_proj, and v_proj tensors")
-        start = self.query_rows + (self.kv_rows if projection == "v" else 0)
-        return load_shard(parameter.narrow(0, start, self.kv_rows), value, tp=self.kv_tp)
+        start = self.q_width + (self.kv_width if projection == "v" else 0)
+        return load_shard(parameter.narrow(0, start, self.kv_width), value, tp=self.kv_tp)
 
     @torch.cuda.nvtx.range("Attention")
     def forward(
@@ -464,13 +481,13 @@ class RotaryAttention(nn.Module):
         batch: Batch,
         backend: AttentionBackend,
         rope: RotaryEmbedding,
-        lengths=None,
+        request_lengths=None,
     ) -> torch.Tensor:
         """x [T, H] -> [T, H]: project, rotate Q and K, then attend over each request's prefix."""
         if self.gated:
             # Keep padding in the projection, then select the real rows with KV slots.
             query_and_gate, k, v = (
-                apply_per_request(projection, x, lengths)[: len(batch.positions)]
+                apply_per_request(projection, x, request_lengths)[: len(batch.positions)]
                 for projection in (self.q_proj, self.k_proj, self.v_proj)
             )
             # The checkpoint interleaves [Q0, gate0, Q1, gate1, ...]. Expose
@@ -478,10 +495,10 @@ class RotaryAttention(nn.Module):
             q, gate = query_and_gate.view(-1, self.num_q_heads, 2, self.head_dim).unbind(2)
             k = k.view(-1, self.num_kv_heads, self.head_dim)
             # Normalize within each head, then fold the head axis into the feature width.
-            q = apply_per_request(self.q_norm, q.contiguous(), lengths).flatten(1)
-            k = apply_per_request(self.k_norm, k, lengths).flatten(1)
+            q = apply_per_request(self.q_norm, q.contiguous(), request_lengths).flatten(1)
+            k = apply_per_request(self.k_norm, k, request_lengths).flatten(1)
         else:
-            sizes = [self.query_rows, self.kv_rows, self.kv_rows]
+            sizes = [self.q_width, self.kv_width, self.kv_width]
             q, k, v = self.qkv_proj(x).split(sizes, dim=-1)
             if self.q_norm is not None:
                 from flashinfer import rmsnorm
@@ -490,20 +507,21 @@ class RotaryAttention(nn.Module):
                 for tensor, norm in ((q, self.q_norm), (k, self.k_norm)):
                     heads = tensor.view(len(x), -1, self.head_dim)
                     rmsnorm(heads, norm.weight, norm.eps, out=heads)
+        # [3,T] for media, [B] shifted by rope_delta after media, otherwise [T].
         positions = (
             batch.rotary_positions if batch.rotary_positions is not None else batch.positions
         )
-        q, k = rope.forward(positions, q, k)
+        q, k = rope.rotate(positions, q, k)
         q = q.view(-1, self.num_q_heads, self.head_dim)  # [T, q_heads, head_dim]
         # The backend writes K/V at batch.kv_write_slots, then attends over each prefix.
-        output = backend.forward(q, k, v, self.layer_id, batch)  # [T, q_heads, head_dim]
+        output = backend.forward(q, k, v, self.cache_id, batch)  # [T, q_heads, head_dim]
         if self.gated:
             # Each attention feature has its own sigmoid gate. Qwen3.8 joins
             # 24 heads of width 256 here, then o_proj maps 6144 features to 5120.
             output = output * gate.sigmoid()
             if batch.prefill_padding:
                 output = F.pad(output, (0, 0, 0, 0, 0, batch.prefill_padding))
-        return apply_per_request(self.o_proj, output.flatten(1), lengths)  # [T, H]
+        return apply_per_request(self.o_proj, output.flatten(1), request_lengths)  # [T, H]
 
 
 class DecoderLayer(nn.Module):
@@ -530,28 +548,44 @@ class DecoderLayer(nn.Module):
         self.post_attention_layernorm = norm(config.hidden_size, config.rms_norm_eps)
         self.layer_id = layer_id
 
-    def forward(self, x, residual, batch, backend, rope, lengths=None):
+    def forward(self, x, residual, batch, backend, rope, request_lengths=None):
         """Return the branch output and residual separately for the next normalization."""
         with torch.cuda.nvtx.range(f"Layer_{self.layer_id}"):
-            x, residual = add_and_normalize(self.input_layernorm, x, residual, lengths)
+            x, residual = add_and_normalize(self.input_layernorm, x, residual, request_lengths)
             if self.linear_attn is not None:
-                x = self.linear_attn(x, batch, lengths)
+                x = self.linear_attn(x, batch, request_lengths)
             else:
-                x = self.self_attn(x, batch, backend, rope, lengths)
-            x, residual = add_and_normalize(self.post_attention_layernorm, x, residual, lengths)
-            return apply_per_request(self.mlp, x, lengths), residual
+                x = self.self_attn(x, batch, backend, rope, request_lengths)
+            x, residual = add_and_normalize(
+                self.post_attention_layernorm, x, residual, request_lengths
+            )
+            return apply_per_request(self.mlp, x, request_lengths), residual
 
 
-class DecoderModel(nn.Module):
-    """The part of the decoder stack that one pipeline stage holds.
+class DecoderForCausalLM(nn.Module):
+    """The decoder and its vocabulary head: a batch in, next-token logits out."""
 
-    The first stage embeds the tokens and the last applies the final norm. Between
-    stages, hidden states travel over NCCL. A single stage holds everything.
-    """
-
-    def __init__(self, config: ModelConfig, pp: DistributedInfo, *, fp32_decoder=False):
-        """Build only the embeddings, layers and final norm that this stage owns."""
+    def __init__(
+        self,
+        config: ModelConfig,
+        pp: DistributedInfo = DistributedInfo(0, 1),
+        *,
+        max_seq_len: int | None = None,
+        fp32_decoder: bool = False,
+    ):
+        """Build only this stage's layers and share one RoPE table across them."""
         super().__init__()
+        if config.architecture not in (
+            "LlamaForCausalLM",
+            "Qwen2ForCausalLM",
+            "Qwen3ForCausalLM",
+            "Qwen3MoeForCausalLM",
+            "Qwen3_5ForConditionalGeneration",
+            "MistralForCausalLM",
+            "Mistral3ForConditionalGeneration",
+        ):
+            raise ValueError(f"Unsupported model architecture: {config.architecture}")
+        self.reference = config.reference
         self.pp = pp
         self.fp32_decoder = fp32_decoder
         first, last = pp.rank == 0, pp.rank == pp.size - 1
@@ -587,6 +621,13 @@ class DecoderModel(nn.Module):
             self.layers.append(DecoderLayer(config, i, cache_id, linear=linear))
         norm = GemmaRMSNorm if config.is_qwen3_5 else nn.RMSNorm
         self.norm = norm(config.hidden_size, config.rms_norm_eps) if last else None
+        self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size) if last else None
+        embedding = self.embed_tokens
+        if config.tie_word_embeddings and self.lm_head is not None and embedding is not None:
+            self.lm_head.weight = embedding.weight  # One parameter, loaded once.
+        # Built inside the model's torch.device context and shared by every layer.
+        self.rope = RotaryEmbedding(config, max_seq_len) if self.num_full_layers else None
+        self.eval().requires_grad_(False)
 
     def _insert_visual_features(self, x: torch.Tensor, batch: Batch) -> None:
         """Replace placeholder embeddings with the matching rows of HF's merged features.
@@ -625,10 +666,12 @@ class DecoderModel(nn.Module):
                     x[batch_start:batch_end].index_copy_(0, chunk_rows.to(x.device), features)
             batch_start = batch_end
 
-    def forward(
-        self, batch: Batch, backend: AttentionBackend, rope: RotaryEmbedding | None, lengths=None
-    ):
-        """Final hidden states [T, H] on the last stage; None after sending them onward."""
+    def forward(self, batch: Batch, backend: AttentionBackend) -> torch.Tensor | None:
+        """Logits [requests, vocab] for the next token; None on all but the last pipeline stage."""
+        rope = self.rope
+        request_lengths = None
+        if self.reference and batch.size > 1:
+            request_lengths = [request.num_new_tokens for request in batch.requests]
         rank, last = self.pp.rank, self.pp.size - 1
         if rank == 0:
             x, residual = self.embed_tokens(batch.input_ids), None
@@ -662,65 +705,19 @@ class DecoderModel(nn.Module):
                 )
                 del parameters
             else:
-                x, residual = layer(x, residual, batch, backend, rope, lengths)
+                x, residual = layer(x, residual, batch, backend, rope, request_lengths)
         if pad:
             x, residual = x[:-pad], residual[:-pad]
         if rank < last:
             torch.distributed.send(x, rank + 1)
             torch.distributed.send(residual, rank + 1)
             return None
-        return add_and_normalize(self.norm, x, residual, lengths)[0]
-
-
-class DecoderForCausalLM(nn.Module):
-    """The decoder and its vocabulary head: a batch in, next-token logits out."""
-
-    def __init__(
-        self,
-        config: ModelConfig,
-        pp: DistributedInfo = DistributedInfo(0, 1),
-        *,
-        max_seq_len: int | None = None,
-        fp32_decoder: bool = False,
-    ):
-        """Build only this stage's layers and share one RoPE table across them."""
-        super().__init__()
-        if config.architecture not in (
-            "LlamaForCausalLM",
-            "Qwen2ForCausalLM",
-            "Qwen3ForCausalLM",
-            "Qwen3MoeForCausalLM",
-            "Qwen3_5ForConditionalGeneration",
-            "MistralForCausalLM",
-            "Mistral3ForConditionalGeneration",
-        ):
-            raise ValueError(f"Unsupported model architecture: {config.architecture}")
-        self.model = DecoderModel(config, pp, fp32_decoder=fp32_decoder)
-        is_last = pp.rank == pp.size - 1
-        self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size) if is_last else None
-        embedding = self.model.embed_tokens
-        if config.tie_word_embeddings and self.lm_head is not None and embedding is not None:
-            self.lm_head.weight = embedding.weight  # One parameter, loaded once.
-        # Built inside the model's torch.device context and shared by every layer.
-        self.rope = RotaryEmbedding(config, max_seq_len) if self.model.num_full_layers else None
-        self.eval().requires_grad_(False)
-
-    def forward(self, batch: Batch, backend: AttentionBackend) -> torch.Tensor | None:
-        """Logits [requests, vocab] for the next token; None on all but the last pipeline stage."""
-        from nanosgl.attention import SDPABackend
-
-        # Choosing paged decode must not change the BF16 projections during SDPA prefill.
-        lengths = None
-        if isinstance(backend, SDPABackend) and batch.size > 1 and not self.model.fp32_decoder:
-            lengths = [request.num_new_tokens for request in batch.requests]
-        x = self.model(batch, backend, self.rope, lengths)
-        if x is None:  # A later pipeline stage produces the logits.
-            return None
+        x = add_and_normalize(self.norm, x, residual, request_lengths)[0]
         if batch.is_prefill:
             # Prefill produces T hidden states, but only the last token of each
             # request needs a vocabulary projection. Intermediate chunks discard it.
             x = x[batch.last_token_indices]  # [T, H] -> [requests, H]
-        return apply_per_request(self.lm_head, x, 1 if lengths else None)
+        return apply_per_request(self.lm_head, x, 1 if request_lengths else None)
 
 
 # ---------------------------------------------------------------------------
@@ -842,6 +839,7 @@ def load_weights(model: nn.Module, model_path: str, config: ModelConfig, pp: Dis
                 target, projection = (
                     (key, None) if config.is_qwen3_5 else _resolve_packed_parameter(key)
                 )
+                target = target.removeprefix("model.")
                 if target not in parameters:
                     raise KeyError(f"Checkpoint tensor {name} has no parameter {target}")
                 # A repeated slice could stand in for a missing one of equal size.

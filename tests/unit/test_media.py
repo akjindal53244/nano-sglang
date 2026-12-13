@@ -97,13 +97,13 @@ def test_grid_and_decode_offset(media):
     assert prompt.inputs["image_grid_thw"].tolist() == [[1, 4, 6]]
     assert prompt.inputs["pixel_values"].shape == (24, 1536)
     start = prompt.input_ids.index(media.config.image_token_id)
-    assert (prompt.positions[:, start : start + 6] - start).tolist() == [
+    assert (prompt.rotary_positions[:, start : start + 6] - start).tolist() == [
         [0, 0, 0, 0, 0, 0],
         [0, 0, 0, 1, 1, 1],
         [0, 1, 2, 0, 1, 2],
     ]
-    assert prompt.delta == -3
-    assert prompt.positions[:, -1].tolist() == [len(prompt) - 4] * 3
+    assert prompt.rope_delta == -3
+    assert prompt.rotary_positions[:, -1].tolist() == [len(prompt) - 4] * 3
 
 
 def test_offline_chat_prepares_the_whole_batch_before_submission(media):
@@ -113,6 +113,7 @@ def test_offline_chat_prepares_the_whole_batch_before_submission(media):
     llm = object.__new__(LLM)
     llm.encoder, llm.tokenizer = media, media.tokenizer
     llm.scheduler = Mock(idle=True)
+    llm.scheduler.config.hf_config = media.config
     text_chat = [{"role": "user", "content": "Hello"}]
     image_chat = make_chat_messages({"type": "image", "image": Image.new("RGB", (96, 64), "red")})
     sampling_params = SamplingParams(max_tokens=2)
@@ -125,7 +126,7 @@ def test_offline_chat_prepares_the_whole_batch_before_submission(media):
     text_submission, image_submission = llm.scheduler.submit.call_args_list
     assert isinstance(text_submission.args[1], list)
     assert isinstance(image_submission.args[1], MediaPrompt)
-    assert image_submission.args[1].delta == -3
+    assert image_submission.args[1].rope_delta == -3
     llm.scheduler.config.hf_config = media.config
     with pytest.raises(ValueError):
         llm.generate([replace(image_submission.args[1], inputs={})], sampling_params)
@@ -147,7 +148,9 @@ def test_offline_chat_releases_pixels_after_prefill(media):
         llm.scheduler.idle = True
         return []
 
-    llm.scheduler = SimpleNamespace(idle=True, submit=submit, step=step)
+    llm.scheduler = SimpleNamespace(
+        idle=True, submit=submit, step=step, config=SimpleNamespace(hf_config=media.config)
+    )
     chat = make_chat_messages({"type": "image", "image": Image.new("RGB", (64, 64))})
     llm.chat([chat, chat], SamplingParams())
 
@@ -362,9 +365,9 @@ def test_malformed_processor_output(media):
         with pytest.raises(ValueError):
             replace(prompt, inputs={**prompt.inputs, key: value}).validate(media.config)
     with pytest.raises(ValueError):
-        replace(prompt, delta=prompt.delta + 1).validate(media.config)
+        replace(prompt, rope_delta=prompt.rope_delta + 1).validate(media.config)
     with pytest.raises(ValueError):
-        replace(prompt, positions=prompt.positions[:2]).validate(media.config)
+        replace(prompt, rotary_positions=prompt.rotary_positions[:2]).validate(media.config)
 
 
 def test_huge_video_grid_rejected_before_expanding_time_slices(media):
@@ -389,3 +392,14 @@ def test_grid_order_and_shared_pixel_budget(media, monkeypatch):
     monkeypatch.setattr("nanosgl.media.MAX_PIXELS", 64 * 96)
     with pytest.raises(ValueError, match="image pixels"):
         media.encode(make_chat_messages(*images))
+
+
+def test_16bit_png_uses_the_processor_pixel_range():
+    from nanosgl.media import _decode_image
+
+    encoded = BytesIO()
+    Image.new("I;16", (64, 64), 40000).save(encoded, format="PNG")
+    pixels, remaining = _decode_image(encoded, 4096)
+    assert remaining == 0
+    assert pixels.dtype == torch.uint8 and pixels.shape == (3, 64, 64)
+    assert torch.all(pixels == 40000 // 256)

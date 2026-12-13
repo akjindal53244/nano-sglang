@@ -56,7 +56,8 @@ def build_rope_table(rope_scaling, base=BASE):
         rotary_dim=HEAD_DIM,
         rope_theta=base,
         max_position=MAX_POSITION,
-        rope_scaling=rope_scaling,
+        rope_parameters=rope_scaling,
+        reference=False,
         is_qwen3_5=False,
     )
     return RotaryEmbedding(config).cos_sin_cache
@@ -120,11 +121,11 @@ def test_llama3_rope_without_a_transition_band_cuts_off_sharply():
 
     Like SGLang, slow that wave down with the longer ones.
     """
-    config = SimpleNamespace(rotary_dim=HEAD_DIM, rope_theta=BASE, rope_scaling=None)
+    config = SimpleNamespace(rotary_dim=HEAD_DIM, rope_theta=BASE, rope_parameters=None)
     plain, _ = compute_rope_frequencies(config)
     waves = 2 * math.pi / plain
     limit = waves[9].item()
-    config.rope_scaling = {
+    config.rope_parameters = {
         **LLAMA3,
         "low_freq_factor": 4.0,
         "original_max_position_embeddings": 4 * limit,
@@ -290,10 +291,23 @@ def test_prefill_projects_only_the_last_token_of_each_request():
     decoder = object.__new__(DecoderForCausalLM)
     torch.nn.Module.__init__(decoder)
     decoder.rope, decoder.lm_head = None, lambda hidden: hidden
-    decoder.model = lambda batch, backend, rope, lengths: torch.arange(5.0).unsqueeze(1)
-    prefill = SimpleNamespace(is_prefill=True, last_token_indices=torch.tensor([2, 4]))
+    decoder.reference = decoder.fp32_decoder = False
+    decoder.pp = DistributedInfo(0, 1)
+    decoder.visual, decoder.layers = None, []
+    decoder.embed_tokens = torch.nn.Identity()
+    from nanosgl.model import GemmaRMSNorm
+
+    decoder.norm = GemmaRMSNorm(1, 1e-6)
+    decoder.norm.forward = lambda x: x
+    prefill = SimpleNamespace(
+        is_prefill=True,
+        last_token_indices=torch.tensor([2, 4]),
+        prefill_padding=0,
+        input_ids=torch.arange(5.0).unsqueeze(1),
+    )
     assert decoder.forward(prefill, None).flatten().tolist() == [2, 4]  # Two prompts: 3 + 2.
-    assert decoder.forward(SimpleNamespace(is_prefill=False), None).shape == (5, 1)  # Decode.
+    prefill.is_prefill = False
+    assert decoder.forward(prefill, None).shape == (5, 1)  # Decode.
 
 
 @pytest.mark.parametrize("num_layers,stages", [(28, 2), (28, 3), (7, 3), (4, 4)])
@@ -331,7 +345,7 @@ def make_tiny_config(architecture="LlamaForCausalLM", tie=False, **sizes):
     }  # fmt: skip
     return SimpleNamespace(
         architecture=architecture, rms_norm_eps=1e-6, tie_word_embeddings=tie, num_experts=2,
-        is_qwen3_5=False, layer_types=(),
+        reference=False, is_qwen3_5=False, layer_types=(),
         num_experts_per_tok=1, norm_topk_prob=True,
         **{**defaults, **sizes},
     )  # fmt: skip
@@ -398,8 +412,8 @@ def test_weight_loading_fills_every_parameter_or_fails(
     model = load()
     head = tensors["model.embed_tokens.weight" if tie else "lm_head.weight"]
     assert torch.equal(model.lm_head.weight, head)
-    assert (model.lm_head.weight is model.model.embed_tokens.weight) == tie
-    packed = model.model.layers[0].self_attn.qkv_proj.weight
+    assert (model.lm_head.weight is model.embed_tokens.weight) == tie
+    packed = model.layers[0].self_attn.qkv_proj.weight
     assert torch.equal(packed[4:6], tensors["model.layers.0.self_attn.k_proj.weight"])
 
     # A multimodal checkpoint: the text decoder has a prefix, and vision weights are skipped.
@@ -463,7 +477,9 @@ def test_every_architecture_keeps_its_checkpoint_keys_and_shapes(
         expected.update({f"model.layers.{i}.{name}": shape for name, shape in layer.items()})
     assert not model.training
     assert all(not parameter.requires_grad for parameter in model.parameters())
-    assert {key: tuple(value.shape) for key, value in model.state_dict().items()} == expected
+    assert {key: tuple(value.shape) for key, value in model.state_dict().items()} == {
+        k.removeprefix("model."): v for k, v in expected.items()
+    }
 
 
 @torch.inference_mode()

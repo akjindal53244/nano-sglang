@@ -29,7 +29,7 @@ class FakeEngine(Engine):
 
     def __init__(self, config, num_pages, max_seq_len):
         """Use dictionaries for KV storage and the expected token history per request."""
-        self.config, self.max_seq_len = config, max_seq_len
+        self.config, self.max_context_len = config, max_seq_len
         self.page_table = torch.zeros((config.max_running_req + 1, 64), dtype=torch.int32)
         self.page_table[-1].fill_(num_pages * config.page_size)  # The padding row's dummy page.
         self.padding_request = Request(
@@ -45,6 +45,7 @@ class FakeEngine(Engine):
         self.attention = {"prefill": self, "decode": self}
         self.kv_slots = {}
         self.token_history = {}
+        self.state_owners = {}
 
     def pad_batch(self, batch):
         """Pad decode batches to a multiple of four, as captured graphs pad them."""
@@ -72,6 +73,13 @@ class FakeEngine(Engine):
             self.kv_slots[slot] = (token, position)
         sampled_ids = []
         for request, read_slots in zip(batch.requests, batch.attn_metadata):
+            if self.config.cache_type == "naive":
+                # A resumed GDN chunk must find exactly this request's previous state.
+                if request.cached_len:
+                    assert self.state_owners[request.table_row] == (request.uid, request.cached_len)
+                    if batch.is_prefill and self.config.reference:
+                        assert batch.size == 1
+                self.state_owners[request.table_row] = request.uid, request.scheduled_len
             expected_tokens = self.token_history[request.uid][: request.scheduled_len]
             assert request.num_new_tokens >= 1
             assert [self.kv_slots[slot] for slot in read_slots.tolist()] == [
@@ -84,7 +92,7 @@ class FakeEngine(Engine):
         return torch.nn.functional.one_hot(torch.tensor(sampled_ids), num_classes=8).float()
 
 
-def make_scheduler(page_size, num_pages, max_running_requests, max_prefill_tokens, overlap):
+def make_scheduler(page_size, num_pages, max_running_requests, max_prefill_tokens, overlap, mode):
     """Build a CPU scheduler around a FakeEngine and a real KVCacheManager."""
     config = Config(
         "unused",
@@ -92,13 +100,15 @@ def make_scheduler(page_size, num_pages, max_running_requests, max_prefill_token
         max_running_req=max_running_requests,
         max_extend_tokens=max_prefill_tokens,
         overlap=overlap,
+        reference=mode == "reference",
+        cache_type="radix" if mode == "radix" else "naive",
     )
     object.__setattr__(config, "model_config", SimpleNamespace(vocab_size=8))
     scheduler = object.__new__(Scheduler)
     scheduler.config, scheduler.device, scheduler.stream = config, torch.device("cpu"), None
     scheduler.engine = FakeEngine(config, num_pages, max_seq_len=min(24, num_pages * page_size))
     page_table = scheduler.engine.page_table
-    scheduler.cache_manager = KVCacheManager(num_pages, page_size, page_table, "radix")
+    scheduler.cache_manager = KVCacheManager(num_pages, page_size, page_table, config.cache_type)
     scheduler.free_rows, scheduler.eos_token_ids = list(range(max_running_requests)), {EOS_TOKEN_ID}
     scheduler.pending, scheduler.running, scheduler.rejected, scheduler.aborted = [], [], [], []
     scheduler.in_flight = None
@@ -109,7 +119,8 @@ def check_cache_ownership(scheduler):
     """Check each row and page has one owner and each lock has the expected holders."""
     cache = scheduler.cache_manager
     prefix_tree = cache.prefix_cache
-    prefix_tree.check_integrity()
+    if prefix_tree:
+        prefix_tree.check_integrity()
     requests = scheduler.pending + scheduler.running
     requests += scheduler.in_flight.requests if scheduler.in_flight else []
     active_requests = {
@@ -120,14 +131,14 @@ def check_cache_ownership(scheduler):
     rows = scheduler.free_rows + [request.table_row for request in active_requests]
     assert sorted(rows) == list(range(scheduler.config.max_running_req))
 
-    cached_nodes, stack = [], [prefix_tree.root_node]
+    cached_nodes, stack = [], [prefix_tree.root_node] if prefix_tree else []
     while stack:
         children = list(stack.pop().children.values())
         cached_nodes.extend(children)
         stack.extend(children)
 
     page_size = cache.page_size
-    page_starts = cache.free_pages.tolist()
+    page_starts = cache.free_page_starts.tolist()
     for node in cached_nodes:
         page_starts.extend(node.kv_slots[::page_size].tolist())
     lock_counts = Counter()
@@ -135,14 +146,16 @@ def check_cache_ownership(scheduler):
         prefix = request.cached_prefix
         allocated_tokens = align_ceil(request.cached_len, page_size)
         row = scheduler.engine.page_table[request.table_row]
-        assert row[: prefix.prefix_length].tolist() == prefix.collect_kv_slots().tolist()
-        page_starts.extend(row[prefix.prefix_length : allocated_tokens : page_size].tolist())
+        prefix_length = prefix.prefix_length if prefix else 0
+        if prefix:
+            assert row[:prefix_length].tolist() == prefix.collect_kv_slots().tolist()
+        page_starts.extend(row[prefix_length:allocated_tokens:page_size].tolist())
         node = prefix
-        while node.parent is not None:
+        while node is not None and node.parent is not None:
             lock_counts[id(node)] += 1
             node = node.parent
     assert sorted(page_starts) == [page * page_size for page in range(cache.num_pages)]
-    assert all(node.ref_count == lock_counts[id(node)] for node in cached_nodes)
+    assert all(node.lock_count == lock_counts[id(node)] for node in cached_nodes)
     remaining_kv_tokens = sum(
         align_ceil(request.max_total_len - 1, page_size) - align_ceil(request.cached_len, page_size)
         for request in active_requests
@@ -150,8 +163,11 @@ def check_cache_ownership(scheduler):
     assert remaining_kv_tokens <= cache.available_tokens  # No admitted request can run out of KV.
 
 
+@pytest.mark.parametrize("mode", ["radix", "serving", "reference"])
 @pytest.mark.parametrize("seed", range(40))
-def test_random_traffic_delivers_each_requests_own_tokens_and_leaks_nothing(seed, monkeypatch):
+def test_random_traffic_delivers_each_requests_own_tokens_and_leaks_nothing(
+    seed, mode, monkeypatch
+):
     """Under random submits and aborts, each request gets its own tokens and finish reason.
 
     After every step each row and page has one owner. At the end nothing is left running.
@@ -164,13 +180,15 @@ def test_random_traffic_delivers_each_requests_own_tokens_and_leaks_nothing(seed
         num_pages=rng.choice([6, 12, 24]),
         max_running_requests=rng.choice([1, 3, 6]),
         max_prefill_tokens=rng.choice([2, 5, 64]),
+        mode=mode,
         overlap=rng.random() < 0.7,
     )
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: scheduler.engine.stream)
     token_history = scheduler.engine.token_history
     prompts, sampling_params, delivered_tokens = {}, {}, {}
     finished_ids, aborted_ids = set(), set()
-    for step in range(300):
+    # Without prefix reuse, a single row can take more than 300 steps to drain.
+    for step in range(80 + 80 * (scheduler.engine.max_context_len + 1)):
         if step < 80 and rng.random() < 0.7:
             request_id = len(prompts)
             # Prefixes of one sequence share KV. A prompt of 30 tokens is over the limit.
@@ -191,7 +209,7 @@ def test_random_traffic_delivers_each_requests_own_tokens_and_leaks_nothing(seed
         for output in scheduler.step():
             request_id = output.uid
             prompt_length = len(prompts[request_id])
-            remaining_context = scheduler.engine.max_seq_len - prompt_length
+            remaining_context = scheduler.engine.max_context_len - prompt_length
             assert request_id not in finished_ids
             if output.error:
                 assert not prompts[request_id] or remaining_context < 1
@@ -217,4 +235,6 @@ def test_random_traffic_delivers_each_requests_own_tokens_and_leaks_nothing(seed
         check_cache_ownership(scheduler)
         if scheduler.idle:  # As the serving loop does: nothing may be left with a request.
             scheduler.cache_manager.check_integrity()
+            if step >= 80:
+                break
     assert scheduler.idle and finished_ids | aborted_ids == set(prompts)

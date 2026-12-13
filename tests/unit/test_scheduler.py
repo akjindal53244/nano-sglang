@@ -35,7 +35,7 @@ def scheduler():
     table[8].fill_(16)  # Slot 16 is one past the four real pages of four tokens.
     scheduler.engine = SimpleNamespace(
         page_table=table,
-        max_seq_len=16,
+        max_context_len=16,
         stream=None,
         graph_runner=runner,
         attention={"prefill": Mock(), "decode": Mock()},
@@ -90,10 +90,10 @@ def test_admission_reserves_whole_pages_for_short_requests(scheduler):
     assert len(batch.requests) == 4  # Four physical pages, not sixteen one-token slots.
     assert len(scheduler.pending) == 3
     scheduler.cache_manager.allocate_paged(batch.requests)
-    assert scheduler.cache_manager.free_pages.numel() == 0
+    assert scheduler.cache_manager.free_page_starts.numel() == 0
     for request in batch.requests:
         request.advance_after_forward()
-        scheduler._free_request(request)
+        scheduler._retire_request(request)
     scheduler.cache_manager.check_integrity()
 
 
@@ -113,7 +113,7 @@ def test_prepared_batch_owns_its_flattened_inputs_kv_slots_and_sampling_tensors(
         4,
         5,
     ]  # Each request writes KV to its own page.
-    assert batch.request_rows.tolist() == [request.table_row for request in batch.requests]
+    assert batch.table_rows.tolist() == [request.table_row for request in batch.requests]
     # An overlapped forward samples after step() returns, so the batch keeps these alive.
     assert batch.sampling_args.temperatures.tolist() == [0.5, 1.0]
     assert batch.sampling_args.greedy_mask.tolist() == [False, True]
@@ -122,7 +122,7 @@ def test_prepared_batch_owns_its_flattened_inputs_kv_slots_and_sampling_tensors(
 def test_mixed_batch_keeps_logical_and_rotary_positions_separate(scheduler):
     """A visual prefix shortens only its own rotary coordinates on the next step."""
     visual_positions = torch.tensor([[0, 0, 0, 0], [0, 0, 1, 1], [0, 1, 0, 1]])
-    media = SimpleNamespace(positions=visual_positions, delta=-2)
+    media = SimpleNamespace(rotary_positions=visual_positions, rope_delta=-2)
     visual = Request(0, [5] * 4, SamplingParams(), table_row=0, media=media)
     text = Request(1, [8, 9], SamplingParams(), table_row=1)
     batch = Batch([visual, text], "prefill")
@@ -154,7 +154,7 @@ def test_graph_padding_rows_write_only_to_the_dummy_page(scheduler):
 
     batch = Batch([first, second], "decode")
     scheduler._prepare_batch(batch)
-    assert batch.request_rows.tolist() == [first.table_row, second.table_row, 8, 8]
+    assert batch.table_rows.tolist() == [first.table_row, second.table_row, 8, 8]
     assert batch.positions.tolist() == [3, 2, 0, 0]  # Each request's next position.
     live_slots = [int(table[first.table_row, 3]), int(table[second.table_row, 2])]
     assert batch.kv_write_slots.tolist() == [*live_slots, 16, 16]
@@ -173,13 +173,13 @@ def test_chunked_prefill_splits_the_prompt_and_keeps_one_row(scheduler):
         simulate_forward(scheduler, request)
     assert len(rows) == 1
     assert not scheduler.pending
-    scheduler._free_request(request)
+    scheduler._retire_request(request)
     assert_everything_is_released(scheduler)
 
 
 def test_hybrid_prefill_keeps_chunk_boundaries_independent_of_neighbours(scheduler):
     """Two short prompts share a batch. A long one keeps its own 5 + 1 split."""
-    object.__setattr__(scheduler.config, "attention_backend", "sdpa")
+    object.__setattr__(scheduler.config, "reference", True)
     object.__setattr__(scheduler.config, "max_extend_tokens", 5)
     for uid, length in enumerate([2, 1, 6, 2]):
         scheduler.submit(uid, [uid] * length, SamplingParams(max_tokens=1))
@@ -190,7 +190,7 @@ def test_hybrid_prefill_keeps_chunk_boundaries_independent_of_neighbours(schedul
         for request in batch.requests:
             simulate_forward(scheduler, request)
             if not request.is_intermediate_prefill:
-                scheduler._free_request(request)
+                scheduler._retire_request(request)
     assert_everything_is_released(scheduler)
 
 
@@ -411,7 +411,7 @@ def test_stop_tokens_come_from_every_config(tmp_path):
 def test_text_token_policy_distinguishes_eos_media_and_padding(scheduler):
     """An added EOS is usable even when the model has spare logits past the tokenizer."""
     from nanosgl.engine import BatchSamplingArgs, sample
-    from nanosgl.scheduler import get_unsupported_text_ids
+    from nanosgl.scheduler import get_excluded_token_ids
 
     hf_config = SimpleNamespace(text_config=SimpleNamespace(vocab_size=8), image_token_id=3)
     tokenizer = SimpleNamespace(
@@ -423,7 +423,7 @@ def test_text_token_policy_distinguishes_eos_media_and_padding(scheduler):
             "<end>": 5,
         }
     )
-    excluded_ids = get_unsupported_text_ids(hf_config, tokenizer)
+    excluded_ids = get_excluded_token_ids(hf_config, tokenizer)
     assert excluded_ids == {2, 3, 4, 6, 7}
     scheduler.excluded_ids = frozenset(excluded_ids)
     for uid, token in enumerate(sorted(excluded_ids)):

@@ -17,14 +17,13 @@ from __future__ import annotations
 from functools import partial
 
 import torch
-import triton
-import triton.language as tl
 from nanosgl.config import ModelConfig
 from nanosgl.core import Batch
 from nanosgl.distributed import get_tp_info
 from nanosgl.model import (
     ColumnParallelLinear,
     GatheredLinear,
+    RowParallelLinear,
     apply_per_request,
     load_shard,
 )
@@ -47,7 +46,7 @@ class RecurrentStatePool:
         key_heads, value_heads = _get_local_head_counts(config)
         key_head_dim, value_head_dim = config.linear_key_head_dim, config.linear_value_head_dim
         channels = 2 * key_heads * key_head_dim + value_heads * value_head_dim
-        self.conv = torch.empty(
+        self.conv_states = torch.zeros(
             num_layers,
             num_slots,
             channels,
@@ -55,7 +54,7 @@ class RecurrentStatePool:
             device=device,
             dtype=dtype,
         )
-        self.ssm = torch.empty(
+        self.recurrent_states = torch.zeros(
             num_layers,
             num_slots,
             value_heads,
@@ -69,31 +68,34 @@ class RecurrentStatePool:
 class GatedDeltaNet(nn.Module):
     """A causal convolution and gated delta rule in place of full self-attention."""
 
-    def __init__(self, config: ModelConfig, layer_id: int):
+    def __init__(self, config: ModelConfig, cache_id: int):
         """Keep the checkpoint's projections separate and shard complete head groups."""
         super().__init__()
-        self.layer_id = layer_id  # Compact index among this stage's linear layers.
+        self.reference = config.reference
+        self.reference_tp_size = get_tp_info().size if config.reference else 1
+        self.cache_id = cache_id  # Compact index among this stage's linear layers.
         key_heads, value_heads = _get_local_head_counts(config)
         key_head_dim, value_head_dim = config.linear_key_head_dim, config.linear_value_head_dim
         key_width = key_heads * key_head_dim
         value_width = value_heads * value_head_dim
         self.qkv_widths = (key_width, key_width, value_width)
         channels, hidden = sum(self.qkv_widths), config.hidden_size
-        self.in_proj_qkv = ColumnParallelLinear(hidden, channels)
+        self.in_proj_qkv = ColumnParallelLinear(hidden, channels, reference=config.reference)
         self.conv1d = nn.Conv1d(
             channels, channels, config.linear_conv_kernel_dim, groups=channels, bias=False
         )
         self.in_proj_qkv.weight.weight_loader = self.conv1d.weight.weight_loader = self._load_qkv
-        self.in_proj_z = ColumnParallelLinear(hidden, value_width)
-        self.in_proj_b = ColumnParallelLinear(hidden, value_heads)
-        self.in_proj_a = ColumnParallelLinear(hidden, value_heads)
+        self.in_proj_z = ColumnParallelLinear(hidden, value_width, reference=config.reference)
+        self.in_proj_b = ColumnParallelLinear(hidden, value_heads, reference=config.reference)
+        self.in_proj_a = ColumnParallelLinear(hidden, value_heads, reference=config.reference)
         self.A_log = nn.Parameter(torch.empty(value_heads, dtype=torch.float32))
         self.dt_bias = nn.Parameter(torch.empty(value_heads))
         self.A_log.weight_loader = self.dt_bias.weight_loader = partial(
             load_shard, tp=get_tp_info()
         )
         self.norm = nn.RMSNorm(value_head_dim, config.rms_norm_eps)
-        self.out_proj = GatheredLinear(config.linear_num_value_heads * value_head_dim, hidden)
+        projection = GatheredLinear if config.reference else RowParallelLinear
+        self.out_proj = projection(config.linear_num_value_heads * value_head_dim, hidden)
 
     def _load_qkv(self, parameter: nn.Parameter, value: torch.Tensor, projection=None) -> int:
         """Both projection and convolution store all Q, then all K, then all V."""
@@ -109,34 +111,35 @@ class GatedDeltaNet(nn.Module):
             for destination, source in zip(parameter.split(self.qkv_widths), projections)
         )
 
-    def forward(self, x: torch.Tensor, batch: Batch, lengths=None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, batch: Batch, request_lengths=None) -> torch.Tensor:
         """Update this layer's slots in place and return the projected [T, hidden] branch."""
-        history = batch.state_pool.conv[self.layer_id]  # [slots, QKV channels, 3]
-        state = batch.state_pool.ssm[self.layer_id]  # [slots, Hv, Dk, Dv]
+        history = batch.state_pool.conv_states[self.cache_id]  # [slots, QKV channels, 3]
+        state = batch.state_pool.recurrent_states[self.cache_id]  # [slots, Hv, Dk, Dv]
         # The two narrow projections (48 outputs on 27B) can use a different
         # BF16 reduction for a chunk. Give them the original matrix height.
         # Discard the extra rows before any token can affect recurrent state.
-        prompt_length = batch.split_prompt_len
         gate_inputs = x
-        if prompt_length > len(x) and x.dtype == torch.bfloat16:
-            gate_inputs = F.pad(x, (0, 0, 0, prompt_length - len(x)))
+        if self.reference and batch.is_prefill and batch.size == 1:
+            prompt_length = batch.requests[0].prompt_len
+            if prompt_length > len(x):
+                gate_inputs = F.pad(x, (0, 0, 0, prompt_length - len(x)))
         # Each [T, Hv] gate has one scalar per token and value head.
         # A_log and dt_bias [Hv] broadcast across tokens. Keep log decay in FP32.
-        a = apply_per_request(self.in_proj_a, gate_inputs, lengths)[: len(x)].float()
+        a = apply_per_request(self.in_proj_a, gate_inputs, request_lengths)[: len(x)].float()
         dt = F.softplus(a + self.dt_bias.float())
         log_decay = -self.A_log.exp() * dt
         # Match the native checkpoint computation: sigmoid rounds to the model dtype.
-        beta = apply_per_request(self.in_proj_b, gate_inputs, lengths)[: len(x)].sigmoid()
+        beta = apply_per_request(self.in_proj_b, gate_inputs, request_lengths)[: len(x)].sigmoid()
         del gate_inputs
-        recurrent_output = apply_gated_delta(
-            apply_per_request(self.in_proj_qkv, x, lengths),
+        recurrent_output = run_conv_and_delta_rule(
+            apply_per_request(self.in_proj_qkv, x, request_lengths),
             self.conv1d.weight,
             log_decay,
             beta,
             history,
             state,
             batch,
-            self.out_proj.tp_size,
+            self.reference_tp_size,
         )
         # Restore extra prefill rows only after the recurrence has advanced real tokens.
         padding_rows = len(x) - len(recurrent_output)
@@ -144,9 +147,9 @@ class GatedDeltaNet(nn.Module):
             recurrent_output = F.pad(recurrent_output, (0, 0, 0, 0, 0, padding_rows))
         # The output gate z has one value per feature. Normalize each head
         # separately in [T, Hv, Dv], then join the heads into [T, Hv * Dv].
-        z = apply_per_request(self.in_proj_z, x, lengths).view_as(recurrent_output)
+        z = apply_per_request(self.in_proj_z, x, request_lengths).view_as(recurrent_output)
         gated = self._normalize_and_gate(recurrent_output, z)
-        return apply_per_request(self.out_proj, gated.flatten(1), lengths)
+        return apply_per_request(self.out_proj, gated.flatten(1), request_lengths)
 
     def _normalize_and_gate(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
         """GDN uses a plain scale per value feature and a SiLU gate after normalization."""
@@ -157,7 +160,7 @@ class GatedDeltaNet(nn.Module):
         return (self.norm.weight * normalized.to(x.dtype) * F.silu(z.float())).to(x.dtype)
 
 
-def apply_delta_rule(q, k, v, g, beta, state, split_prompt_len=0, tp_size=1):
+def apply_delta_rule(q, k, v, g, beta, state, is_prefill=False, tp_size=1):
     """Use FLA for BF16 on CUDA and the explicit recurrence for FP32 or CPU.
 
     For B sequences of length L, q and k are [B, L, Hk, Dk]. The values v and
@@ -170,7 +173,7 @@ def apply_delta_rule(q, k, v, g, beta, state, split_prompt_len=0, tp_size=1):
             fused_recurrent_gated_delta_rule,
         )
 
-        decoding = not split_prompt_len and q.size(1) == 1 and state is not None
+        decoding = not is_prefill and q.size(1) == 1 and state is not None
         rule = fused_recurrent_gated_delta_rule if decoding else chunk_gated_delta_rule
         # FLA tunes the prefill reduction using the number of heads. Preserve
         # that count even with TP. Heads never interact, so the extra heads
@@ -205,6 +208,7 @@ def apply_delta_rule(q, k, v, g, beta, state, split_prompt_len=0, tp_size=1):
         """Normalize over Dk, then pair each query or key with its value heads."""
         unit = x.float() * torch.rsqrt(x.float().square().sum(-1, keepdim=True) + 1e-6)
         # Qwen3.8 uses three consecutive value heads per key. FLA does this internally.
+        # [B,L,Hk,Dk] -> [B,L,Hv,Dk]. Three consecutive value heads share a key.
         return unit.repeat_interleave(v.size(2) // x.size(2), dim=2)
 
     if state is None:
@@ -224,7 +228,9 @@ def apply_delta_rule(q, k, v, g, beta, state, split_prompt_len=0, tp_size=1):
     return torch.stack(outputs, 1).to(q.dtype), state
 
 
-def apply_gated_delta(packed_qkv, conv_weight, g, beta, history, state, batch: Batch, tp_size=1):
+def run_conv_and_delta_rule(
+    packed_qkv, conv_weight, g, beta, history, state, batch: Batch, tp_size=1
+):
     """Map packed [T, Q+K+V] to [T, Hv, Dv] without mixing request histories."""
     _, value_heads, key_head_dim, value_head_dim = state.shape
     value_width = value_heads * value_head_dim
@@ -235,6 +241,7 @@ def apply_gated_delta(packed_qkv, conv_weight, g, beta, history, state, batch: B
         # Conv1d slides over the last axis. Three previous raw rows let the
         # width-four filter produce L outputs, even for a single decode token.
         channels_first = inputs.transpose(1, 2)  # [B, channels, L]
+        # [B, channels, 3 + L]. The last three raw columns become the next history.
         window = (
             F.pad(channels_first, (3, 0))
             if previous_history is None
@@ -251,7 +258,7 @@ def apply_gated_delta(packed_qkv, conv_weight, g, beta, history, state, batch: B
             log_decay,
             update_weight,
             previous_state,
-            batch.split_prompt_len,
+            batch.is_prefill,
             tp_size,
         )
         return output, window[:, :, -3:], next_state
@@ -260,8 +267,13 @@ def apply_gated_delta(packed_qkv, conv_weight, g, beta, history, state, batch: B
         # Prefill processes one prompt slice at a time as [1, L, channels].
         # A reused slot starts fresh unless this chunk continues its own prompt.
         outputs = []
-        for slot, rows, resume in batch.prefill_chunks:
-            slot_slice = slice(slot, slot + 1)
+        start = 0
+        for request in batch.requests:
+            end = start + request.num_new_tokens
+            rows = slice(start, end)
+            start = end
+            resume = request.cached_len > 0
+            slot_slice = slice(request.table_row, request.table_row + 1)
             output, next_history, next_state = advance(
                 packed_qkv[None, rows],
                 g[None, rows],
@@ -273,54 +285,16 @@ def apply_gated_delta(packed_qkv, conv_weight, g, beta, history, state, batch: B
             outputs.append(output[0])
         return torch.cat(outputs)
 
-    # Decode processes one token per request as [B, 1, channels]. The
-    # graph always reads slots from the same address, but their owners change.
-    slots = batch.request_rows
+    # Decode reads [B, 1, channels] in batch order. Only padding rows
+    # can repeat an index. They share scratch space no request ever owns.
+    rows = batch.table_rows
     output, next_history, next_state = advance(
         packed_qkv[:, None],
         g[:, None],
         beta[:, None],
-        copy_state_rows(history, slots),
-        copy_state_rows(state, slots),
+        history.index_select(0, rows),
+        state.index_select(0, rows),
     )
-    copy_state_rows(history, slots, update=next_history)
-    copy_state_rows(state, slots, update=next_state)
-    # Drop the length-one axis. Broadcast the [B, 1, 1] padding mask
-    # over every head and feature of the [B, Hv, Dv] decode result.
-    return output[:, 0].masked_fill((slots < 0)[:, None, None], 0)
-
-
-def copy_state_rows(pool, slots, update=None):
-    """Gather live states, or scatter their updates, ignoring graph padding in both directions.
-
-    Boolean indexing changes shape with the number of live rows. Only this copy
-    needs a custom GPU kernel so graph replay can change that count at runtime.
-    """
-    write = update is not None
-    rows = update.contiguous() if write else pool.new_empty(len(slots), *pool.shape[1:])
-    if pool.is_cuda:
-        width = rows[0].numel()
-        _copy_rows[(len(slots), triton.cdiv(width, 1024))](pool, rows, slots, width, 1024, write)
-    else:
-        live = slots >= 0
-        if write:
-            pool[slots[live].long()] = rows[live]
-        else:
-            rows.zero_()
-            rows[live] = pool[slots[live].long()]
-    return rows
-
-
-@triton.jit
-def _copy_rows(Pool, Rows, Slots, width: tl.constexpr, block: tl.constexpr, write: tl.constexpr):
-    """A negative slot reads zeros and writes nothing, even during graph capture."""
-    row = tl.program_id(0).to(tl.int64)
-    slot = tl.load(Slots + row).to(tl.int64)
-    col = tl.program_id(1) * block + tl.arange(0, block)
-    valid = (slot >= 0) & (col < width)
-    pool_ptr = Pool + slot * width + col
-    batch_ptr = Rows + row * width + col
-    if write:
-        tl.store(pool_ptr, tl.load(batch_ptr, valid, 0.0), valid)
-    else:
-        tl.store(batch_ptr, tl.load(pool_ptr, valid, 0.0), col < width)
+    history.index_copy_(0, rows, next_history)
+    state.index_copy_(0, rows, next_state)
+    return output[:, 0]

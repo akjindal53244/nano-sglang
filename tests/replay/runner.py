@@ -130,10 +130,14 @@ def generate_with_nanosgl(llm, prompt, request, *, replay_ids=None):
     target_logprobs, top_five, generated_ids = [], [], []
     emits_token = False
 
-    def record_prefill(_module, inputs, hidden):
-        nonlocal emits_token
+    batch = None
+
+    def observe_batch(_module, inputs):
+        nonlocal batch, emits_token
         batch = inputs[0]
         emits_token = batch.emits_token[0]
+
+    def record_prefill(_module, inputs, hidden):
         if not include_prompt or hidden is None or not batch.is_prefill:
             return
         # Hidden row i predicts token i+1, even across a prefill chunk boundary.
@@ -161,7 +165,8 @@ def generate_with_nanosgl(llm, prompt, request, *, replay_ids=None):
 
     # The decoder produces [T, hidden]. The sampler sees [1, vocab] for this request.
     with (
-        model.model.register_forward_hook(record_prefill),
+        model.register_forward_pre_hook(observe_batch),
+        model.norm.register_forward_hook(record_prefill),
         patch.object(engine, "sample", record_next_token),
     ):
         (reply,) = llm.generate([prompt], sampling_params)
@@ -206,7 +211,7 @@ def run_nanosgl(pending_runs):
     checkpoint = snapshot_download(
         MODEL, revision=REVISION, allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.txt"]
     )
-    with torch.inference_mode(), LLM(checkpoint) as llm:
+    with torch.inference_mode(), LLM(checkpoint, reference=True) as llm:
         for request, output_path, saved_reply, reference_token_ids in pending_runs:
             print(f"Running {output_path.stem} · {request['example_name']}", flush=True)
             input_messages = prepare_input_messages(request["example_name"])

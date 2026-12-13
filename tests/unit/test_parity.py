@@ -154,9 +154,11 @@ def test_nanosgl_scores_each_prediction_once(chunks, visual, mode):
 
     class Decoder(torch.nn.Module):
         def forward(self, batch):
-            return batch.token_logits
+            return self.norm(batch.token_logits)
 
     decoder = Decoder()
+    decoder.norm = torch.nn.Identity()
+    decoder.lm_head = torch.nn.Identity()
 
     def generate(_, params):
         emitted = []
@@ -184,7 +186,7 @@ def test_nanosgl_scores_each_prediction_once(chunks, visual, mode):
         return [{"token_ids": emitted}]
 
     include_prompt = mode != "replay"
-    model = SimpleNamespace(model=decoder, lm_head=torch.nn.Identity())
+    model = decoder
     scheduler = SimpleNamespace(engine=SimpleNamespace(model=model))
     tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda _: 248069)
     llm = SimpleNamespace(generate=generate, scheduler=scheduler, tokenizer=tokenizer)

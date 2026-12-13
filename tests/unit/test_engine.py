@@ -9,6 +9,7 @@ from nanosgl.config import Config, get_cuda_graph_sizes
 from nanosgl.core import Batch, Request, SamplingParams
 from nanosgl.distributed import DistributedInfo
 from nanosgl.engine import (
+    BatchSamplingArgs,
     Engine,
     GraphRunner,
     assign_warmup_slots,
@@ -214,11 +215,11 @@ def test_automatic_kv_sizing_keeps_space_for_vision(monkeypatch, tp, pp, ranks_p
         in_channels=3, temporal_patch_size=2, patch_size=4, spatial_merge_size=2
     )
     model.hidden_size = 256
-    object.__setattr__(config, "vision_tokens_per_item", 2048)
+    object.__setattr__(config, "max_visual_tokens_per_item", 2048)
     features = torch.empty(1024, 256, dtype=config.dtype)
     visual = Mock(return_value=SimpleNamespace(pooler_output=features))
     engine = object.__new__(Engine)
-    engine.model = SimpleNamespace(model=SimpleNamespace(visual=visual))
+    engine.model = SimpleNamespace(visual=visual)
     engine.device, engine.cpu_group = torch.device("cpu"), None
     engine.ranks_per_gpu = ranks_per_gpu
     free_bytes, allocated_before, peak_bytes = 512 << 20, 128 << 20, 48 << 20
@@ -257,10 +258,10 @@ def test_later_pipeline_stages_use_first_stages_vision_budget():
     config = make_config_with_context(
         4096, max_running_req=1, max_extend_tokens=64, pp_info=DistributedInfo(1, 2)
     )
-    object.__setattr__(config, "vision_tokens_per_item", 2048)
+    object.__setattr__(config, "max_visual_tokens_per_item", 2048)
     config.model_config.hidden_size = 256
     engine = object.__new__(Engine)
-    engine.model = SimpleNamespace(model=SimpleNamespace(visual=None))
+    engine.model = SimpleNamespace(visual=None)
     engine.ranks_per_gpu = 1
     engine._get_max_bytes_across_ranks = Mock(return_value=65536)
     assert engine._measure_vision_memory(config) == (128 << 20) + 2 * 64 * 256 * 2
@@ -393,7 +394,7 @@ def test_only_the_last_tp_rank_samples_and_every_rank_receives_its_tokens(monkey
     request = Request(42, [1, 2, 3], SamplingParams(max_tokens=2), table_row=0)
     batch = Batch([request], "decode")
     batch.padded_requests = batch.requests
-    batch.request_rows = torch.tensor([0])
+    batch.table_rows = torch.tensor([0])
     batch.sampling_args = None
     engine.forward_batch(batch)
     assert sampler.called == (rank == 1)
@@ -441,7 +442,7 @@ def test_trtllm_decode_preserves_query_rows_from_a_fused_qkv_projection(monkeypa
     backend = object.__new__(TRTLLMBackend)
     backend.workspace_buffer = torch.empty(0)
     backend.scale = 1.0
-    backend.kvcache = SimpleNamespace(store_kv=Mock(), k=[k], v=[v], device=torch.device("cpu"))
+    backend.kv_cache = SimpleNamespace(store_kv=Mock(), k=[k], v=[v], device=torch.device("cpu"))
     backend.page_table = torch.tensor([[0], [1]], dtype=torch.int32)
     backend.page_size = 1
     batch = Batch([Request(i, [1], SamplingParams(), i) for i in range(2)], "decode")
@@ -451,7 +452,7 @@ def test_trtllm_decode_preserves_query_rows_from_a_fused_qkv_projection(monkeypa
     assert set(batch.attn_metadata) == {"block_tables", "seq_lens", "max_seq_len"}
     output = backend.forward(q, k, v, 0, batch)
     assert torch.equal(output, q)
-    backend.kvcache.store_kv.assert_called_once_with(k, v, batch.kv_write_slots, 0)
+    backend.kv_cache.store_kv.assert_called_once_with(k, v, batch.kv_write_slots, 0)
 
 
 def test_trtllm_prefill_distinguishes_query_and_cached_lengths():
@@ -459,7 +460,7 @@ def test_trtllm_prefill_distinguishes_query_and_cached_lengths():
     from nanosgl.attention import TRTLLMBackend
 
     backend = object.__new__(TRTLLMBackend)
-    backend.kvcache = SimpleNamespace(device=torch.device("cpu"))
+    backend.kv_cache = SimpleNamespace(device=torch.device("cpu"))
     backend.page_size = 2
     backend.page_table = torch.tensor([[4, 5, 0, 1], [2, 3, 0, 0]], dtype=torch.int32)
     resumed = Request(0, [5, 6, 7, 8], SamplingParams(), 0, cached_len=2)
@@ -481,7 +482,7 @@ def test_graph_page_table_keeps_a_partial_final_page():
     from nanosgl.attention import TRTLLMBackend
 
     backend = object.__new__(TRTLLMBackend)
-    backend.kvcache = SimpleNamespace(device=torch.device("cpu"))
+    backend.kv_cache = SimpleNamespace(device=torch.device("cpu"))
     backend.page_size = 64
     backend.init_capture_graph(max_seq_len=32, max_batch_size=4)
     assert backend.graph_pages.shape == (4, 1)
@@ -500,6 +501,7 @@ def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage(precise, tp)
         memory_ratio=1.0,
         max_extend_tokens=512,
         fp32_decoder=precise,
+        reference=not precise,
     )
     layers = ("linear_attention",) * 4 + ("full_attention",) * 2
     model = SimpleNamespace(
@@ -525,45 +527,15 @@ def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage(precise, tp)
     assert pages + 1 == ((1 << 30) - scratch_bytes) // page_bytes
 
 
-def test_split_prompt_keeps_its_full_length_until_decode():
-    """The first chunk and a one-token tail need the same reduction as the whole prompt."""
-    pool = SimpleNamespace(conv=torch.empty(0))
-    request = Request(1, [1, 2, 3, 4, 5], SamplingParams(max_tokens=4), table_row=0)
-    for cached_length, scheduled_length, phase, expected in [
-        (0, 4, "prefill", 5),
-        (4, 5, "prefill", 5),
-        (5, 6, "decode", 0),
-    ]:
-        request.cached_len, request.scheduled_len = cached_length, scheduled_length
-        batch = Batch([request], phase)
-        batch.padded_requests = batch.requests
-        batch.bind_recurrent_state(pool)
-        assert batch.split_prompt_len == expected
-
-
-def test_chunk_and_decode_capture_freeze_slot_ownership():
-    """A continuing prompt and a new owner of a dirty row can share the same prefill."""
-    pool = SimpleNamespace(conv=torch.empty(0))
+def test_graph_replay_replaces_old_owners_with_spare_row():
     params = SamplingParams(max_tokens=4)
     resumed_request = Request(1, [5, 6, 7, 8, 9], params, table_row=2, cached_len=3)
-    fresh_request = Request(2, [5, 6, 7], params, table_row=0)
-    batch = Batch([resumed_request, fresh_request], "prefill")
-    batch.padded_requests = batch.requests
-    batch.bind_recurrent_state(pool)
-    resumed_request.advance_after_forward()
-    fresh_request.advance_after_forward()
-    assert batch.state_pool is pool
-    assert batch.prefill_chunks == [
-        (2, slice(0, 2), True),
-        (0, slice(2, 5), False),
-    ]
-
     # Replay a one-row batch over four formerly active rows.
     decode = Batch([resumed_request], "decode")
     decode.padded_requests = [resumed_request] + [Request(-1, [0], params, table_row=4)] * 3
-    decode.request_rows = torch.tensor([2, 4, 4, 4])
+    decode.table_rows = torch.tensor([2, 4, 4, 4])
     runner = object.__new__(GraphRunner)
-    runner.state_slots = torch.arange(4)
+    runner.table_rows = torch.arange(4)
     for name in ("input_ids", "positions", "kv_write_slots"):
         setattr(runner, name, torch.zeros(4))
         setattr(decode, name, torch.ones(4))
@@ -573,7 +545,7 @@ def test_chunk_and_decode_capture_freeze_slot_ownership():
     decode.positions[0] = 10
     decode.rotary_positions = torch.tensor([7, 1, 1, 1])
     runner.replay(decode)
-    assert runner.state_slots.tolist() == [2, -1, -1, -1]
+    assert runner.table_rows.tolist() == [2, 4, 4, 4]
     assert runner.positions.tolist() == [7, 1, 1, 1]
     assert decode.positions[0] == 10  # KV still counts all visual tokens.
 
@@ -584,7 +556,7 @@ def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch, 
     from nanosgl.attention import SDPABackend
 
     monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, 1))
-    shape = SimpleNamespace(head_dim=2, num_qo_heads=2, num_kv_heads=1)
+    shape = SimpleNamespace(reference=True, head_dim=2, num_qo_heads=2, num_kv_heads=1)
     # Zero keys make attention a uniform mean. Physical slots hold values in reverse order.
     values = torch.tensor([4, 3, 2, 1], dtype=dtype).view(1, 2, 2, 1, 1).expand(-1, -1, -1, -1, 2)
     cache = SimpleNamespace(k=torch.zeros_like(values), v=values, store_kv=Mock())
@@ -627,7 +599,7 @@ def test_resumed_bf16_sdpa_matches_reference_kernel(monkeypatch, length, padding
     ):
         pytest.skip("BF16 FlashAttention required")
     monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, 1))
-    shape = SimpleNamespace(head_dim=256, num_qo_heads=24, num_kv_heads=4)
+    shape = SimpleNamespace(reference=True, head_dim=256, num_qo_heads=24, num_kv_heads=4)
     total = 2048 + length
     q = torch.randn(total, 24, 256, device="cuda", dtype=torch.bfloat16)
     k, v = torch.randn(2, total, 4, 256, device="cuda", dtype=torch.bfloat16)
@@ -670,7 +642,7 @@ def test_tensor_parallel_sdpa_keeps_whole_prompt_reduction(monkeypatch):
         pytest.skip("BF16 required")
     torch.manual_seed(42)
     length = 2774
-    shape = SimpleNamespace(head_dim=64, num_qo_heads=6, num_kv_heads=2)
+    shape = SimpleNamespace(reference=True, head_dim=64, num_qo_heads=6, num_kv_heads=2)
     query = torch.randn(length, 6, 64, device="cuda", dtype=torch.bfloat16)
     key, value = torch.randn(2, length, 2, 64, device="cuda", dtype=torch.bfloat16)
     table = torch.arange(length, device="cuda")[None]
@@ -686,3 +658,30 @@ def test_tensor_parallel_sdpa_keeps_whole_prompt_reduction(monkeypatch):
         return backend.forward(*shards, 0, batch)
 
     assert torch.equal(torch.cat([attend(2, rank) for rank in range(2)], 1), attend(1, 0))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_sampler_matches_transformers_distribution():
+    """Independent draws should agree in frequency, even though individual tokens differ."""
+    from transformers import TopKLogitsWarper, TopPLogitsWarper
+
+    draws = 100_000
+    logits = torch.linspace(-2, 2, 32, device="cuda").expand(draws, -1).contiguous()
+    # Transform one row, then draw many tokens. The serving kernel consumes one row per draw.
+    top = TopKLogitsWarper(20)(None, logits[:1])
+    probabilities = TopPLogitsWarper(0.95)(None, top).softmax(dim=-1)
+    reference = torch.multinomial(probabilities[0], draws, replacement=True)
+    args = BatchSamplingArgs(
+        torch.ones(draws, device="cuda"),
+        top_k=torch.full((draws,), 20, dtype=torch.int32, device="cuda"),
+        top_p=torch.full((draws,), 0.95, device="cuda"),
+    )
+    sampled = sample(logits, args)
+    expected = torch.bincount(reference, minlength=32) / draws
+    observed = torch.bincount(sampled.long(), minlength=32) / draws
+    assert torch.equal(observed > 0, probabilities[0] > 0)
+    # Six standard deviations for the difference of two independent proportions.
+    assert torch.all(
+        (observed - expected).abs()
+        <= 6 * (2 * probabilities[0] * (1 - probabilities[0]) / draws).sqrt()
+    )

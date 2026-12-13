@@ -1,4 +1,5 @@
-"""Encode text and visual chats on CPU. The scheduler moves only admitted media to the GPU.
+"""Encode text and visual chats on CPU. The scheduler sends [3, T] rotary coordinates.
+Pixels reach the GPU when the decoder embeds an admitted prompt.
 
 One image placeholder in a conversation expands to many token IDs. Its pixels
 are patches for the vision encoder. Its positions are coordinates for the
@@ -18,6 +19,7 @@ from nanosgl.utils import load_tokenizer
 from PIL import Image, ImageOps
 
 MAX_ITEMS = 8
+MAX_VIDEO_FRAMES = 3600  # Total frames the decoder might visit, including unsampled ones.
 MAX_BYTES = 32 << 20
 MAX_PIXELS = 64 << 20  # Sampled pixels before the processor resizes them.
 MEDIA_TOKENS = (
@@ -34,8 +36,8 @@ class MediaPrompt:
     """A CPU prompt with input patches and the three M-RoPE axes [3, tokens]."""
 
     input_ids: list[int]
-    positions: torch.Tensor  # [3, tokens] in time, row, column order.
-    delta: int  # First generated token's rotary position minus the prompt length.
+    rotary_positions: torch.Tensor  # [3, tokens] in time, row, column order.
+    rope_delta: int  # First generated token's rotary position minus the prompt length.
     inputs: dict[str, torch.Tensor]
 
     def __len__(self):
@@ -53,7 +55,7 @@ class MediaPrompt:
         values_per_patch = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
         if any(
             not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
-            for tensor in [self.positions, *self.inputs.values()]
+            for tensor in [self.rotary_positions, *self.inputs.values()]
         ):
             raise ValueError("Expected CPU tensors for media")
         # Two [tokens] masks give 0 for text, 1 for image and 2 for video.
@@ -122,11 +124,11 @@ class MediaPrompt:
         # 2 × 3 grid uses six tokens but advances the position by three (delta = -3).
         if (
             not media_count
-            or self.positions.shape != (3, len(self))
-            or self.positions.dtype != torch.long
-            or self.positions.min() < 0
-            or self.positions.max() >= len(self)
-            or self.delta != int(self.positions.max()) + 1 - len(self)
+            or self.rotary_positions.shape != (3, len(self))
+            or self.rotary_positions.dtype != torch.long
+            or self.rotary_positions.min() < 0
+            or self.rotary_positions.max() >= len(self)
+            or self.rope_delta != int(self.rotary_positions.max()) + 1 - len(self)
         ):
             raise ValueError("Invalid multimodal positions or decode offset")
 
@@ -177,12 +179,18 @@ def _decode_image(source, pixels_left):
     # loader decodes [3, height, width] in file order, ignoring EXIF rotation.
     encoded_bytes = torch.frombuffer(source.getbuffer(), dtype=torch.uint8)
     try:
-        return decode_image(encoded_bytes, mode="RGB"), pixels_left
+        pixels = decode_image(encoded_bytes, mode="RGB")
+        if pixels.dtype == torch.uint16:
+            # The processor divides by 255. Scale all 16 bits before normalization.
+            from torchvision.transforms.v2.functional import to_dtype
+
+            pixels = to_dtype(pixels, torch.uint8, scale=True)
+        return pixels, pixels_left
     except RuntimeError as error:
         raise ValueError("Unreadable image") from error
 
 
-def _decode_video(source, video_processor, pixels_left):
+def _decode_video(source, video_processor, pixels_left, frames_left=MAX_VIDEO_FRAMES):
     """Use Qwen's frame sampler, preserving original timestamps for the template."""
     import av
     from transformers.video_utils import VideoMetadata
@@ -194,6 +202,8 @@ def _decode_video(source, video_processor, pixels_left):
             isinstance(frame, Image.Image) for frame in source
         ):
             raise ValueError("A video needs 2 to 768 PIL frames")
+        if frame_count > frames_left:
+            raise ValueError("Too many video frames in one request")
         if any(frame.size != source[0].size for frame in source):
             raise ValueError("All sampled video frames must have the same dimensions")
         if frame_count * source[0].width * source[0].height > pixels_left:
@@ -212,7 +222,7 @@ def _decode_video(source, video_processor, pixels_left):
         # changing both which frames Qwen samples and the timestamps it writes.
         duration_seconds = float(stream.duration * stream.time_base) if stream.duration else 0
         fps = stream.frames / duration_seconds if duration_seconds > 0 else stream.average_rate
-        if not fps or fps < 0 or not 2 <= stream.frames <= 3600:
+        if not fps or fps < 0 or not 2 <= stream.frames <= frames_left:
             raise ValueError("Expected a short MP4 with frame count and frame rate")
         metadata = VideoMetadata(total_num_frames=stream.frames, fps=float(fps))
         sampled_indices = video_processor.sample_frames(metadata=metadata).tolist()
@@ -263,6 +273,14 @@ class PromptEncoder:
         thinking = options.get("enable_thinking", True)
         if not isinstance(thinking, bool):
             raise ValueError("enable_thinking must be a boolean")
+        if "preserve_thinking" in options and not isinstance(options["preserve_thinking"], bool):
+            raise ValueError("preserve_thinking must be a boolean")
+        if "reasoning_effort" in options and options["reasoning_effort"] not in (
+            "low",
+            "medium",
+            "xhigh",
+        ):
+            raise ValueError("Unknown reasoning_effort")
         if not thinking and "reasoning_effort" in options:
             raise ValueError("Cannot set reasoning_effort with thinking disabled")
         if thinking and isinstance(self.tokenizer, Qwen3_5Tokenizer):
@@ -278,6 +296,26 @@ class PromptEncoder:
             return self.tokenizer.encode(prompt)
 
         options = self.resolve_chat_options(**options)
+        # Both HTTP response forms carry raw model text. When that reply is
+        # sent back, Qwen expects reasoning and answer in separate fields.
+        # Normalize the entire history before dispatching a mixed media chat.
+        from transformers import Qwen3_5Tokenizer
+
+        if isinstance(self.tokenizer, Qwen3_5Tokenizer):
+            prompt = list(prompt)
+            for index, turn in enumerate(prompt):
+                if (
+                    turn["role"] == "assistant"
+                    and turn.get("reasoning_content") is None
+                    and isinstance(turn["content"], str)
+                    and "</think>" in turn["content"]
+                ):
+                    reasoning, _, answer = turn["content"].partition("</think>")
+                    prompt[index] = {
+                        **turn,
+                        "reasoning_content": reasoning.removeprefix("<think>"),
+                        "content": answer,
+                    }
         text_messages = []
         for message in prompt:
             content = message["content"]
@@ -350,10 +388,10 @@ class PromptEncoder:
         # Compute all three axes before chunking, as a chunk can start mid-image.
         # Transformers returns positions [3, batch, tokens] and offsets [batch, 1].
         # We encode one chat, so remove the batch axis from its IDs and positions.
-        positions, position_delta = Qwen3_5Model.get_rope_index(self, **inputs)
+        positions, rope_delta = Qwen3_5Model.get_rope_index(self, **inputs)
         input_ids = inputs.pop("input_ids")[0].tolist()
         inputs.pop("attention_mask", None)
-        prompt = MediaPrompt(input_ids, positions[:, 0], int(position_delta.item()), dict(inputs))
+        prompt = MediaPrompt(input_ids, positions[:, 0], int(rope_delta.item()), dict(inputs))
         prompt.validate(self.config)
         return prompt
 
@@ -367,7 +405,7 @@ class PromptEncoder:
         """Separate text and media. Only placeholder types enter the template."""
         conversation, video_metadata = [], []
         images, videos = [], []
-        pixels_left = MAX_PIXELS
+        pixels_left, frames_left = MAX_PIXELS, MAX_VIDEO_FRAMES
         for message in messages:
             template_parts = []
             content = message.get("content") if isinstance(message, dict) else None
@@ -394,7 +432,10 @@ class PromptEncoder:
                     images.append(image)
                 else:
                     video_processor = self.processor.video_processor
-                    frames, clip_metadata = _decode_video(source, video_processor, pixels_left)
+                    frames, clip_metadata = _decode_video(
+                        source, video_processor, pixels_left, frames_left
+                    )
+                    frames_left -= clip_metadata.total_num_frames
                     pixels_left -= sum(frame.width * frame.height for frame in frames)
                     videos.append(frames)
                     video_metadata.append(clip_metadata)

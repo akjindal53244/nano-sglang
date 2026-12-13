@@ -30,7 +30,7 @@ import threading
 import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
-from typing import Literal
+from typing import Annotated, Literal
 
 import torch
 import uvicorn
@@ -57,8 +57,11 @@ def _prepare_prompt(encoder: PromptEncoder, prompt, **template_options) -> list[
     # A cancelled HTTP handler can leave its worker thread running. Keep the
     # check and allocation together so two workers cannot spend the same space.
     with _shared_memory_lock:
-        mount_stats = os.statvfs("/dev/shm")
-        prompt_tensors = [prepared_prompt.positions, *prepared_prompt.inputs.values()]
+        try:
+            mount_stats = os.statvfs("/dev/shm")
+        except FileNotFoundError:  # macOS has no Linux tmpfs mount to budget.
+            return prepared_prompt
+        prompt_tensors = [prepared_prompt.rotary_positions, *prepared_prompt.inputs.values()]
         # PyTorch shares the entire backing storage, even for a small view.
         # Each storage occupies a whole number of shared-memory blocks.
         required_bytes = sum(
@@ -69,6 +72,9 @@ def _prepare_prompt(encoder: PromptEncoder, prompt, **template_options) -> list[
         # Leave one eighth of the mount free for other users. The OS counts
         # these bytes until the last reference disappears, even after an abort.
         available_bytes = (mount_stats.f_bavail - mount_stats.f_blocks // 8) * mount_stats.f_frsize
+        capacity = (mount_stats.f_blocks - mount_stats.f_blocks // 8) * mount_stats.f_frsize
+        if required_bytes > capacity:
+            raise OverflowError("Media exceeds shared memory capacity. Reduce the input size.")
         if required_bytes > available_bytes:
             # The media queue is bounded by bytes in shared memory.
             raise queue.Full(
@@ -112,19 +118,29 @@ class IncrementalDecoder:
 class Frontend:
     """Start requests on the queue, and hand each output from the pipe to its client."""
 
-    def __init__(self, config: Config, requests, replies, workers: list):
+    def __init__(self, config: Config, request_queue, reply_pipe, workers: list):
         """Keep the queue to the schedulers and the pipe from them, and load the tokenizer."""
-        self.config, self.requests, self.replies, self.workers = config, requests, replies, workers
+        self.config, self.request_queue, self.reply_pipe, self.workers = (
+            config,
+            request_queue,
+            reply_pipe,
+            workers,
+        )
         self.encoder = PromptEncoder(config.model_path)
-        self.pending: dict[int, asyncio.Queue[Output]] = {}  # uid -> its client's outputs
+        self.streams: dict[int, asyncio.Queue[Output]] = {}  # uid -> its client's outputs
         self._request_ids = itertools.count()
-        self._tokenization_lock = asyncio.Lock()
+        self._text_lock, self._media_lock = asyncio.Lock(), asyncio.Lock()
 
-    async def tokenize(
+    async def prepare(
         self, prompt: str | list[dict], **template_options
     ) -> list[int] | MediaPrompt:
-        """Prepare one prompt at a time while the event loop keeps serving other streams."""
-        async with self._tokenization_lock:
+        """Serialize expensive media work without blocking unrelated text requests."""
+        has_media = isinstance(prompt, list) and any(
+            isinstance(turn["content"], list)
+            and any(part["type"] != "text" for part in turn["content"])
+            for turn in prompt
+        )
+        async with self._media_lock if has_media else self._text_lock:
             await asyncio.sleep(0)  # Submit the previous request before preparing the next.
             return await asyncio.to_thread(
                 _prepare_prompt, self.encoder, prompt, **template_options
@@ -133,20 +149,20 @@ class Frontend:
     def receive(self) -> None:
         """Called by the event loop whenever the scheduler has sent a step's outputs."""
         try:
-            outputs = self.replies.recv()
+            outputs = self.reply_pipe.recv()
         except EOFError:  # The scheduler died; watch_workers stops the server.
-            asyncio.get_running_loop().remove_reader(self.replies.fileno())
+            asyncio.get_running_loop().remove_reader(self.reply_pipe.fileno())
             return
         for output in outputs:
-            if output.uid in self.pending:  # Otherwise its client has left.
-                self.pending[output.uid].put_nowait(output)
+            if output.uid in self.streams:  # Otherwise its client has left.
+                self.streams[output.uid].put_nowait(output)
 
     async def generate(self, uid: int, prompt: list[int] | MediaPrompt, params: SamplingParams):
         """Yield (text delta, finish reason) until the request ends. Abort it if the caller leaves."""
-        self.pending[uid] = output_queue = asyncio.Queue()
+        self.streams[uid] = output_queue = asyncio.Queue()
         decoder, request_active = IncrementalDecoder(self.encoder.tokenizer), False
         try:
-            self.requests.put((uid, prompt, params))
+            self.request_queue.put((uid, prompt, params))
             del prompt  # Only the queue and scheduler need the visual tensors now.
             request_active = True
             while request_active:
@@ -156,9 +172,9 @@ class Frontend:
                     raise ValueError(output.error)
                 yield decoder.decode(output), output.finish_reason
         finally:
-            del self.pending[uid]
+            del self.streams[uid]
             if request_active:  # The client left first: a disconnect cancels this generator.
-                self.requests.put((uid, None, None))
+                self.request_queue.put((uid, None, None))
 
     async def watch_workers(self) -> None:
         """A dead scheduler never replies. Exit, so that no client waits for it."""
@@ -197,7 +213,8 @@ class ChatMessage(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     role: Literal["system", "user", "assistant"]
-    content: str | list[ContentPart]
+    name: str | None = None
+    content: str | Annotated[list[ContentPart], Field(max_length=1024)]
     reasoning_content: str | None = None
 
     @model_validator(mode="after")
@@ -221,9 +238,11 @@ class ChatCompletionRequest(BaseModel):
     messages: list[ChatMessage] | None = Field(default=None, min_length=1)
     prompt: str | None = Field(default=None, min_length=1)  # Raw-prompt extension.
     enable_thinking: StrictBool | None = None
-    chat_template_kwargs: dict[Literal["enable_thinking"], StrictBool] | None = None
+    chat_template_kwargs: (
+        dict[Literal["enable_thinking", "preserve_thinking"], StrictBool] | None
+    ) = None
     reasoning_effort: Literal["low", "medium", "xhigh"] | None = None
-    preserve_thinking: bool | None = None
+    preserve_thinking: StrictBool | None = None
     # KV for the whole budget is reserved at admission, so keep the default finite.
     max_tokens: int = Field(default=SamplingParams.max_tokens, gt=0)
     temperature: float = Field(default=1.0, ge=0, le=SamplingParams.MAX_TEMPERATURE)
@@ -242,11 +261,10 @@ class ChatCompletionRequest(BaseModel):
         """Resolve the model card's nested flag and the original top-level shorthand."""
         if bool(self.messages) == bool(self.prompt):
             raise ValueError("Provide either messages or a nonempty prompt")
-        if self.chat_template_kwargs:
-            thinking_enabled = self.chat_template_kwargs["enable_thinking"]
-            if self.enable_thinking is not None and self.enable_thinking != thinking_enabled:
-                raise ValueError("Conflicting enable_thinking values")
-            self.enable_thinking = thinking_enabled
+        for option, value in (self.chat_template_kwargs or {}).items():
+            if getattr(self, option) not in (None, value):
+                raise ValueError(f"Conflicting {option} values")
+            setattr(self, option, value)
         return self
 
 
@@ -318,13 +336,13 @@ def create_app(frontend: Frontend) -> FastAPI:
     async def lifespan(_app):
         """While serving: read scheduler outputs on the event loop, and watch the workers."""
         loop = asyncio.get_running_loop()
-        loop.add_reader(frontend.replies.fileno(), frontend.receive)
+        loop.add_reader(frontend.reply_pipe.fileno(), frontend.receive)
         worker_monitor = asyncio.create_task(frontend.watch_workers())
         yield
         worker_monitor.cancel()
-        loop.remove_reader(frontend.replies.fileno())
+        loop.remove_reader(frontend.reply_pipe.fileno())
 
-    app = FastAPI(title="nanosgl", lifespan=lifespan)
+    app = FastAPI(title="Nano-SGLang", lifespan=lifespan)
     model = frontend.config.served_model_name or frontend.config.model_path
 
     @app.get("/v1/models")
@@ -347,12 +365,14 @@ def create_app(frontend: Frontend) -> FastAPI:
         if request.messages:
             prompt = [message.model_dump(exclude_none=True) for message in request.messages]
         try:
-            prepared_prompt = await frontend.tokenize(
+            prepared_prompt = await frontend.prepare(
                 prompt,
                 enable_thinking=request.enable_thinking,
                 reasoning_effort=request.reasoning_effort,
                 preserve_thinking=request.preserve_thinking,
             )
+        except OverflowError as error:
+            raise HTTPException(413, str(error)) from error
         except queue.Full as error:
             raise HTTPException(503, str(error), headers={"Retry-After": "1"}) from error
         except (ValueError, TemplateError) as error:
@@ -393,15 +413,15 @@ def create_app(frontend: Frontend) -> FastAPI:
     return app
 
 
-def read_next_reply(replies, workers: list):
+def read_next_reply(reply_pipe, workers: list):
     """The scheduler's next message. A dead scheduler never sends one, so stop waiting."""
-    while not replies.poll(1):
+    while not reply_pipe.poll(1):
         if not all(worker.is_alive() for worker in workers):
             raise EOFError
-    return replies.recv()
+    return reply_pipe.recv()
 
 
-def run_shell(config: Config, requests, replies, workers: list) -> None:
+def run_shell(config: Config, request_queue, reply_pipe, workers: list) -> None:
     """Attach a file with /image PATH QUESTION or /video PATH QUESTION. /reset clears history."""
     import readline  # noqa: F401  Line editing and history for input().
 
@@ -442,18 +462,18 @@ def run_shell(config: Config, requests, replies, workers: list) -> None:
                 reasoning_effort=config.reasoning_effort,
                 preserve_thinking=config.preserve_thinking,
             )
-        except (queue.Full, OSError, ValueError, TemplateError) as error:
+        except (queue.Full, OverflowError, OSError, ValueError, TemplateError) as error:
             print(f"Error: {error}")
             history.pop()
             continue
         prompt_ids = (
             prepared_prompt if isinstance(prepared_prompt, list) else prepared_prompt.input_ids
         )
-        requests.put((uid, prepared_prompt, sampling_params))
+        request_queue.put((uid, prepared_prompt, sampling_params))
         del prepared_prompt
         decoder, reply_text = IncrementalDecoder(encoder.tokenizer), ""
         while True:
-            (output,) = read_next_reply(replies, workers)  # One request: one output a step.
+            (output,) = read_next_reply(reply_pipe, workers)  # One request: one output a step.
             if output.error:
                 break
             delta = decoder.decode(output)
@@ -515,7 +535,7 @@ def _receive_scheduler_messages(
 
 
 @torch.inference_mode()
-def run_scheduler(config: Config, requests, replies) -> None:
+def run_scheduler(config: Config, request_queue, reply_pipe) -> None:
     """One GPU rank's whole life: build the engine, then step it until the frontend says stop.
 
     Only rank 0 has the queue and the pipe. It relays each message to the other ranks.
@@ -530,8 +550,8 @@ def run_scheduler(config: Config, requests, replies) -> None:
     cpu_group = scheduler.engine.cpu_group
     if cpu_group is not None:
         cpu_group.barrier().wait()
-    if replies is not None:
-        replies.send("ready")
+    if reply_pipe is not None:
+        reply_pipe.send("ready")
     if config.shell:
         logging.disable(logging.INFO)
     # A frontend that was killed sends no stop message. Its schedulers would keep the GPU.
@@ -539,7 +559,7 @@ def run_scheduler(config: Config, requests, replies) -> None:
         if scheduler.idle:
             scheduler.cache_manager.check_integrity()
         for message in _receive_scheduler_messages(
-            requests, cpu_group, scheduler.idle, pipeline=config.pp_info.size > 1
+            request_queue, cpu_group, scheduler.idle, pipeline=config.pp_info.size > 1
         ):
             if message is None:  # Every rank reads this at the same step, and stops.
                 scheduler.shutdown()
@@ -551,9 +571,9 @@ def run_scheduler(config: Config, requests, replies) -> None:
                 scheduler.submit(uid, prompt, sampling_params)
             del message, prompt  # Do not pin the last request's media through decode or idle.
         outputs = scheduler.step()
-        if replies is not None and outputs:
+        if reply_pipe is not None and outputs:
             with suppress(BrokenPipeError):  # The frontend reads no more. Its stop comes next.
-                replies.send(outputs)
+                reply_pipe.send(outputs)
 
 
 def launch_server() -> None:

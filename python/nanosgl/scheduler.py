@@ -9,22 +9,20 @@ from __future__ import annotations
 
 import operator
 from dataclasses import replace
-from itertools import accumulate, chain
 
 import torch
 from nanosgl.config import Config
 from nanosgl.core import Batch, Output, Request, SamplingParams
 from nanosgl.engine import (
     Engine,
-    make_device_tensor,
-    prepare_sampling_args,
+    prepare_batch,
 )
 from nanosgl.kvcache import KVCacheManager
 from nanosgl.media import MediaPrompt
 from nanosgl.utils import align_ceil, load_eos_token_ids, load_tokenizer
 
 
-def get_unsupported_text_ids(hf_config, tokenizer) -> set[int]:
+def get_excluded_token_ids(hf_config, tokenizer) -> set[int]:
     """Separate tokenizer IDs from the extra embedding rows and vision placeholders."""
     vocabulary = tokenizer.get_vocab()
     vocab_size = hf_config.text_config.vocab_size
@@ -47,7 +45,7 @@ class Scheduler:
     """One rank's engine, request queues, and KV admission.
 
     A request waits in ``pending``, decodes in ``running``, and leaves through
-    _free_request. With overlap, ``in_flight`` is the batch whose tokens have not
+    _retire_request. With overlap, ``in_flight`` is the batch whose tokens have not
     reached the CPU yet.
     """
 
@@ -70,7 +68,7 @@ class Scheduler:
         self.eos_token_ids = load_eos_token_ids(config.model_path, config.hf_config)
         if getattr(config.hf_config, "model_type", None) == "qwen3_5":
             tokenizer = tokenizer if tokenizer is not None else load_tokenizer(config.model_path)
-            self.excluded_ids = frozenset(get_unsupported_text_ids(config.hf_config, tokenizer))
+            self.excluded_ids = frozenset(get_excluded_token_ids(config.hf_config, tokenizer))
             if self.eos_token_ids & self.excluded_ids:
                 raise ValueError("A stop token is outside the text tokenizer vocabulary")
             sampling_mask = torch.zeros(config.model_config.vocab_size, dtype=torch.bool)
@@ -98,11 +96,11 @@ class Scheduler:
         media = input_ids if isinstance(input_ids, MediaPrompt) else None
         if media is not None:
             input_ids = media.input_ids
-        output_capacity = self.engine.max_seq_len - len(input_ids)
+        output_capacity = self.engine.max_context_len - len(input_ids)
         if not input_ids or output_capacity < 1:
             error = (
                 "Prompt must contain tokens and leave room for output "
-                f"within the {self.engine.max_seq_len}-token context limit."
+                f"within the {self.engine.max_context_len}-token context limit."
             )
             self.rejected.append(Output(uid, None, error=error))
             return
@@ -166,14 +164,14 @@ class Scheduler:
                 if pending_request.table_row >= 0:  # Admitted: a chunked prefill is underway.
                     # The in-flight batch can keep this request alive through the next prefill.
                     pending_request.release_media()
-                    self._free_request(pending_request)
+                    self._retire_request(pending_request)
                 return
         candidates = list(self.running)
         if self.in_flight is not None:
             candidates += self.in_flight.requests
         for request in candidates:
             if request.uid == uid and not request.is_finished:
-                self._free_request(request)
+                self._retire_request(request)
                 return
 
     @torch.inference_mode()
@@ -210,12 +208,13 @@ class Scheduler:
                 outputs += self._finish_batch(batch)
             return outputs
 
-    def _count_additional_kv_slots(self, cached_len: int, target_len: int) -> int:
+    def _count_additional_kv_slots(self, request: Request, cached_len: int | None = None) -> int:
         """Count the extra slots to reserve, including unused space on the last page."""
         # Reserve whole pages, not just token counts. The last sampled token
         # needs no KV: it is never fed through the model again.
         page_size = self.config.page_size
-        return align_ceil(target_len, page_size) - align_ceil(cached_len, page_size)
+        cached_len = request.cached_len if cached_len is None else cached_len
+        return align_ceil(request.max_total_len - 1, page_size) - align_ceil(cached_len, page_size)
 
     def _build_prefill_batch(self) -> Batch | None:
         """Form the next prefill batch from the front of the queue, or return None.
@@ -224,12 +223,9 @@ class Scheduler:
         admitted. The budget may cut a prompt: the rest follows as a later chunk.
         """
         remaining_tokens = self.config.max_extend_tokens
-        preserve_chunk_boundaries = (
-            self.config.attention_backend.startswith("sdpa") and not self.config.fp32_decoder
-        )
+        preserve_chunk_boundaries = self.config.reference
         reserved_kv_slots = sum(
-            self._count_additional_kv_slots(request.cached_len, request.max_total_len - 1)
-            for request in self.running
+            self._count_additional_kv_slots(request) for request in self.running
         )
         scheduled_requests = []
         for request in self.pending:
@@ -245,9 +241,7 @@ class Scheduler:
                 request.table_row < 0 and not self._admit(request, reserved_kv_slots)
             ):
                 break
-            reserved_kv_slots += self._count_additional_kv_slots(
-                request.cached_len, request.max_total_len - 1
-            )
+            reserved_kv_slots += self._count_additional_kv_slots(request)
             request.scheduled_len = min(request.cached_len + remaining_tokens, request.prompt_len)
             remaining_tokens -= request.num_new_tokens
             scheduled_requests.append(request)
@@ -279,7 +273,7 @@ class Scheduler:
             tree.update_locks(prefix, +1)
 
         cached_len = prefix.prefix_length if prefix is not None else 0
-        needed_kv_slots = self._count_additional_kv_slots(cached_len, request.max_total_len - 1)
+        needed_kv_slots = self._count_additional_kv_slots(request, cached_len)
         if needed_kv_slots + reserved_kv_slots > self.cache_manager.available_tokens:
             if prefix is not None:
                 tree.update_locks(prefix, -1)
@@ -296,61 +290,7 @@ class Scheduler:
         """Allocate KV pages, then copy the batch's inputs and metadata to the GPU."""
         self.engine.graph_runner.pad_batch(batch)
         self.cache_manager.allocate_paged(batch.requests)
-        device, requests = self.device, batch.padded_requests
-        # Flatten in request order. If row 7 resumes at position 4 with three
-        # tokens and row 2 starts with two, the paired indices are
-        # rows [7, 7, 7, 2, 2] and positions [4, 5, 6, 0, 1].
-        positions = list(
-            chain(*(range(request.cached_len, request.scheduled_len) for request in requests))
-        )
-        page_rows_per_token = list(
-            chain(*([request.table_row] * request.num_new_tokens for request in requests))
-        )
-        batch.positions = make_device_tensor(positions, torch.int32, device)
-        if batch.is_prefill and any(request.media is not None for request in requests):
-            # Slice the full grid, even inside an image. expand broadcasts
-            # text positions [length] to [3, length] without copying them.
-            rotary_positions = [
-                request.media.positions[:, request.cached_len : request.scheduled_len]
-                if request.media is not None
-                else torch.arange(request.cached_len, request.scheduled_len).expand(3, -1)
-                for request in requests
-            ]
-            cpu_rotary_positions = torch.empty(
-                3, len(positions), dtype=torch.long, pin_memory=device.type == "cuda"
-            )
-            # Concatenate along the token axis, keeping time, height and width separate.
-            torch.cat(rotary_positions, dim=1, out=cpu_rotary_positions)  # [3, T]
-            batch.rotary_positions = cpu_rotary_positions.to(device, non_blocking=True)
-        elif batch.is_decode and any(request.rope_delta for request in requests):
-            batch.rotary_positions = make_device_tensor(
-                [request.cached_len + request.rope_delta for request in requests],
-                torch.int32,
-                device,
-            )
-        page_rows = make_device_tensor(page_rows_per_token, torch.int64, device)
-        # Two [T] index tensors select T pairs from [request slots, context length].
-        batch.kv_write_slots = self.engine.page_table[page_rows, batch.positions.long()]
-        batch.request_rows = make_device_tensor(
-            [request.table_row for request in requests], torch.int64, device
-        )
-        if batch.is_prefill:  # Prompt tokens come from CPU; decode reads next_tokens instead.
-            prompt_chunks = (
-                request.input_ids[request.cached_len : request.scheduled_len]
-                for request in batch.requests
-            )
-            batch.input_ids = make_device_tensor(list(chain(*prompt_chunks)), torch.int32, device)
-            # For lengths [3, 2], the last hidden states are rows [2, 4].
-            # Selecting those rows before the LM head reduces [T, H] to [B, H].
-            chunk_ends = accumulate(request.num_new_tokens for request in batch.requests)
-            batch.last_token_indices = make_device_tensor(
-                [end - 1 for end in chunk_ends], torch.int64, device
-            )
-        self.engine.attention[batch.phase].prepare_metadata(batch)
-        if getattr(self.engine, "state_pool", None) is not None:
-            batch.bind_recurrent_state(self.engine.state_pool)
-        vocab_size = self.config.model_config.vocab_size
-        batch.sampling_args = prepare_sampling_args(batch, device, vocab_size)
+        prepare_batch(self.engine, batch, self.device, self.config.model_config.vocab_size)
         batch.sampling_args.excluded = self.sampling_mask
         batch.emits_token = [not request.is_intermediate_prefill for request in batch.requests]
 
@@ -373,12 +313,12 @@ class Scheduler:
                 finish_reason = "length"
             outputs.append(Output(request.uid, token_id, finish_reason))
             if finish_reason is not None:
-                self._free_request(request)
+                self._retire_request(request)
             elif batch.is_prefill:
                 self.cache_manager.cache_request_prefix(request, finished=False)
         return outputs
 
-    def _free_request(self, request: Request) -> None:
+    def _retire_request(self, request: Request) -> None:
         """Retire a request: free its row, cache its whole-page prefix, and free the other KV."""
         request.is_finished = True
         if request in self.running:

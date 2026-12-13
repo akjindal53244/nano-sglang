@@ -114,8 +114,8 @@ def test_prompt_ids_and_pixels_match_native_processor(example_name):
         with torch.device("meta"):
             model = AutoModelForMultimodalLM.from_config(config)
         positions, delta = model.model.get_rope_index(**reference)
-        assert torch.equal(actual.positions, positions[:, 0])
-        assert actual.delta == delta.item()
+        assert torch.equal(actual.rotary_positions, positions[:, 0])
+        assert actual.rope_delta == delta.item()
         actual = actual.input_ids
     assert actual == reference.input_ids[0].tolist()
 

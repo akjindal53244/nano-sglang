@@ -13,7 +13,7 @@ from nanosgl.config import Config, ModelConfig
 from nanosgl.core import Batch, Request, SamplingParams
 from nanosgl.distributed import DistributedInfo
 from nanosgl.gdn import RecurrentStatePool
-from nanosgl.kvcache import KVCacheManager, MHAKVCache
+from nanosgl.kvcache import KVCacheManager, PagedKVCache
 from nanosgl.media import PromptEncoder
 from nanosgl.model import (
     DecoderForCausalLM,
@@ -89,10 +89,10 @@ def test_stage_local_indices_and_hf_key_mapping(checkpoint):
         with use_default_dtype(torch.bfloat16):
             model = DecoderForCausalLM(config, pp, max_seq_len=37)
         load_weights(model, checkpoint.model_path, config, pp)
-        stage = model.model
+        stage = model
         assert (stage.num_linear_layers, stage.num_full_layers) == (2 - rank, rank)
         assert [block.layer_id for block in stage.layers] == [2 * rank, 2 * rank + 1]
-        assert stage.layers[0].linear_attn.layer_id == 0
+        assert stage.layers[0].linear_attn.cache_id == 0
         prefix = f"model.language_model.layers.{2 * rank}.linear_attn."
         linear = stage.layers[0].linear_attn
         assert linear.A_log.dtype == torch.float32
@@ -103,11 +103,11 @@ def test_stage_local_indices_and_hf_key_mapping(checkpoint):
             for name, param in stage.visual.named_parameters():
                 assert torch.equal(param, weights["model.visual." + name])
             assert model.rope is None
-            assert stage.layers[1].linear_attn.layer_id == 1
+            assert stage.layers[1].linear_attn.cache_id == 1
         else:
             assert stage.visual is None
             assert model.rope.cos_sin_cache.shape == (37, 16)
-            assert stage.layers[1].self_attn.layer_id == 0
+            assert stage.layers[1].self_attn.cache_id == 0
             assert torch.equal(model.lm_head.weight, weights["lm_head.weight"])
 
 
@@ -127,14 +127,16 @@ def test_query_gate_pairs_survive_tp(checkpoint, monkeypatch, size):
         ):
             layer.weight.weight_loader(layer.weight, value)
             assert torch.equal(layer.weight, expected)
-        assert attention.o_proj.weight.shape == (config.hidden_size // size, 8 * 64)
+        assert attention.o_proj.weight.shape == (config.hidden_size, 8 * 64 // size)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.inference_mode()
 def test_tensor_parallel_query_norm_matches_whole_decode(checkpoint, monkeypatch):
     """One large coordinate makes the order of the sum of squares visible in BF16."""
-    config = replace(checkpoint.model_config, num_qo_heads=24, num_kv_heads=4, head_dim=256)
+    config = replace(
+        checkpoint.model_config, reference=True, num_qo_heads=24, num_kv_heads=4, head_dim=256
+    )
     monkeypatch.setattr("nanosgl.distributed._TP_INFO", DistributedInfo(0, 2))
     attention = RotaryAttention(config, 0)
     local_norm = attention.q_norm.cuda().bfloat16()
@@ -194,8 +196,8 @@ def test_tied_embeddings_and_fp32_decay(checkpoint, tmp_path, outer):
     with use_default_dtype(torch.bfloat16):
         model = DecoderForCausalLM(config)
     load_weights(model, str(tmp_path), config, ONE)
-    assert model.lm_head.weight is model.model.embed_tokens.weight
-    assert torch.equal(model.model.layers[0].linear_attn.A_log, tensors[key])
+    assert model.lm_head.weight is model.embed_tokens.weight
+    assert torch.equal(model.layers[0].linear_attn.A_log, tensors[key])
     last = DistributedInfo(1, 2)
     stage = DecoderForCausalLM(config, last)
     load_weights(stage, str(tmp_path), config, last)
@@ -225,6 +227,31 @@ def test_bad_checkpoint_tensors_are_rejected(checkpoint, tmp_path):
         save_file({**tensors, **replacement}, tmp_path / "model.safetensors")
         with pytest.raises(error, match=match):
             load_weights(model, str(tmp_path), config, ONE)
+
+
+def make_cpu_scheduler(checkpoint, model, rows, capacity):
+    """Use real caches and attention on CPU, without CUDA graphs."""
+    config = checkpoint.model_config
+    scheduler = object.__new__(Scheduler)
+    scheduler.device, scheduler.config = torch.device("cpu"), checkpoint
+    page_table = torch.zeros((rows, capacity), dtype=torch.int32)
+    scheduler.cache_manager = KVCacheManager(capacity, 1, page_table, "naive")
+    cache = PagedKVCache(
+        config.num_kv_heads,
+        model.num_full_layers,
+        config.head_dim,
+        num_pages=capacity,
+        page_size=1,
+        dtype=torch.float32,
+        device=scheduler.device,
+    )
+    scheduler.engine = SimpleNamespace(
+        page_table=page_table,
+        graph_runner=SimpleNamespace(pad_batch=lambda b: setattr(b, "padded_requests", b.requests)),
+        attention=create_attention_backends("sdpa", config, cache, page_table, 1),
+        state_pool=RecurrentStatePool(config, model.num_linear_layers, rows, "cpu", torch.float32),
+    )
+    return scheduler
 
 
 @pytest.mark.parametrize("visual", [False, True])
@@ -273,36 +300,10 @@ def test_tiny_logits_match_transformers_across_chunks_and_decode(
     expected = hf(ids[None, :], **inputs, use_cache=False).logits[0]
 
     # Use the real page allocator, cache layout and SDPA across chunks.
-    # On CPU, indexed assignment replaces the Triton KV write.
-    def store_kv_on_cpu(k_cache, v_cache, slots, k, v):
-        k_cache[slots] = k
-        v_cache[slots] = v
-
-    monkeypatch.setattr("nanosgl.kvcache.store_kv", store_kv_on_cpu)
-    scheduler = object.__new__(Scheduler)
-    scheduler.device, scheduler.config = torch.device("cpu"), checkpoint
-    page_table = torch.zeros((1, len(ids)), dtype=torch.int32)
-    scheduler.cache_manager = KVCacheManager(len(ids), 1, page_table, "naive")
-    cache = MHAKVCache(
-        config.num_kv_heads,
-        model.model.num_full_layers,
-        config.head_dim,
-        num_pages=len(ids),
-        page_size=1,
-        dtype=torch.float32,
-        device=scheduler.device,
-    )
-    scheduler.engine = SimpleNamespace(
-        page_table=page_table,
-        graph_runner=SimpleNamespace(pad_batch=lambda b: setattr(b, "padded_requests", b.requests)),
-        attention=create_attention_backends("sdpa", config, cache, page_table, 1),
-        state_pool=RecurrentStatePool(
-            config, model.model.num_linear_layers, 1, "cpu", torch.float32
-        ),
-    )
+    scheduler = make_cpu_scheduler(checkpoint, model, rows=1, capacity=len(ids))
     request = Request(0, prompt_ids, SamplingParams(), table_row=0, media=media)
     calls, logits = [], []
-    model.model.visual.register_forward_hook(lambda *args: calls.append(1))
+    model.visual.register_forward_hook(lambda *args: calls.append(1))
     for stop in [*cuts, len(prompt_ids), len(ids) - 1, len(ids)]:
         start = request.cached_len
         request.scheduled_len = stop
@@ -323,14 +324,14 @@ def test_tiny_logits_match_transformers_across_chunks_and_decode(
     scheduler.cache_manager.check_integrity()
     assert len(calls) == (2 if visual else 0)
     if stream_weights:
-        assert model.model.layers[0].mlp.gate_proj.weight.dtype == torch.bfloat16
+        assert model.layers[0].mlp.gate_proj.weight.dtype == torch.bfloat16
     torch.testing.assert_close(torch.cat(logits), expected, atol=1e-5, rtol=1e-5)
 
 
 @torch.inference_mode()
-def test_sdpa_prefill_keeps_request_shapes_with_paged_decode(checkpoint, monkeypatch):
-    """Selecting a different decode kernel must leave each prompt's BF16 projections alone."""
-    config = checkpoint.model_config
+@pytest.mark.parametrize("reference, expected_rows", [(True, [3, 2]), (False, [5])])
+def test_only_reference_splits_projections(checkpoint, monkeypatch, reference, expected_rows):
+    config = replace(checkpoint.model_config, reference=reference)
     with use_default_dtype(torch.bfloat16):
         model = DecoderForCausalLM(config)
     load_weights(model, checkpoint.model_path, config, ONE)
@@ -342,16 +343,16 @@ def test_sdpa_prefill_keeps_request_shapes_with_paged_decode(checkpoint, monkeyp
     batch.positions = torch.tensor([0, 1, 2, 0, 1])
     batch.last_token_indices = torch.tensor([2, 4])
     batch.kv_write_slots = torch.arange(5)
-    batch.bind_recurrent_state(RecurrentStatePool(config, 3, 2, "cpu", torch.bfloat16))
+    batch.state_pool = RecurrentStatePool(config, 3, 2, "cpu", torch.bfloat16)
     monkeypatch.setattr("nanosgl.attention.FlashInferBackend", Mock())
     attention = create_attention_backends("sdpa,fi", config, Mock(), torch.empty(2, 3), 1)
     backend = attention[batch.phase]
     backend.prepare_metadata(batch)
     rows = []
-    gate = model.model.layers[0].linear_attn.in_proj_a
+    gate = model.layers[0].linear_attn.in_proj_a
     gate.register_forward_pre_hook(lambda module, inputs: rows.append(len(inputs[0])))
     model(batch, backend)
-    assert rows == [3, 2]
+    assert rows == expected_rows
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -385,3 +386,57 @@ def test_bf16_reductions_keep_single_request_shapes():
                 assert torch.equal(total, inputs + skip)
                 assert torch.equal(normalized[rows], expected)
                 assert torch.equal(apply_per_request(gate, normalized, sizes)[rows], gate(expected))
+
+
+def test_gloo_batched_logits(tiny_qwen_path, tmp_path):
+    """Exercise real collectives on CPU, including a mixed-length batch and a resumed chunk."""
+    torch.multiprocessing.spawn(
+        _compare_sharded_logits, args=(str(tiny_qwen_path), (tmp_path / "group").as_uri()), nprocs=2
+    )
+
+
+@torch.no_grad()
+def _compare_sharded_logits(rank, path, rendezvous):
+    from nanosgl.distributed import set_parallel_info
+
+    torch.set_num_threads(1)
+    torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    tp = DistributedInfo(rank, 2)
+    set_parallel_info(tp, tp)
+    try:
+        for name in ("causal_conv1d_fn", "torch_chunk_gated_delta_rule"):
+            setattr(modeling_qwen3_5, name, inspect.unwrap(getattr(modeling_qwen3_5, name)))
+        hf = Qwen3_5ForConditionalGeneration(Config(path).hf_config).eval()
+        hf.load_state_dict(load_file(path + "/model.safetensors"))
+        sequences = [[2, 7, 9, 16], [2, 8, 4, 9, 13, 10, 6]]
+        expected = [hf(torch.tensor([ids]), use_cache=False).logits[0] for ids in sequences]
+        for reference in (False, True):
+            checkpoint = Config(path, reference=reference, tp_info=tp)
+            config = checkpoint.model_config
+            model = DecoderForCausalLM(config)
+            load_weights(model, path, config, ONE)
+            scheduler = make_cpu_scheduler(checkpoint, model, rows=2, capacity=16)
+            first, second = [
+                Request(i, ids[:-1], SamplingParams(), i) for i, ids in enumerate(sequences)
+            ]
+            # First request finishes prefill while the second still has four tokens to go.
+            for phase, requests, ends in [
+                ("prefill", [first, second], [3, 2]),
+                ("prefill", [second], [3]),
+                ("prefill", [second], [6]),
+                ("decode", [second, first], [7, 4]),
+            ]:
+                batch = Batch(requests, phase)
+                for request, end in zip(requests, ends, strict=True):
+                    request.scheduled_len = end
+                scheduler._prepare_batch(batch)
+                if batch.is_decode:
+                    batch.input_ids = torch.tensor([sequences[r.uid][-1] for r in requests])
+                logits = model(batch, scheduler.engine.attention[phase])
+                for request, row in zip(requests, logits, strict=True):
+                    torch.testing.assert_close(
+                        row, expected[request.uid][request.scheduled_len - 1], atol=2e-6, rtol=1e-5
+                    )
+                    request.advance_after_forward()
+    finally:
+        torch.distributed.destroy_process_group()

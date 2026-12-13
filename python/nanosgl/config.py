@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import logging
 import os
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -34,7 +33,7 @@ class ModelConfig:
     rms_norm_eps: float
     max_position: int
     rope_theta: float
-    rope_scaling: dict[str, Any] | None
+    rope_parameters: dict[str, Any] | None
     tie_word_embeddings: bool
     num_experts: int
     num_experts_per_tok: int
@@ -49,6 +48,7 @@ class ModelConfig:
     linear_key_head_dim: int = 0
     linear_value_head_dim: int = 0
     vision_config: PretrainedConfig | None = None
+    reference: bool = False
 
     @property
     def is_qwen3_5(self) -> bool:
@@ -109,7 +109,7 @@ class ModelConfig:
             or getattr(text_config, "tie_word_embeddings", False),
             max_position=text_config.max_position_embeddings,
             rope_theta=rope_theta,
-            rope_scaling=rope_parameters or getattr(text_config, "rope_scaling", None),
+            rope_parameters=rope_parameters or getattr(text_config, "rope_scaling", None),
             num_experts=getattr(text_config, "num_experts", 0),
             num_experts_per_tok=getattr(text_config, "num_experts_per_tok", 0),
             moe_intermediate_size=getattr(text_config, "moe_intermediate_size", 0),
@@ -146,20 +146,8 @@ def _parse_qwen_decoder_fields(text_config: PretrainedConfig, rope_parameters: d
     ):
         raise ValueError("Unsupported GDN dimensions or convolution width")
 
-    layer_types = getattr(text_config, "layer_types", None)
-    full_attention_interval = getattr(text_config, "full_attention_interval", None)
-    if full_attention_interval is not None:
-        if full_attention_interval < 1:
-            raise ValueError("full_attention_interval must be positive")
-        expected_layer_types = [
-            "full_attention"
-            if (layer_index + 1) % full_attention_interval == 0
-            else "linear_attention"
-            for layer_index in range(text_config.num_hidden_layers)
-        ]
-        if layer_types is not None and list(layer_types) != expected_layer_types:
-            raise ValueError("layer_types disagrees with full_attention_interval")
-        layer_types = expected_layer_types
+    # Transformers expands full_attention_interval when layer_types is omitted.
+    layer_types = text_config.layer_types
     if (
         not layer_types
         or len(layer_types) != text_config.num_hidden_layers
@@ -219,6 +207,7 @@ class Config:
     # GPU execution. A page is the allocator's unit; attention may expose a
     # different page layout over the same physical K/V storage.
     attention_backend: str = "auto"
+    reference: bool = False  # Match the BF16 shapes of one Transformers request.
     fp32_decoder: bool = False  # Expand one block at a time from BF16 storage.
     page_size: int = 1
     memory_ratio: float = 0.9  # Share of free GPU memory for weights, activations, and KV.
@@ -275,6 +264,13 @@ class Config:
         """Choose capacity and cache policy once the checkpoint architecture is known."""
         model_config = self.model_config
         attention_backend, graph_batch_sizes = self.attention_backend, self.cuda_graph_bs
+        if self.reference and (
+            not model_config.is_qwen3_5
+            or self.fp32_decoder
+            or graph_batch_sizes
+            or attention_backend not in ("auto", "sdpa")
+        ):
+            raise ValueError("--reference requires Qwen3.5 with eager BF16 SDPA")
         if self.fp32_decoder and (
             not model_config.is_qwen3_5
             or graph_batch_sizes
@@ -286,23 +282,16 @@ class Config:
                 raise ValueError("Qwen3.5 requires bfloat16 weights")
             if self.cache_type == "radix":
                 raise ValueError("Reusing KV pages requires a matching recurrent state. Use naive.")
-            # Eager SDPA matches the cached Transformers reference. Paged
-            # decode can accumulate larger BF16 differences on long prompts.
-            if attention_backend == "auto":
-                attention_backend = "sdpa,fi" if graph_batch_sizes else "sdpa"
-            elif attention_backend == "fi":
-                attention_backend = "sdpa,fi"  # Keep prompt attention on the reference path.
+            if self.reference or self.fp32_decoder:
+                attention_backend = "sdpa"
+            elif attention_backend in ("auto", "fi"):
+                attention_backend = "sdpa,fi"
             elif attention_backend not in ("sdpa", "sdpa,fi"):
                 raise ValueError("Qwen3.5 requires sdpa or sdpa,fi")
             if attention_backend == "sdpa":
                 if graph_batch_sizes:
                     raise ValueError("SDPA needs eager decode. Use sdpa,fi for CUDA graphs.")
                 graph_batch_sizes = []
-            else:
-                logging.getLogger(__name__).warning(
-                    "Qwen uses experimental sdpa,fi (SDPA prefill, FlashInfer decode). "
-                    "Use sdpa without graphs for the reference path."
-                )
             tp_size, num_kv_heads = self.tp_info.size, model_config.num_kv_heads
             # KV heads can be split across ranks or replicated onto equal groups of ranks.
             if (
@@ -338,16 +327,17 @@ class Config:
     @cached_property
     def model_config(self) -> ModelConfig:
         """The decoder's shape, derived once from hf_config."""
-        return ModelConfig.from_hf(self.hf_config)
+        return replace(ModelConfig.from_hf(self.hf_config), reference=self.reference)
 
     @cached_property
-    def vision_tokens_per_item(self) -> int:
-        """Estimate tokens for one attachment from the checkpoint's pixel settings before padding."""
+    def max_visual_tokens_per_item(self) -> int:
+        """Upper bound on merged tokens per attachment from the checkpoint pixel budgets."""
         from transformers import AutoProcessor
 
         processor = AutoProcessor.from_pretrained(self.model_path)
         image_processor, video_processor = processor.image_processor, processor.video_processor
-        # Qwen measures longest_edge in pixels. A merged 2 × 2 grid of
+        # longest_edge is a pixel budget per image or across all video frames.
+        # A merged 2 × 2 grid of
         # 16 × 16 patches gives one token per 32 × 32 area, or per pair
         # of such areas when the video processor combines two frames.
         return max(
@@ -404,9 +394,14 @@ def parse_args(args: list[str]) -> Config:
     """Build a Config from command-line arguments, given without the program name."""
     from nanosgl.attention import validate_attn_backend
 
-    parser = argparse.ArgumentParser(description="nanosgl inference", allow_abbrev=False)
+    parser = argparse.ArgumentParser(description="Nano-SGLang inference", allow_abbrev=False)
     parser.add_argument("--model", dest="model_path", required=True)
     parser.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    parser.add_argument(
+        "--reference",
+        action="store_true",
+        help="Qwen only. Reproduce Transformers BF16 shapes with per-request projections, full-width TP math and eager SDPA. Slow for serving.",
+    )
     parser.add_argument(
         "--fp32-decoder",
         action="store_true",

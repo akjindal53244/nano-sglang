@@ -1,5 +1,7 @@
 """The six real requests share one reference, scoring and reuse path."""
 
+import base64
+import gzip
 import json
 import os
 import sys
@@ -10,7 +12,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 
-from tests import parity
+from tests import build_parity_report, parity
 from tests.replay import runner, sglang
 from tests.replay.inputs import (
     EXAMPLES,
@@ -19,6 +21,43 @@ from tests.replay.inputs import (
     thinking_config,
 )
 from tests.replay.scores import compare_generation_results
+
+
+def test_published_html_matches_comparisons(tmp_path):
+    directory = build_parity_report.REPORT / "qwen3.8-27b"
+    script = (directory / "evidence.js").read_text()
+    encoded = script.split('"')[1]
+    evidence = json.loads(gzip.decompress(base64.b64decode(encoded, validate=True)))
+    for name in build_parity_report.COMPARISONS:
+        assert evidence["comparisons"][name] == json.loads((directory / f"{name}.json").read_text())
+    for trace in evidence["runs"].values():
+        for scores in [trace, trace["replay"]] if "replay" in trace else [trace]:
+            lengths = [
+                sum(len(evidence["chunks"][index]) for index in scores[key])
+                for key in ("logprobs", "top5")
+            ]
+            assert lengths[0] == lengths[1] > 0
+
+    output = tmp_path / "report.html"
+    build_parity_report.write_standalone_report(script, output)
+    html = output.read_text()
+    assert script in html and "<script src=" not in html
+    assert "data:video/mp4;base64," in html and "data:image/jpeg;base64," in html
+
+
+def test_report_rejects_incomplete_or_outdated_conversations(tmp_path):
+    rows = [{"example_name": name, "seed": None} for name in EXAMPLES]
+    with pytest.raises(ValueError, match="all six inputs"):
+        list(build_parity_report.load_runs(tmp_path, {"greedy": rows[:-1]}))
+
+    directory = tmp_path / "france"
+    directory.mkdir()
+    trace = make_generation_result()
+    trace["request"]["messages"][0]["content"] = "A previous system prompt"
+    for library in parity.LIBRARIES:
+        (directory / f"{library}-greedy.json").write_text(json.dumps(trace))
+    with pytest.raises(ValueError, match="Input or settings changed"):
+        list(build_parity_report.load_runs(tmp_path, {"greedy": rows}))
 
 
 def test_six_conversations(capsys):

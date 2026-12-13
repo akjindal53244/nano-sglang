@@ -1,7 +1,8 @@
 # Follow-up work
 
 - [ ] **Benchmark attention backends on RTX PRO 6000 Blackwell with larger models.**
-  Keep `fi` as the working SM120 default. Compare prefill and decode separately,
+  Keep `fi` for the original decoders on SM120 and eager SDPA for Qwen3.8.
+  Compare prefill and decode separately,
   including `fi,trtllm` (FA2 prefill, XQA decode), longer contexts, and larger
   batches. Investigate SM120-compatible cuDNN/FMHAv2 prefill before changing the
   default. Validate numerical accuracy, paged KV access, prefix reuse, chunked
@@ -15,7 +16,25 @@
   ranks sharing it over loopback TCP. Real interconnects and memory limits per GPU
   are untested.
 
-- [ ] **Design Qwen3.8-27B support.** Its hybrid linear/full-attention decoder
-  needs recurrent state, new layer and weight mappings, output gates, partial
-  RoPE, and compatible configuration/tokenizer handling. Treat multimodal input
-  and prefix caching of recurrent state as explicit design work.
+- [ ] **Extend [Qwen3.8 validation](docs/parity/README.md).**
+  Isolate the first operation behind the SGLang score difference at
+  position 1,562 in the financial report. Verify SGLang's visual inputs
+  before comparing image or video scores. Test longer videos.
+  Measure paged FA2 and batched execution separately from the default
+  single-request path. Compare raw scores on identical token histories
+  before enabling kernel fusions. Measure the cost of gathering long KV
+  prefixes during chunked prefill.
+
+- [ ] **Measure vision latency and the cost of sharing prefixes.**
+  Reuse requires a cache key that includes the visual inputs and rotary
+  positions. Restore the matching recurrent state and convolution history
+  whenever the decoder reuses KV pages.
+
+## Learning materials and future models
+
+- [ ] Build on the [learning guide](docs/learning-guide.md) with short chapters,
+  worked calculations, review questions and exercises in debugging or extending
+  the engine.
+- [ ] Publish the chapters alongside the code with a chatbot that can cite the
+  source and look up supporting material.
+- [ ] Study Inkling-2-mini's mixture of experts, vision inputs and looped architecture.

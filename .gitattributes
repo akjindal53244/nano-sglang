@@ -1,0 +1,3 @@
+# Keep generated score arrays collapsible in code reviews.
+docs/parity/**/*.json linguist-generated=true
+docs/parity/**/evidence.js linguist-generated=true -diff

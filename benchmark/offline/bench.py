@@ -25,7 +25,7 @@ def main():
         for _ in prompts
     ]
     with LLM(
-        "Qwen/Qwen3-0.6B",
+        "Qwen/Qwen3-30B-A3B",
         max_seq_len_override=4096,
         max_extend_tokens=16384,
         page_size=256,

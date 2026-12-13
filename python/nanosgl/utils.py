@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sys
 from contextlib import contextmanager
 
 import torch
-from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub import snapshot_download
 from transformers import (
     AutoTokenizer,
     GenerationConfig,
@@ -19,23 +18,8 @@ from transformers import (
 
 
 def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
-    """The checkpoint's tokenizer, with its chat template found and its decode() left exact."""
-    # Llama 3 tokenizers ask decode() to delete spaces before punctuation. Text would
-    # then differ from its tokens, and text streamed in pieces would lose letters.
-    tokenizer = AutoTokenizer.from_pretrained(model_path, clean_up_tokenization_spaces=False)
-    # Some Mistral models store chat_template in a separate JSON file
-    if not getattr(tokenizer, "chat_template", None):
-        try:
-            template_path = (
-                os.path.join(model_path, "chat_template.json")
-                if os.path.isdir(model_path)
-                else hf_hub_download(repo_id=model_path, filename="chat_template.json")
-            )
-            with open(template_path, "r", encoding="utf-8") as template_file:
-                tokenizer.chat_template = json.load(template_file)["chat_template"]
-        except OSError:
-            pass
-    return tokenizer
+    """Preserve whitespace so streaming and whole-response decoding agree."""
+    return AutoTokenizer.from_pretrained(model_path, clean_up_tokenization_spaces=False)
 
 
 def load_eos_token_ids(model_path: str, hf_config: PretrainedConfig) -> set[int]:
@@ -70,11 +54,9 @@ def resolve_model_path(model_path: str) -> str:
     """Resolve model, index, config and tokenizer to one local snapshot."""
     if os.path.isdir(model_path):
         return model_path
-    # Mistral repos add consolidated.safetensors: the same weights, other names.
     return snapshot_download(
         model_path,
         allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.model", "*.txt", "*.tiktoken"],
-        ignore_patterns=["consolidated*"],
     )
 
 

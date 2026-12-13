@@ -1,8 +1,9 @@
 """A repeatable single-GPU check: python tests/smoke.py [--page-size 16] [--serial].
 
-Exercise repeated prompts, chunked prefill, graph padding, cancellation, and greedy
-generation. The model selects the cache by default. Fixed output budgets keep
-batch sizes predictable, so this workload ignores EOS.
+Exercise repeated prompts, chunked prefill and greedy generation. Qwen3.8-27B
+checks cancellation, slot reuse and batch invariance. Pass --model Qwen/Qwen3-30B-A3B
+to exercise radix prefix reuse and graph padding. Fixed output budgets keep batch
+sizes predictable, so this workload ignores EOS.
 
 Qwen's hybrid decoder recomputes every input, so each cold run must give exactly
 the same logits. A radix cache hit recomputes only the uncached suffix and can
@@ -133,7 +134,7 @@ def parse_arguments():
     from nanosgl.config import add_thinking_args
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
+    parser.add_argument("--model", default="Qwen/Qwen3.8-27B")
     parser.add_argument(
         "--page-size", type=int, choices=[1, 16, 32, 64], help="Default: 1, or 64 with TRT-LLM"
     )
@@ -185,7 +186,7 @@ def prepare_prompts(llm, args):
     template = llm.encoder.resolve_chat_options(
         enable_thinking=args.enable_thinking, reasoning_effort=args.reasoning_effort
     )
-    # Earlier models retain the original short, non-thinking smoke test.
+    # Qwen3.8 sets its thinking defaults above. Keep the MoE run short by default.
     template.setdefault("enable_thinking", bool(args.reasoning_effort))
     prompts = [
         llm.encoder.encode([{"role": "user", "content": text}], **template)

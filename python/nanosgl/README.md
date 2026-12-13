@@ -5,17 +5,18 @@ in a browser from your checkout. Follow the Candy request into the source at
 each step, from visual embeddings to the last predicted token.
 
 From the repository root, activate the [project environment](../../README.md#run-it).
-Start with the small text model to follow a request through the engine.
+Follow one text request through Qwen3.8 with CPU/GPU overlap disabled.
 
 ```bash
 python -m nanosgl --help
-python -m nanosgl --model Qwen/Qwen3-0.6B --shell --disable-overlap --cuda-graph-max-bs 0
+python -m nanosgl --model Qwen/Qwen3.8-27B --shell --disable-overlap --enable-thinking false
 ```
 
-Enter `What is 2+2? /no_think`, then `/exit`. Follow `Scheduler.step` to
+Enter `What is 2+2?`, then `/exit`. Follow `Scheduler.step` to
 `Engine.forward_batch` and `DecoderForCausalLM.forward`. The
 [worked example](../../docs/learning-guide.md#keep-logical-positions-token-slots-and-pages-separate)
-maps two requests to five token rows.
+maps two requests to five token rows. Switch to `--model Qwen/Qwen3-30B-A3B`
+to trace a radix cache hit and the route from one token to eight experts.
 
 | File | What it owns |
 |---|---|

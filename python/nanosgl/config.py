@@ -7,7 +7,6 @@ import logging
 import os
 from dataclasses import dataclass, replace
 from functools import cached_property
-from typing import Any
 
 import torch
 from nanosgl.distributed import DistributedInfo
@@ -34,14 +33,14 @@ class ModelConfig:
     rms_norm_eps: float
     max_position: int
     rope_theta: float
-    rope_scaling: dict[str, Any] | None
     tie_word_embeddings: bool
-    num_experts: int
-    num_experts_per_tok: int
-    moe_intermediate_size: int
-    norm_topk_prob: bool
     architecture: str
+    num_experts: int = 0
+    num_experts_per_tok: int = 0
+    moe_intermediate_size: int = 0
+    norm_topk_prob: bool = False
     layer_types: tuple[str, ...] = ()
+    mrope_sections: tuple[int, int, int] | None = None
     partial_rotary_factor: float = 1.0
     linear_conv_kernel_dim: int = 0
     linear_num_key_heads: int = 0
@@ -63,19 +62,36 @@ class ModelConfig:
     @classmethod
     def from_hf(cls, config: PretrainedConfig) -> ModelConfig:
         """Read the decoder's shape, and reject a model this engine cannot compute."""
-        architectures = getattr(config, "architectures", None) or []
-        is_qwen3_5 = getattr(config, "model_type", None) in ("qwen3_5", "qwen3_5_text")
-        if is_qwen3_5 != (architectures == ["Qwen3_5ForConditionalGeneration"]):
-            raise ValueError("Qwen3.5 requires a Qwen3_5ForConditionalGeneration checkpoint")
-        vision_config = getattr(config, "vision_config", None) if is_qwen3_5 else None
-        tied_embeddings = is_qwen3_5 and getattr(config, "tie_word_embeddings", False)
-        if is_qwen3_5 and vision_config is None:
-            raise ValueError("Expected a Qwen3.5 vision_config")
-        text_config = getattr(config, "text_config", None)
-        if text_config is None:
+        architectures = config.architectures
+        if config.model_type == "qwen3_5" and architectures == ["Qwen3_5ForConditionalGeneration"]:
+            text_config = config.text_config
+            if (
+                text_config is None
+                or text_config.model_type != "qwen3_5_text"
+                or config.vision_config is None
+            ):
+                raise ValueError("Expected a Qwen3.5 text and vision config")
+            decoder_fields = _parse_hybrid_fields(text_config)
+            decoder_fields["vision_config"] = config.vision_config
+        elif config.model_type == "qwen3_moe" and architectures == ["Qwen3MoeForCausalLM"]:
             text_config = config
-        if (getattr(text_config, "model_type", None) == "qwen3_5_text") != is_qwen3_5:
-            raise ValueError("Expected a nested qwen3_5_text config")
+            if (
+                config.decoder_sparse_step != 1
+                or config.mlp_only_layers
+                or not 0 < config.num_experts_per_tok <= config.num_experts
+            ):
+                raise ValueError("Expected routed experts in every Qwen3 MoE layer")
+            decoder_fields = {
+                "num_experts": config.num_experts,
+                "num_experts_per_tok": config.num_experts_per_tok,
+                "moe_intermediate_size": config.moe_intermediate_size,
+                "norm_topk_prob": config.norm_topk_prob,
+            }
+        else:
+            raise ValueError(
+                f"Unsupported model architecture {architectures} ({config.model_type}). "
+                "Expected Qwen3_5ForConditionalGeneration or Qwen3MoeForCausalLM."
+            )
 
         # All backends attend to the whole prefix. A window as long as the context
         # changes nothing, and Transformers clears one that a Qwen config turns off.
@@ -84,62 +100,49 @@ class ModelConfig:
             raise ValueError(f"Sliding-window attention ({sliding_window} tokens) is not supported")
         if text_config.hidden_act != "silu":  # Dense and expert feed-forwards both compute SwiGLU.
             raise ValueError(f"Unsupported activation: {text_config.hidden_act}")
+        if text_config.attention_bias:
+            raise ValueError("Expected bias-free attention")
+        # Full attention groups queries per KV head (24 / 4 on Qwen3.8-27B).
+        queries, keys = text_config.num_attention_heads, text_config.num_key_value_heads
+        if min(queries, keys) < 1 or queries % keys:
+            raise ValueError("Expected an integer query/KV head ratio")
 
-        # Transformers 5 groups the base and scaling policy under rope_parameters.
-        rope_parameters = getattr(text_config, "rope_parameters", None) or {}
-        if is_qwen3_5:
-            # Qwen3_5TextRotaryEmbedding supplies these sections when omitted.
-            rope_parameters = {"mrope_section": [11, 11, 10], **rope_parameters}
-        rope_theta = rope_parameters.get("rope_theta", getattr(text_config, "rope_theta", None))
+        # Transformers 5 normalizes both checkpoints' RoPE settings to rope_parameters.
+        rope_parameters = text_config.rope_parameters
+        if rope_parameters.get("rope_type") != "default":
+            raise ValueError("Only the checkpoint's default RoPE is supported")
+        rope_theta = rope_parameters.get("rope_theta")
         if rope_theta is None or rope_theta <= 0:
             raise ValueError("Expected a positive RoPE base (rope_theta)")
         return cls(
             num_layers=text_config.num_hidden_layers,
-            num_qo_heads=text_config.num_attention_heads,
-            num_kv_heads=getattr(
-                text_config, "num_key_value_heads", text_config.num_attention_heads
-            ),
-            head_dim=getattr(text_config, "head_dim", None)
-            or text_config.hidden_size // text_config.num_attention_heads,
+            num_qo_heads=queries,
+            num_kv_heads=keys,
+            head_dim=getattr(text_config, "head_dim", None) or text_config.hidden_size // queries,
             hidden_size=text_config.hidden_size,
             vocab_size=text_config.vocab_size,
             intermediate_size=text_config.intermediate_size,
             rms_norm_eps=text_config.rms_norm_eps,
-            tie_word_embeddings=tied_embeddings
-            or getattr(text_config, "tie_word_embeddings", False),
+            tie_word_embeddings=config.tie_word_embeddings or text_config.tie_word_embeddings,
             max_position=text_config.max_position_embeddings,
             rope_theta=rope_theta,
-            rope_scaling=rope_parameters or getattr(text_config, "rope_scaling", None),
-            num_experts=getattr(text_config, "num_experts", 0),
-            num_experts_per_tok=getattr(text_config, "num_experts_per_tok", 0),
-            moe_intermediate_size=getattr(text_config, "moe_intermediate_size", 0),
-            norm_topk_prob=getattr(text_config, "norm_topk_prob", False),
-            architecture=architectures[0] if architectures else "LlamaForCausalLM",
-            vision_config=vision_config,
-            **(_parse_qwen_decoder_fields(text_config, rope_parameters) if is_qwen3_5 else {}),
+            architecture=architectures[0],
+            **decoder_fields,
         )
 
 
-def _parse_qwen_decoder_fields(text_config: PretrainedConfig, rope_parameters: dict) -> dict:
+def _parse_hybrid_fields(text_config: PretrainedConfig) -> dict:
     """Validate the hybrid decoder before allocating any weights or GPU state."""
     if (
-        text_config.attention_bias
-        or not getattr(text_config, "attn_output_gate", True)
+        not getattr(text_config, "attn_output_gate", True)
         or getattr(text_config, "num_experts", 0)
         or getattr(text_config, "mamba_ssm_dtype", "float32") != "float32"
     ):
-        raise ValueError("Expected dense, gated, bias-free Qwen with FP32 state")
-    # Full attention groups queries per KV head (24 / 4 on 27B).
-    # DeltaNet groups value heads per key head (48 / 16).
-    grouped_head_counts = (
-        (text_config.num_attention_heads, text_config.num_key_value_heads),
-        (text_config.linear_num_value_heads, text_config.linear_num_key_heads),
-    )
-    if any(
-        min(output_heads, key_heads) < 1 or output_heads % key_heads
-        for output_heads, key_heads in grouped_head_counts
-    ):
-        raise ValueError("Expected integer query/KV and value/key head ratios")
+        raise ValueError("Expected dense, gated Qwen with FP32 state")
+    # DeltaNet groups value heads per key head (48 / 16 on Qwen3.8-27B).
+    values, keys = text_config.linear_num_value_heads, text_config.linear_num_key_heads
+    if min(values, keys) < 1 or values % keys:
+        raise ValueError("Expected an integer value/key head ratio")
     if text_config.linear_conv_kernel_dim != 4 or any(
         head_dim not in (16, 32, 64, 128)
         for head_dim in (text_config.linear_key_head_dim, text_config.linear_value_head_dim)
@@ -167,15 +170,14 @@ def _parse_qwen_decoder_fields(text_config: PretrainedConfig, rope_parameters: d
     ):
         raise ValueError("Expected one layer type per layer and both kinds of attention")
 
+    rope_parameters = text_config.rope_parameters
     rotary_fraction = rope_parameters.get(
         "partial_rotary_factor", getattr(text_config, "partial_rotary_factor", None)
     )
-    if (
-        rope_parameters.get("rope_type") != "default"
-        or not rotary_fraction
-        or rotary_fraction != getattr(text_config, "partial_rotary_factor", rotary_fraction)
+    if not rotary_fraction or rotary_fraction != getattr(
+        text_config, "partial_rotary_factor", rotary_fraction
     ):
-        raise ValueError("Expected default RoPE with a consistent partial_rotary_factor")
+        raise ValueError("Expected a consistent partial_rotary_factor")
     rotary_dim = text_config.head_dim * rotary_fraction
     if (
         not 0 < rotary_dim <= text_config.head_dim
@@ -183,7 +185,8 @@ def _parse_qwen_decoder_fields(text_config: PretrainedConfig, rope_parameters: d
         or text_config.head_dim not in (64, 128, 256)
     ):
         raise ValueError("Unsupported head dimension or rotary width")
-    rotary_sections = rope_parameters.get("mrope_section")
+    # Match Qwen3_5TextRotaryEmbedding when the checkpoint omits the sections.
+    rotary_sections = rope_parameters.get("mrope_section", [11, 11, 10])
     if not rope_parameters.get("mrope_interleaved", True):
         raise ValueError("Qwen3.5 requires interleaved M-RoPE")
     if (
@@ -196,9 +199,10 @@ def _parse_qwen_decoder_fields(text_config: PretrainedConfig, rope_parameters: d
     return {
         "layer_types": tuple(layer_types),
         "partial_rotary_factor": rotary_fraction,
+        "mrope_sections": tuple(rotary_sections),
         "linear_conv_kernel_dim": text_config.linear_conv_kernel_dim,
-        "linear_num_key_heads": text_config.linear_num_key_heads,
-        "linear_num_value_heads": text_config.linear_num_value_heads,
+        "linear_num_key_heads": keys,
+        "linear_num_value_heads": values,
         "linear_key_head_dim": text_config.linear_key_head_dim,
         "linear_value_head_dim": text_config.linear_value_head_dim,
     }
@@ -303,19 +307,21 @@ class Config:
                     "Qwen uses experimental sdpa,fi (SDPA prefill, FlashInfer decode). "
                     "Use sdpa without graphs for the reference path."
                 )
-            tp_size, num_kv_heads = self.tp_info.size, model_config.num_kv_heads
-            # KV heads can be split across ranks or replicated onto equal groups of ranks.
-            if (
-                self.pp_info.size > model_config.num_layers
-                or model_config.num_qo_heads % tp_size
-                or (num_kv_heads % tp_size and tp_size % num_kv_heads)
-                or model_config.linear_num_key_heads % tp_size
-                or model_config.linear_num_value_heads % tp_size
-                or model_config.intermediate_size % tp_size
-            ):
-                raise ValueError("Incompatible parallel layout for Qwen3.5")
         elif "sdpa" in attention_backend:
             raise ValueError("SDPA is currently supported for Qwen3.5 only")
+
+        tp_size, num_kv_heads = self.tp_info.size, model_config.num_kv_heads
+        # KV heads may be replicated. Other heads and the active MLP width must split evenly.
+        mlp_width = model_config.moe_intermediate_size or model_config.intermediate_size
+        if (
+            self.pp_info.size > model_config.num_layers
+            or model_config.num_qo_heads % tp_size
+            or (num_kv_heads % tp_size and tp_size % num_kv_heads)
+            or model_config.linear_num_key_heads % tp_size
+            or model_config.linear_num_value_heads % tp_size
+            or mlp_width % tp_size
+        ):
+            raise ValueError(f"Incompatible parallel layout for {model_config.architecture}")
         return replace(
             self,
             attention_backend=attention_backend,

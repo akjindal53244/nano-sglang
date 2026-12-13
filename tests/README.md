@@ -24,25 +24,28 @@ the full 27B generation suite.
 
 ## Scheduler smoke tests
 
-These commands compare output IDs on Qwen3-0.6B. Save the baseline first.
-The second run turns off overlap and graphs and changes the page size.
-The third exercises FlashInfer prefill and TRT-LLM decode on SM120.
+[smoke.py](smoke.py) defaults to Qwen3.8-27B with private recurrent state
+and eager SDPA. It compares each prompt alone and in a batch, checks
+cancellation and reuses the same request slots. Save the baseline first.
+The second run disables overlap and changes the page size. The third runs
+the experimental paged decode path separately.
 
 ```bash
-python tests/smoke.py --report /tmp/nanosgl-reference.json
-python tests/smoke.py --serial --no-graph --page-size 16 --compare /tmp/nanosgl-reference.json
-python tests/smoke.py --attn fi,trtllm --compare /tmp/nanosgl-reference.json
+python tests/smoke.py --report /tmp/nanosgl-qwen38.json
+python tests/smoke.py --serial --page-size 16 --compare /tmp/nanosgl-qwen38.json
+python tests/smoke.py --attn sdpa,fi
 ```
 
-[smoke.py](smoke.py) reports the logit change after prefix reuse. This check
-allows BF16 rounding differences. The Qwen3.8 default uses private recurrent
-state and eager SDPA. Its smoke test compares each prompt alone and in a
-batch and checks cancellation and slot reuse. Run the optional paged decode
-path separately.
+Use Qwen3-30B-A3B to test radix prefix reuse and graph padding. The script
+checks that a cache hit reduces prefill work and reports the logit change
+from recomputing only the suffix. This check allows BF16 rounding differences.
+The second command compares greedy output IDs with graphs disabled. The
+third uses FlashInfer prefill and TRT-LLM decode on SM120.
 
 ```bash
-python tests/smoke.py --model Qwen/Qwen3.8-27B
-python tests/smoke.py --model Qwen/Qwen3.8-27B --attn sdpa,fi
+python tests/smoke.py --model Qwen/Qwen3-30B-A3B --report /tmp/nanosgl-moe.json
+python tests/smoke.py --model Qwen/Qwen3-30B-A3B --no-graph --compare /tmp/nanosgl-moe.json
+python tests/smoke.py --model Qwen/Qwen3-30B-A3B --attn fi,trtllm
 ```
 
 ## Parity runs

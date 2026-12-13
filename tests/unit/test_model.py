@@ -1,7 +1,6 @@
 """The model on a CPU: RoPE tables against Transformers, TP shards, and checkpoint loading."""
 
-import copy
-import math
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +9,6 @@ from nanosgl.config import Config, ModelConfig
 from nanosgl.distributed import DistributedInfo, get_stage_layers
 from nanosgl.model import (
     DecoderForCausalLM,
-    GatedFeedForward,
     ParallelLMHead,
     RotaryAttention,
     RotaryEmbedding,
@@ -18,23 +16,32 @@ from nanosgl.model import (
     VocabParallelEmbedding,
     _map_key_to_stage,
     _resolve_packed_parameter,
-    compute_rope_frequencies,
     load_padded_shard,
     load_weights,
 )
 from nanosgl.moe import MoEFeedForward
-from transformers import LlamaConfig, MistralConfig
-from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+from safetensors.torch import load_file, save_file
+from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRotaryEmbedding
 
-HEAD_DIM, BASE, MAX_POSITION = 64, 10000.0, 8192
-YARN = {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 2048}
-LLAMA3 = {
-    "rope_type": "llama3",
-    "factor": 32.0,
-    "low_freq_factor": 1.0,
-    "high_freq_factor": 4.0,
-    "original_max_position_embeddings": 8192,
-}
+
+@pytest.fixture
+def tiny_moe():
+    """Transformers' real Qwen3 MoE checkpoint layout with one small decoder layer."""
+    return Qwen3MoeConfig(
+        architectures=["Qwen3MoeForCausalLM"],
+        vocab_size=8,
+        hidden_size=4,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        num_experts=2,
+        num_experts_per_tok=1,
+        moe_intermediate_size=8,
+        max_position_embeddings=8192,
+        rope_theta=1_000_000,
+    )
 
 
 @pytest.fixture
@@ -49,116 +56,16 @@ def set_tensor_parallel_rank(monkeypatch):
     return set_rank
 
 
-def build_rope_table(rope_scaling, base=BASE):
-    """Our cos/sin table [MAX_POSITION, HEAD_DIM] for a rope_scaling setting."""
-    config = SimpleNamespace(
-        head_dim=HEAD_DIM,
-        rotary_dim=HEAD_DIM,
-        rope_theta=base,
-        max_position=MAX_POSITION,
-        rope_scaling=rope_scaling,
-        is_qwen3_5=False,
-    )
-    return RotaryEmbedding(config).cos_sin_cache
-
-
-def build_transformers_rope_tables(rope_scaling):
-    """Transformers' cos and sin tables for the same setting, each [MAX_POSITION, HEAD_DIM // 2]."""
-    config = LlamaConfig(
-        hidden_size=HEAD_DIM,
-        num_attention_heads=1,
-        rope_theta=BASE,
-        max_position_embeddings=MAX_POSITION,
-        rope_scaling=copy.deepcopy(rope_scaling),
-    )
-    rotary = LlamaRotaryEmbedding(config)
-    cos, sin = rotary(torch.empty(1, 1, HEAD_DIM), torch.arange(MAX_POSITION).unsqueeze(0))
-    # HF repeats each frequency across the two halves. Our kernel stores one
-    # copy of cos followed by one copy of sin, each with head_dim // 2 columns.
-    return cos[0, :, : HEAD_DIM // 2], sin[0, :, : HEAD_DIM // 2]
-
-
-@pytest.mark.parametrize(
-    "rope_scaling",
-    [
-        None,
-        {"rope_type": "default"},
-        LLAMA3,
-        YARN,
-        {**YARN, "attention_factor": 0.7},
-        {**YARN, "mscale": 0.5, "mscale_all_dim": 1.5},
-        {**YARN, "truncate": False},
-        {"rope_type": "yarn", "factor": 1.0},
-        {"rope_type": "yarn", "factor": 4.0},
-        {**YARN, "beta_slow": 1e-6},
-        {"type": "yarn", "factor": 4.0},
-    ],
-    ids=[
-        "none",
-        "default",
-        "llama3",
-        "yarn",
-        "explicit-amplitude",
-        "mscale-ratio",
-        "fractional-range",
-        "no-extension",
-        "implicit-original-context",
-        "wide-correction-range",
-        "legacy-type-key",
-    ],
-)
-def test_rope_tables_match_transformers(rope_scaling):
-    """Every supported rope_scaling variant gives the cos and sin values Transformers computes."""
-    cos, sin = build_rope_table(rope_scaling).chunk(2, dim=-1)
-    expected_cos, expected_sin = build_transformers_rope_tables(rope_scaling)
-    torch.testing.assert_close(cos, expected_cos, atol=1e-4, rtol=1e-5)
-    torch.testing.assert_close(sin, expected_sin, atol=1e-4, rtol=1e-5)
-
-
-def test_llama3_rope_without_a_transition_band_cuts_off_sharply():
-    """low == high leaves no transition band, and 0/0 for a wave that fits its limit exactly.
-
-    Like SGLang, slow that wave down with the longer ones.
-    """
-    config = SimpleNamespace(rotary_dim=HEAD_DIM, rope_theta=BASE, rope_scaling=None)
-    plain, _ = compute_rope_frequencies(config)
-    waves = 2 * math.pi / plain
-    limit = waves[9].item()
-    config.rope_scaling = {
-        **LLAMA3,
-        "low_freq_factor": 4.0,
-        "original_max_position_embeddings": 4 * limit,
-    }
-    scaled, _ = compute_rope_frequencies(config)
-    assert torch.equal(scaled, torch.where(waves < limit, plain, plain / LLAMA3["factor"]))
-
-
-def test_rope_check_rejects_a_small_base_error():
-    """The table comparison is sharp enough to fail on a 5% error in the RoPE base."""
-    expected_cos, _ = build_transformers_rope_tables(None)
-    cos, _ = build_rope_table(None, base=BASE * 1.05).chunk(2, dim=-1)
-    assert not torch.allclose(cos, expected_cos, atol=2e-3)
-
-
-def test_yarn_check_rejects_missing_amplitude():
-    """A YaRN table without its amplitude fails the comparison, already at position zero."""
-    # Comparing inverse frequencies alone would pass this exact bug.
-    unit_table = build_rope_table({**YARN, "attention_factor": 1.0})
-    expected_cos, _ = build_transformers_rope_tables(YARN)
-    assert expected_cos[0, 0].item() == pytest.approx(1.138629436)
-    assert unit_table[0, 0].item() == 1.0
-    assert not torch.allclose(unit_table[:, : HEAD_DIM // 2], expected_cos, atol=2e-3)
-
-
-def test_checkpoints_the_decoder_would_compute_wrongly_are_rejected():
-    """A real sliding window or a non-SwiGLU activation is refused: the kernels would ignore it."""
-    small = {"hidden_size": 128, "num_attention_heads": 2, "max_position_embeddings": 64}
-    with pytest.raises(ValueError, match="Sliding-window"):
-        ModelConfig.from_hf(MistralConfig(sliding_window=8, **small))
-    ModelConfig.from_hf(MistralConfig(sliding_window=None, **small))
-    ModelConfig.from_hf(MistralConfig(sliding_window=64, **small))  # Covers the whole context.
-    with pytest.raises(ValueError, match="activation"):  # The feed-forward computes SwiGLU.
-        ModelConfig.from_hf(LlamaConfig(hidden_act="gelu", **small))
+def test_moe_rope_table_matches_transformers(tiny_moe):
+    """Transformers repeats each frequency twice. Our table stores each cosine and sine once."""
+    config = ModelConfig.from_hf(tiny_moe)
+    positions = torch.arange(config.max_position).unsqueeze(0)
+    cos, sin = Qwen3MoeRotaryEmbedding(tiny_moe)(torch.empty(1), positions)
+    pairs = config.head_dim // 2
+    expected = torch.cat((cos[0, :, :pairs], sin[0, :, :pairs]), -1)
+    torch.testing.assert_close(RotaryEmbedding(config).cos_sin_cache, expected)
+    wrong_base = replace(config, rope_theta=config.rope_theta * 1.05)
+    assert not torch.allclose(RotaryEmbedding(wrong_base).cos_sin_cache, expected, atol=2e-3)
 
 
 def test_settings_the_engine_cannot_run_are_rejected():
@@ -212,37 +119,29 @@ def test_uneven_vocabulary_shards_are_padded_with_zero_rows(set_tensor_parallel_
     assert torch.count_nonzero(param) == 0
 
 
-def test_packed_loaders_place_each_rank_shard(set_tensor_parallel_rank):
-    """The fused QKV and gate_up loaders put a rank's slice at its offset in the packed weight."""
-    config = make_tiny_config(num_qo_heads=8, num_kv_heads=4, intermediate_size=4)
-    k_proj = torch.arange(32.0).view(8, 4)  # Four KV heads of two rows each.
-    gate, up = torch.arange(16.0).view(4, 4), -torch.arange(16.0).view(4, 4)
+def test_packed_qkv_replicates_kv_heads(set_tensor_parallel_rank, tiny_moe):
+    """Eight ranks share four KV heads. Adjacent ranks replicate the same K projection."""
+    config = replace(ModelConfig.from_hf(tiny_moe), num_qo_heads=8, num_kv_heads=4)
+    key = torch.arange(4 * 64 * 4, dtype=torch.float32).view(4, 64, 4)
     for rank in range(8):
         set_tensor_parallel_rank(rank, 8)
-        attention = RotaryAttention(config, 0)
-        weight = attention.qkv_proj.weight  # [Q 2 | K 2 | V 2] rows: one head each.
-        weight.weight_loader(weight, k_proj, "k")
-        head = rank // 2  # Eight ranks share four KV heads: adjacent ranks replicate one.
-        assert torch.equal(weight.data[2:4], k_proj[2 * head : 2 * head + 2])
-    set_tensor_parallel_rank(1, 2)
-    mlp = GatedFeedForward(config)
-    weight = mlp.gate_up_proj.weight  # [local gate 2 | local up 2] rows on rank 1.
-    weight.weight_loader(weight, gate, 0)
-    weight.weight_loader(weight, up, 1)
-    assert torch.equal(weight.data, torch.cat([gate[2:], up[2:]]))
+        weight = RotaryAttention(config, 0).qkv_proj.weight  # One head each of Q, K, V.
+        weight.weight_loader(weight, key.flatten(0, 1), "k")
+        assert torch.equal(weight[64:128], key[rank // 2])
 
 
-def test_loader_checks_the_full_shape_before_splitting_or_replicating(set_tensor_parallel_rank):
+def test_loader_checks_the_full_shape_before_splitting_or_replicating(
+    set_tensor_parallel_rank, tiny_moe
+):
     """A valid local slice can hide a missing or extra row in the full tensor."""
     set_tensor_parallel_rank(0, 2)
-    attention = RotaryAttention(make_tiny_config("Qwen2ForCausalLM"), 0)
-    bias = attention.qkv_proj.bias
-    # Rank 0 would get the expected two rows in both cases, hiding the wrong total.
+    config = ModelConfig.from_hf(tiny_moe)
+    weight = RotaryAttention(config, 0).qkv_proj.weight
+    # Rank 0 would get the expected 64 rows in both cases, hiding the wrong total.
     with pytest.raises(ValueError, match="checkpoint shape"):
-        bias.weight_loader(bias, torch.zeros(3), "q")  # Missing one of four rows.
+        weight.weight_loader(weight, torch.zeros(127, 4), "q")  # Missing one of 128 rows.
     with pytest.raises(ValueError, match="checkpoint shape"):
-        bias.weight_loader(bias, torch.zeros(3), "k")  # Extra row after a replicated KV head.
-    config = make_tiny_config("Qwen3MoeForCausalLM", moe_intermediate_size=8)
+        weight.weight_loader(weight, torch.zeros(65, 4), "k")  # Extra KV row.
     gate_up = MoEFeedForward(config).experts["gate_up_proj"]
     with pytest.raises(ValueError, match="checkpoint shape"):
         gate_up.weight_loader(gate_up, torch.zeros(7, 4), (1, 0))
@@ -251,8 +150,8 @@ def test_loader_checks_the_full_shape_before_splitting_or_replicating(set_tensor
 @torch.no_grad()
 def test_tensor_parallel_shards_sum_to_the_whole_layer(set_tensor_parallel_rank, monkeypatch):
     """Summed over ranks, sharded projections and embeddings equal the unsharded layer."""
-    # o_proj and down_proj: each rank holds a slice of the input columns. The embedding:
-    # each rank holds a slice of the rows, and exactly one rank owns each token ID.
+    # Qwen3 MoE's o_proj splits input columns. Its embedding splits the rows,
+    # so exactly one rank owns each token ID.
     monkeypatch.setattr("nanosgl.model.all_reduce", lambda value: value)
     weight, x = torch.randn(3, 8), torch.randn(5, 8)
     table, ids = torch.randn(5, 4), torch.tensor([0, 4, 2, 3, 1])
@@ -269,9 +168,9 @@ def test_tensor_parallel_shards_sum_to_the_whole_layer(set_tensor_parallel_rank,
 
 
 @torch.no_grad()
-def test_expert_projections_load_on_each_rank(set_tensor_parallel_rank):
+def test_expert_projections_load_on_each_rank(set_tensor_parallel_rank, tiny_moe):
     """Shard gate and up by output row, pack them in order, and shard down by input column."""
-    config = make_tiny_config("Qwen3MoeForCausalLM", moe_intermediate_size=6)
+    config = replace(ModelConfig.from_hf(tiny_moe), moe_intermediate_size=6)
     gate, up, down = torch.randn(6, 4), torch.randn(6, 4), torch.randn(4, 6)
     for rank in range(2):
         set_tensor_parallel_rank(rank, 2)
@@ -304,166 +203,86 @@ def test_pipeline_stages_cover_every_layer_exactly_once(num_layers, stages):
     assert max(map(len, ranges)) - min(map(len, ranges)) <= 1
 
 
-def test_pipeline_stages_load_only_their_own_weights_under_local_names():
+def test_pipeline_stages_load_only_their_own_weights_under_local_names(tiny_moe):
     """_map_key_to_stage gives each checkpoint key to the stage that owns it, with layers renumbered."""
-    config = make_tiny_config(num_layers=4, tie=True)
+    config = replace(ModelConfig.from_hf(tiny_moe), num_layers=4, tie_word_embeddings=True)
     stages = [DistributedInfo(0, 2), DistributedInfo(1, 2)]
     expected = {
         # Tied: the last stage has no embedding, so its head loads this tensor.
         "model.embed_tokens.weight": ["model.embed_tokens.weight", "lm_head.weight"],
-        "model.layers.1.mlp.up_proj.weight": ["model.layers.1.mlp.up_proj.weight", None],
-        "model.layers.3.mlp.up_proj.weight": [None, "model.layers.1.mlp.up_proj.weight"],
+        "model.layers.1.mlp.experts.0.up_proj.weight": [
+            "model.layers.1.mlp.experts.0.up_proj.weight",
+            None,
+        ],
+        "model.layers.3.mlp.experts.0.up_proj.weight": [
+            None,
+            "model.layers.1.mlp.experts.0.up_proj.weight",
+        ],
         "model.norm.weight": [None, "model.norm.weight"],
         "lm_head.weight": [None, None],  # A tied head never loads a second copy.
     }
     for key, owners in expected.items():
         assert [_map_key_to_stage(key, config, pp) for pp in stages] == owners
-    config.tie_word_embeddings = False
+    config = replace(config, tie_word_embeddings=False)
     assert _map_key_to_stage("model.embed_tokens.weight", config, stages[1]) is None
     assert _map_key_to_stage("lm_head.weight", config, stages[1]) == "lm_head.weight"
 
 
-def make_tiny_config(architecture="LlamaForCausalLM", tie=False, **sizes):
-    """A ModelConfig stand-in small enough for a CPU; ``sizes`` override its defaults."""
-    defaults = {
-        "num_layers": 1, "vocab_size": 8, "hidden_size": 4, "intermediate_size": 8,
-        "num_qo_heads": 2, "num_kv_heads": 1, "head_dim": 2, "moe_intermediate_size": 128,
-    }  # fmt: skip
-    return SimpleNamespace(
-        architecture=architecture, rms_norm_eps=1e-6, tie_word_embeddings=tie, num_experts=2,
-        is_qwen3_5=False, layer_types=(),
-        num_experts_per_tok=1, norm_topk_prob=True,
-        **{**defaults, **sizes},
-    )  # fmt: skip
-
-
-def make_llama_checkpoint(tie):
-    """Random tensors under Transformers' key names for make_tiny_config; tied means no lm_head."""
-    tensors = {
-        "model.embed_tokens.weight": torch.randn(8, 4),
-        "model.norm.weight": torch.randn(4),
-        "model.layers.0.input_layernorm.weight": torch.randn(4),
-        "model.layers.0.post_attention_layernorm.weight": torch.randn(4),
-        "model.layers.0.self_attn.q_proj.weight": torch.randn(4, 4),
-        "model.layers.0.self_attn.k_proj.weight": torch.randn(2, 4),
-        "model.layers.0.self_attn.v_proj.weight": torch.randn(2, 4),
-        "model.layers.0.self_attn.o_proj.weight": torch.randn(4, 4),
-        "model.layers.0.mlp.gate_proj.weight": torch.randn(8, 4),
-        "model.layers.0.mlp.up_proj.weight": torch.randn(8, 4),
-        "model.layers.0.mlp.down_proj.weight": torch.randn(4, 8),
-    }
-    if not tie:
-        tensors["lm_head.weight"] = torch.randn(8, 4)
-    return tensors
-
-
-@pytest.mark.parametrize("first,second", [("mlp.gate", "mlp.up"), ("self_attn.q", "self_attn.k")])
+@pytest.mark.parametrize(
+    "first, second", [("mlp.experts.0.gate", "mlp.experts.0.up"), ("self_attn.q", "self_attn.k")]
+)
 def test_packed_projections_must_each_fill_their_own_rows(
-    set_tensor_parallel_rank, monkeypatch, tmp_path, first, second
+    set_tensor_parallel_rank, tiny_moe, tmp_path, first, second
 ):
     """Reject mismatched projection sizes even when their combined size is correct."""
-    from safetensors.torch import save_file
-
-    monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config, max_seq_len: None)
-    tensors = make_llama_checkpoint(tie=False)
-    # An extra row in one projection and a missing row in the next preserve the total
-    # element count, but one row is written twice and another never gets a weight.
+    Qwen3MoeForCausalLM(tiny_moe).save_pretrained(tmp_path)
+    path = tmp_path / "model.safetensors"
+    tensors = load_file(path)
+    # One extra row and one missing row preserve the total number of elements.
     for projection, change in [(first, 1), (second, -1)]:
         key = f"model.layers.0.{projection}_proj.weight"
         tensors[key] = torch.zeros(len(tensors[key]) + change, 4)
-    save_file(tensors, tmp_path / "model.safetensors")
-    config = make_tiny_config()
+    save_file(tensors, path)
+    config = ModelConfig.from_hf(tiny_moe)
     with pytest.raises(ValueError, match=r"model.layers.0.*_proj.weight.*checkpoint shape"):
         load_weights(DecoderForCausalLM(config), str(tmp_path), config, DistributedInfo(0, 1))
 
 
 @pytest.mark.parametrize("tie", [True, False])
 def test_weight_loading_fills_every_parameter_or_fails(
-    set_tensor_parallel_rank, monkeypatch, tmp_path, tie
+    set_tensor_parallel_rank, tiny_moe, tmp_path, tie
 ):
-    """Loading handles tied and multimodal checkpoints, and fails on a missing or repeated slice."""
-    from safetensors.torch import save_file
-
-    monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config, max_seq_len: None)
-    tensors = make_llama_checkpoint(tie)
-
-    def load():
-        """Build the tiny model and load whatever checkpoint tmp_path holds now."""
-        config = make_tiny_config(tie=tie)
-        model = DecoderForCausalLM(config)
-        load_weights(model, str(tmp_path), config, DistributedInfo(0, 1))
-        return model
-
-    save_file(tensors, tmp_path / "model.safetensors")
-    model = load()
-    head = tensors["model.embed_tokens.weight" if tie else "lm_head.weight"]
-    assert torch.equal(model.lm_head.weight, head)
-    assert (model.lm_head.weight is model.model.embed_tokens.weight) == tie
-    packed = model.model.layers[0].self_attn.qkv_proj.weight
-    assert torch.equal(packed[4:6], tensors["model.layers.0.self_attn.k_proj.weight"])
-
-    # A multimodal checkpoint: the text decoder has a prefix, and vision weights are skipped.
-    multimodal = {f"language_model.{name}": tensor for name, tensor in tensors.items()}
-    save_file({**multimodal, "vision_tower.patch.weight": torch.randn(2)}, tmp_path / "model.safetensors")  # fmt: skip
-    assert torch.equal(load().lm_head.weight, head)
-
-    gate = "model.layers.0.mlp.gate_proj.weight"
-    del tensors["model.layers.0.mlp.up_proj.weight"]  # Half of gate_up stays unloaded.
-    save_file(tensors, tmp_path / "model.safetensors")
-    with pytest.raises(ValueError, match="did not fill"):
-        load()
-    # A repeated gate slice in another file must not stand in for the missing up slice.
-    save_file({gate: tensors[gate]}, tmp_path / "model-extra.safetensors")
-    with pytest.raises(ValueError, match="loaded twice"):
-        load()
-
-
-@pytest.mark.parametrize(
-    "architecture",
-    [
-        "LlamaForCausalLM",
-        "Qwen2ForCausalLM",
-        "Qwen3ForCausalLM",
-        "Qwen3MoeForCausalLM",
-        "MistralForCausalLM",
-        "Mistral3ForConditionalGeneration",
-    ],
-)
-def test_every_architecture_keeps_its_checkpoint_keys_and_shapes(
-    set_tensor_parallel_rank, monkeypatch, architecture
-):
-    """Each family builds parameters with the names and shapes its checkpoint loader expects."""
-    monkeypatch.setattr("nanosgl.model.RotaryEmbedding", lambda config, max_seq_len: None)
-    sizes = {"num_layers": 2, "vocab_size": 10, "hidden_size": 128, "intermediate_size": 256}
-    with torch.device("meta"):
-        model = DecoderForCausalLM(make_tiny_config(architecture, head_dim=64, **sizes))
-    expected = {
-        "model.embed_tokens.weight": (10, 128),
-        "lm_head.weight": (10, 128),
-        "model.norm.weight": (128,),
-    }
-    for i in range(2):
-        layer = {
-            "self_attn.qkv_proj.weight": (256, 128),
-            "self_attn.o_proj.weight": (128, 128),
-            "input_layernorm.weight": (128,),
-            "post_attention_layernorm.weight": (128,),
-        }
-        if architecture.startswith("Qwen3"):
-            layer["self_attn.q_norm.weight"] = layer["self_attn.k_norm.weight"] = (64,)
-        if architecture == "Qwen2ForCausalLM":
-            layer["self_attn.qkv_proj.bias"] = (256,)
-        if architecture == "Qwen3MoeForCausalLM":
-            layer["mlp.gate.weight"] = (2, 128)
-            layer["mlp.experts.gate_up_proj"] = (2, 256, 128)
-            layer["mlp.experts.down_proj"] = (2, 128, 128)
-        else:
-            layer["mlp.gate_up_proj.weight"] = (512, 128)
-            layer["mlp.down_proj.weight"] = (128, 256)
-        expected.update({f"model.layers.{i}.{name}": shape for name, shape in layer.items()})
+    """Load a real Transformers checkpoint and compare the packed parameters in memory."""
+    tiny_moe.tie_word_embeddings = tie
+    reference = Qwen3MoeForCausalLM(tiny_moe)
+    reference.save_pretrained(tmp_path)
+    config = ModelConfig.from_hf(tiny_moe)
+    model = DecoderForCausalLM(config)
+    rank = DistributedInfo(0, 1)
+    load_weights(model, str(tmp_path), config, rank)
     assert not model.training
     assert all(not parameter.requires_grad for parameter in model.parameters())
-    assert {key: tuple(value.shape) for key, value in model.state_dict().items()} == expected
+    assert (model.lm_head.weight is model.model.embed_tokens.weight) == tie
+    expected = reference.state_dict()
+    # Transformers keeps Q, K and V separate in memory. Each expert is already packed.
+    prefix = "model.layers.0.self_attn."
+    expected[prefix + "qkv_proj.weight"] = torch.cat(
+        [expected.pop(prefix + name + "_proj.weight") for name in ("q", "k", "v")]
+    )
+    torch.testing.assert_close(model.state_dict(), expected, atol=0, rtol=0)
+
+    path = tmp_path / "model.safetensors"
+    tensors = load_file(path)
+    del tensors["model.layers.0.mlp.experts.0.up_proj.weight"]
+    save_file(tensors, path)
+    with pytest.raises(ValueError, match="did not fill"):
+        load_weights(model, str(tmp_path), config, rank)
+    # Two keys for expert 0's gate cannot stand in for its missing up projection.
+    gate = "model.layers.0.mlp.experts.0.gate_proj.weight"
+    tensors[gate.replace("experts.0.", "experts.00.")] = tensors[gate].clone()
+    save_file(tensors, path)
+    with pytest.raises(ValueError, match="loaded twice"):
+        load_weights(model, str(tmp_path), config, rank)
 
 
 @torch.inference_mode()

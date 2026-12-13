@@ -431,15 +431,11 @@ def test_http_keeps_the_original_model_name_after_snapshot_resolution(monkeypatc
     assert status == 200 and json.loads(body)["model"] == "model"
 
 
-def test_legacy_chat_template_loads_from_a_local_snapshot(monkeypatch, tmp_path):
-    """A tokenizer without a template takes it from chat_template.json in the folder, offline."""
-    load = Mock(return_value=SimpleNamespace(chat_template=None))
+def test_tokenizer_preserves_spaces_when_streaming(monkeypatch):
+    load = Mock()
     monkeypatch.setattr("nanosgl.utils.AutoTokenizer.from_pretrained", load)
-    monkeypatch.setattr("nanosgl.utils.hf_hub_download", Mock(side_effect=AssertionError))
-    (tmp_path / "chat_template.json").write_text('{"chat_template": "{{ messages }}"}')
-    assert load_tokenizer(str(tmp_path)).chat_template == "{{ messages }}"
-    # Space clean-up changes text after the fact, so streamed pieces would lose letters.
-    load.assert_called_once_with(str(tmp_path), clean_up_tokenization_spaces=False)
+    assert load_tokenizer("model") is load.return_value
+    load.assert_called_once_with("model", clean_up_tokenization_spaces=False)
 
 
 @pytest.mark.parametrize(

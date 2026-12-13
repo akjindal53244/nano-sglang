@@ -57,7 +57,7 @@ def print_length_statistics(label, token_counts):
 def main():
     """Generate for 256 WildChat prompts and print token counts and throughput."""
     num_requests, max_output_tokens = 256, 4096
-    with LLM("Qwen/Qwen3-0.6B") as llm:
+    with LLM("Qwen/Qwen3-30B-A3B") as llm:
         prompts = list(islice(iter_wildchat_prompts(llm.tokenizer), num_requests))
         if not prompts:
             raise ValueError("No matching prompts in the shard")

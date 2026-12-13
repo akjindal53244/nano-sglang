@@ -11,7 +11,7 @@ before reading the Python. The [parity results](#qwen38-27b-parity) compare
 nanosgl with Hugging Face Transformers and SGLang on six conversations and
 include commands to reproduce the measurements.
 
-The package is **15 Python files with no native extensions of its own**. The
+The package is Python with no native extensions of its own. The
 transformer is an ordinary PyTorch `nn.Module`. One scheduler handles both offline
 and online inference. The optimizations remain visible: continuous batching,
 chunked prefill, paged KV storage, radix prefix reuse, CUDA graphs, CPU/GPU
@@ -54,7 +54,9 @@ CUDA 13.0 import conflict. These examples use text, images and video only.
 You need an NVIDIA GPU, a compatible driver, the CUDA toolkit (`nvcc`), a C++
 compiler, and Python's headers (`python3.12-dev` if you use the system Python).
 FlashInfer and Triton compile kernels on first use, and the first launch can take
-about a minute.
+about a minute. Starting the shell downloads Qwen3.8-27B. Allow
+about 51 GiB of GPU memory for the BF16 weights alone, plus room for
+activations and caches.
 
 ```bash
 git clone https://github.com/akjindal53244/nano-sglang
@@ -65,7 +67,7 @@ export CUDA_HOME=/usr/local/cuda
 export PATH="$CUDA_HOME/bin:$PATH"
 uv pip install -e '.[dev,benchmark,sglang]' -c constraints.txt
 uv pip check
-python -m nanosgl --model Qwen/Qwen3-0.6B --shell
+python -m nanosgl --model Qwen/Qwen3.8-27B --shell --enable-thinking false
 ```
 
 Use the same root `.venv` for inference, tests, parity runs and benchmarks.
@@ -74,12 +76,12 @@ When replacing an older installation, use `uv venv --clear --python 3.12 .venv` 
 of the creation command above. This deletes the old environment.
 The model cache and local reports in `.parity/` survive the rebuild.
 
-Try `What is 2+2? /no_think`. Qwen3 otherwise may produce a long thinking trace.
-`/reset` clears the conversation; `/exit` closes the workers.
+Try `What is 2+2?`. The first example disables thinking for a short answer.
+`/reset` clears the conversation and `/exit` closes the workers.
 
 This checkout is tested on **RTX PRO 6000 Blackwell (SM120)**. `--attn auto` selects
-FlashInfer for both phases of the original decoders. The hybrid Qwen path below
-defaults to PyTorch SDPA. Backend performance tuning remains in
+PyTorch SDPA for Qwen3.8 and FlashInfer FA2 for Qwen3-MoE on this GPU.
+Backend performance tuning remains in
 [TODO.md](TODO.md). [constraints.txt](constraints.txt) records the tested direct
 dependency versions; it is a reference environment, not a complete platform lock.
 
@@ -88,8 +90,8 @@ dependency versions; it is a reference environment, not a complete platform lock
 Start with [five tokens through the hybrid decoder](docs/learning-guide.md#follow-five-tokens-through-qwen38).
 The [model overview](docs/qwen3.8-27b-plan.md) maps the checkpoint weights to
 the decoder, vision tower and unused draft head.
-The example below uses one GPU with automatic KV sizing. The first launch
-downloads the full checkpoint. nanosgl loads about 50.1 GiB of
+The example below uses one GPU with automatic KV sizing and the default
+thinking mode. nanosgl loads about 50.1 GiB of
 BF16 text weights and 0.86 GiB of vision weights, including for text chats.
 
 ```bash
@@ -237,31 +239,28 @@ for score definitions and known differences.
 
 ## Follow a single request
 
-Start without graphs, overlap, or prefix reuse. Then enable each optimization
-and compare the output IDs. The same scheduler executes both versions.
+Start with one Qwen3.8 request and no overlap. Then set `overlap=True`
+and compare the output IDs. To study radix prefix reuse, repeat the example
+with `Qwen/Qwen3-30B-A3B` and `cache_type="radix"`. Send the same prompt
+twice inside the `with` block to observe a cache hit.
 
 ```python
 from nanosgl.core import SamplingParams
 from nanosgl.llm import LLM
 
 with LLM(
-    "Qwen/Qwen3-0.6B",
-    num_page_override=16384,  # A small, fixed KV pool for this example.
+    "Qwen/Qwen3.8-27B",
+    num_page_override=8192,  # Four requests of up to 2,048 tokens each.
     max_seq_len_override=2048,
     max_running_req=4,
-    cuda_graph_bs=[],  # No CUDA graphs: faster startup for one prompt.
+    cuda_graph_bs=[],  # Run each decode step eagerly.
     overlap=False,
     cache_type="naive",
 ) as llm:
-    ids = llm.tokenizer.apply_chat_template(
-        [{"role": "user", "content": "What is 2+2?"}],
-        tokenize=True,
-        return_dict=False,
-        add_generation_prompt=True,
-        enable_thinking=False,
-    )
-    result = llm.generate([ids], SamplingParams(temperature=0, max_tokens=32))
-    print(result[0]["text"])
+    question = [{"role": "user", "content": "What is 2+2?"}]
+    prompt_ids = llm.encoder.encode(question, enable_thinking=False)
+    result = llm.generate([prompt_ids], SamplingParams(temperature=0, max_tokens=32))
+    print(result[0]["token_ids"], result[0]["text"])
 ```
 
 String inputs to `LLM.generate` are raw prompts. Supply chat-template IDs, as
@@ -277,8 +276,7 @@ invariants.
 ## Serve chat over HTTP
 
 ```bash
-python -m nanosgl --model Qwen/Qwen3-0.6B \
-    --max-running-requests 8 --cuda-graph-max-bs 8
+python -m nanosgl --model Qwen/Qwen3.8-27B --max-running-requests 8
 ```
 
 Leave the server running. Send a request from a second terminal.
@@ -286,7 +284,13 @@ Leave the server running. Send a request from a second terminal.
 ```bash
 curl http://127.0.0.1:1919/v1/chat/completions \
     -H 'Content-Type: application/json' \
-    -d '{"model":"Qwen/Qwen3-0.6B", "messages":[{"role":"user","content":"What is 2+2? /no_think"}], "temperature":0, "max_tokens":64}'
+    -d '{
+      "model": "Qwen/Qwen3.8-27B",
+      "messages": [{"role":"user","content":"What is 2+2?"}],
+      "chat_template_kwargs": {"enable_thinking":false},
+      "temperature": 0,
+      "max_tokens": 64
+    }'
 ```
 
 Add `"stream":true` for SSE output. `/v1/models` lists the loaded model. This is a
@@ -297,13 +301,7 @@ the whole budget. Unsupported settings such as tools, stop strings, multiple
 completions, and nonzero penalties are rejected. Usage token counts are currently
 omitted.
 
-For visual chat, stop the small server and start the multimodal model.
-
-```bash
-python -m nanosgl --model Qwen/Qwen3.8-27B
-```
-
-In another terminal, send `messages` with inline data URLs in user turns. HTTP
+For visual chat, send the same server inline data URLs in user turns. HTTP
 accepts `image_url` and `video_url` blocks and rejects local paths and remote
 URLs. In a container, allow space for queued CPU tensors with `--shm-size=1g`.
 The server reserves one eighth of `/dev/shm` for other work. If a visual prompt
@@ -350,11 +348,14 @@ tokens back. If a scheduler dies, the server exits with a nonzero code.
 
 Run the unit suite first, then check chunked prefill, cancellation and request
 reuse with the real scheduler. The Qwen3.8 smoke test also compares each
-request alone and in a batch on the default SDPA path.
+request alone and in a batch on the default SDPA path. The Qwen3-MoE smoke
+test compares cold and cached requests within nanosgl. Only Qwen3.8 has
+the [cross-library comparison](#qwen38-27b-parity) above.
 
 ```bash
 python -m pytest -q
 python tests/smoke.py --model Qwen/Qwen3.8-27B
+python tests/smoke.py --model Qwen/Qwen3-30B-A3B
 ```
 
 See [tests/README.md](tests/README.md) for CPU-only checks, comparing CUDA
@@ -366,11 +367,11 @@ Run `python -m nanosgl --help` for the CLI. Useful switches are `--attn`,
 `--page-size`, `--cache naive`, `--disable-overlap`, `--cuda-graph-max-bs 0`,
 `--max-prefill-length`, `--tp`, and `--pp`.
 
-The implemented decoder families are Llama, Qwen2/2.5, Qwen3, Qwen3-MoE,
-the Qwen3.5 architecture used by Qwen3.8-27B, and Mistral text decoders.
-See the [architecture table](docs/learning-guide.md#start-with-the-transformer). Visual inputs require the Qwen3.5
-conditional architecture. Active short sliding windows, quantization and
-speculative decoding remain unsupported.
+Use **Qwen3.8-27B** to study dense feed-forward layers, recurrent state
+and visual inputs. Use **Qwen3-30B-A3B** for text with routed experts,
+radix prefix reuse and CUDA graphs. See the
+[architecture table](docs/learning-guide.md#start-with-the-transformer).
+Active short sliding windows, quantization and speculative decoding remain unsupported.
 
 `--tp N` splits each layer across N ranks; `--pp N` splits the decoder into N stages
 of layers. They are alternatives, not a grid. With fewer GPUs than ranks, ranks

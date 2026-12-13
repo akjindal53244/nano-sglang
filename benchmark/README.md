@@ -4,10 +4,11 @@ Run these scripts from the repository root in the same `.venv` as nanosgl.
 The [installation steps](../README.md#run-it) include the benchmark dependencies.
 Check the outputs before comparing speed. The [test guide](../tests/README.md)
 covers scheduler checks and [Qwen3.8 parity](../README.md#qwen38-27b-parity).
-Record the small model’s workload and environment before measuring throughput.
+The workloads below use Qwen3-30B-A3B so you can measure prefix reuse.
+Record the model’s smoke test and environment before measuring throughput.
 
 ```bash
-python tests/smoke.py --report /tmp/nanosgl-reference.json
+python tests/smoke.py --model Qwen/Qwen3-30B-A3B --report /tmp/nanosgl-moe.json
 ```
 
 ## Offline workloads
@@ -17,7 +18,7 @@ python benchmark/offline/bench.py
 python benchmark/offline/bench_wildchat.py
 ```
 
-The first generates synthetic token IDs for Qwen3-0.6B. The second downloads the
+The first generates synthetic token IDs. The second downloads the
 first WildChat-4.8M Parquet shard and selects English/Chinese prompts. Review the
 constants in each script to choose request counts and lengths. Throughput counts
 returned output IDs; EOS that terminates generation is excluded. Warmup is outside
@@ -29,7 +30,7 @@ In the first terminal, start a server on port 1919. The Qwen trace client
 uses synthetic shared prefixes, so this example disables prefix reuse.
 
 ```bash
-python -m nanosgl --model Qwen/Qwen3-0.6B --cache naive
+python -m nanosgl --model Qwen/Qwen3-30B-A3B --cache naive
 ```
 
 In a second terminal, activate the same environment. Run the synthetic batch

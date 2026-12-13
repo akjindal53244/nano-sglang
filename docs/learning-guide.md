@@ -11,7 +11,7 @@ The [README](../README.md) contains installation and runnable examples.
 
 ## Reading order
 
-All 15 Python files live in [python/nanosgl](../python/nanosgl/README.md).
+The source lives in [python/nanosgl](../python/nanosgl/README.md).
 The frontend sends plain tuples to the scheduler. The scheduler returns
 named `Output` tuples with a token, finish reason or error.
 
@@ -47,15 +47,14 @@ projection. It sets evaluation mode and disables gradients. The engine
 allocates parameters on the GPU and loads the checkpoint into them.
 Full-attention layers share one FP32 RoPE table.
 
-For T newly processed tokens and H hidden features, the baseline decoder runs
-the following steps.
+Start with a full-attention block of Qwen3.8. Let T be the number of newly
+processed tokens and H the hidden width. Trace the two residual branches.
 
 ```
-input_ids [T] -> embedding [T,H]
-  -> residual RMSNorm -> QKV projection -> optional Q/K norm -> RoPE
-  -> write K/V -> causal attention -> output projection
-  -> residual RMSNorm -> gate/up -> silu(gate) * up -> down
-  -> repeat layers -> residual RMSNorm -> selected states -> vocabulary logits
+hidden states [T,H] -> residual RMSNorm -> project Q, gate, K, V
+  -> normalize Q and K -> rotate part of each head -> write K/V
+  -> causal attention -> multiply by sigmoid(gate) -> output projection [T,H]
+  -> residual RMSNorm -> gate/up -> silu(gate) * up -> down [T,H]
 ```
 
 For prefill, T is the sum of uncached prompt/chunk lengths. Only the final state
@@ -63,34 +62,23 @@ of each request needs the LM head. Decode consumes one token per request, so
 T is the batch size, including padding when a graph is used.
 
 `add_and_normalize` returns two tensors, the normalized input for the next
-branch and the running residual. Qwen3.5 rounds the sum to the model dtype
-before normalization. The other decoders fuse both operations in place.
+branch and the running residual. Qwen3.8 rounds the sum to the model dtype
+before normalization. Qwen3-MoE fuses both operations in place.
 
-| Architecture entry | Difference from the shared dense decoder |
-|---|---|
-| `LlamaForCausalLM` | Baseline: bias-free QKV, gated feed-forward |
-| `Qwen2ForCausalLM` | QKV biases |
-| `Qwen3ForCausalLM` | Per-head Q/K RMSNorm before RoPE |
-| `Qwen3_5ForConditionalGeneration` | Qwen3.8 image and video encoder, GDN and gated partial-rotary attention |
-| `Qwen3MoeForCausalLM` | Q/K norm plus routed experts |
-| `MistralForCausalLM` | Dense text decoder |
-| `Mistral3ForConditionalGeneration` | Text decoder under a multimodal checkpoint wrapper |
-
-This table describes implemented paths, not blanket support for every model
-using those family names. Sliding windows, alternative norms/activations, other vision towers,
-and new recurrent blocks need explicit implementation and validation. A config
-whose sliding window is shorter than its context is rejected because all
-three attention backends attend to the whole prefix.
+| Checkpoint and architecture | Attention | Feed-forward | Prefix storage |
+|---|---|---|---|
+| Qwen3.8-27B (`Qwen3_5ForConditionalGeneration`) | Gated DeltaNet and gated full attention with partial M-RoPE | One dense MLP per layer | Private KV pages and recurrent state |
+| [Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/config.json) (`Qwen3MoeForCausalLM`) | Full attention with whole-head RoPE | Each token uses 8 of 128 experts in each layer | KV pages shared through a radix tree by default |
 
 Checkpoint keys follow ordinary module attribute names. Qwen3.8 uses
-`q_proj`, `k_proj` and `v_proj` directly. The other decoders pack them into
+`q_proj`, `k_proj` and `v_proj` directly. Qwen3-MoE packs them into
 `qkv_proj` to compute all three with one matrix multiplication. Each parameter's
 `weight_loader` copies its own part of a checkpoint tensor into place. Q, K and V
 are each sharded **before** packing. Splitting the packed tensor into equal
 pieces would give ranks the wrong heads. A tied head shares the embedding
 parameter, loaded once. The loader checks each projection's shape before taking
 the rank's slice, rejects repeated slices, then checks that every parameter was
-filled. The total element count alone can miss an error. If gate and up need
+filled. The total element count alone can miss an error. If an expert's gate and up need
 eight rows each, nine gate rows and seven up rows would still add up to sixteen.
 The ninth gate row would overlap the first up row and leave the last row unwritten.
 
@@ -490,10 +478,14 @@ match: FlashInfer sees this same storage as one-token pages. The TRTLLM adapter
 converts token slots to page numbers at page boundaries.
 
 `KVCacheManager` gives each request private pages in naive mode. It returns
-them all when the request ends. In radix mode, requests can also share pages
-through the prefix tree.
-A prefix in the tree can be resident **and evictable**; that memory is capacity
-admission can reclaim. Locks protect every node from the match to the root.
+them all when the request ends. To see page sharing in radix mode, run
+`python tests/smoke.py --model Qwen/Qwen3-30B-A3B`. Compare the three
+`prefill_tokens` counts. With BF16, FlashInfer FA2, decode graphs and one
+token per page on the RTX PRO 6000, we measured `[381, 4, 4]`.
+Each repeat ran just the last prompt token of each of the four requests.
+
+A prefix in the tree can be resident **and evictable**. Admission can
+reclaim those pages. Locks protect every node from the match to the root.
 Only a 0↔1 lock-count transition changes the protected/evictable token totals.
 
 Read `_split_edge`, `cache_request_prefix`, and `evict` together. A request keeps a
@@ -549,12 +541,12 @@ updates. Prefill and sampling remain outside the captured model forward.
 |---|---|
 | `sdpa` | Qwen3.8 default, eager PyTorch attention for both phases |
 | `sdpa,fi` | Qwen3.8 experimental paged FA2 decode, also selected by requesting decode graphs |
-| `fi` | FlashInfer FA2 for the original decoders, shorthand for `sdpa,fi` on Qwen3.8 |
-| `trtllm` | FlashInfer TRTLLM context and decode entry points |
-| `fi,trtllm` | FlashInfer prefill, TRTLLM decode |
+| `fi` | FlashInfer FA2 for Qwen3-MoE, shorthand for `sdpa,fi` on Qwen3.8 |
+| `trtllm` | Qwen3-MoE with FlashInfer TRTLLM context and decode entry points |
+| `fi,trtllm` | Qwen3-MoE with FlashInfer prefill, TRTLLM decode |
 
 Qwen3.8's memory budget reserves room to
-gather and expand a long prefix for SDPA. For the other decoders, auto
+gather and expand a long prefix for SDPA. For Qwen3-MoE, auto
 selection checks every GPU assigned to a rank. All ranks must agree on
 the page size, so they use `trtllm` only if every active GPU supports the target
 architecture. Otherwise they use `fi`. RTX PRO 6000 Blackwell is SM120. The SM10x TRTLLM
@@ -570,12 +562,12 @@ kernel changes.
 ## Add tensor parallelism, pipeline parallelism, and experts
 
 Each tensor-parallel rank owns a group of heads and a slice of the MLP.
-For the earlier decoders, the output projections sum partial dot products.
+For Qwen3-MoE, the output projections sum partial dot products.
 In BF16 this can lose a small value. Split `1 + 1/256 - 1` after the second
 term. The first rank rounds `1 + 1/256` to `1`. Adding the other rank's
 `-1` gives zero. Completing the dot product first gives `1/256`.
 
-Qwen's [GatheredLinear](../python/nanosgl/model.py) gathers the input features
+Qwen3.8's [GatheredLinear](../python/nanosgl/model.py) gathers the input features
 so each rank computes whole dot products for its own weight rows. A second
 gather restores the hidden state for the residual. Both gathers turn
 `[rank, token, feature]` into `[token, rank, feature]` before flattening.
@@ -583,7 +575,7 @@ The vocabulary projection already has the full input and needs just the
 output gather. When ranks outnumber KV heads, adjacent ranks share a head.
 
 Matrix shape matters too. On the tested GPU, changing the number of output
-rows can change how cuBLAS groups additions. Qwen temporarily pads the
+rows can change how cuBLAS groups additions. Qwen3.8 temporarily pads the
 projection to its original width. FLA prefill similarly needs the original
 head count to choose its reduction. The extra heads cannot affect real
 heads and never enter the state pool.
@@ -615,14 +607,14 @@ An idle primary wakes once a second to broadcast an empty packet. Without that
 tick, other ranks wait in a Gloo receive that fails after Gloo's default 30-minute
 timeout.
 
-Pipeline parallelism cuts by depth instead of width. Each stage owns a contiguous
-range of layers and only their KV, so the gain is memory, not latency: one forward
-still passes through every stage. This engine runs stages in lockstep, with no
-micro-batching to keep several stages busy at once.
+Pipeline parallelism splits the model by depth. Each stage owns a contiguous
+range of layers and their KV or recurrent state. This saves memory on each
+GPU. The stages run in lockstep, so a forward pass still visits every stage.
+For Qwen3.8 split across two ranks, each rank holds 32 layers.
 
 ```
-stage 0: embed -> layers 0..13  -- send x, residual [T,H] -->
-stage 1:          layers 14..27 -> norm -> lm_head -> sample
+stage 0: embed -> layers 0..31  -- send x, residual [T,H] -->
+stage 1:          layers 32..63 -> norm -> lm_head -> sample
 every rank <-- broadcast next tokens [batch] -- stage 1
 ```
 
@@ -662,16 +654,13 @@ and watch it fail.
 | A stream whose client left keeps generating to its token limit | Nothing told the scheduler to stop | `test_a_client_that_leaves_aborts_its_request` |
 | After a client leaves, KV pages are lost or owned twice; a PP server dies with an illegal memory access | The abort released pages outside `step`, on another CUDA stream than the one that allocates them | `test_abort_during_chunking_releases_its_row_and_pages_once` |
 | With overlap, sampled tokens change, greedy ones too; serial mode is correct | Sampling tensors were freed when `step` returned, before the forward on the other stream read them | `test_prepared_batch_owns_its_flattened_inputs_kv_slots_and_sampling_tensors` |
-| YaRN tables pass tests but change attention temperature | Both implementation and expected table omitted amplitude | `test_rope_tables_match_transformers` |
 | A bad logit outside the top five goes unnoticed | Checking only the chosen token can miss invalid values elsewhere in the vocabulary | `test_reject_nonfinite_logits_and_scores` |
 | Two target scores match while the distribution changes | Comparing only the chosen token hides movement among the other likely tokens | `test_top_five_kl_detects_changes_without_exceeding_full_kl` |
 | A score is counted twice or skipped at a chunk boundary | The last row of a chunk predicts the first token of the next chunk | `test_nanosgl_scores_each_prediction_once` |
 | A burst of streams waits longer for its first tokens than its prompts need | The frontend tokenized the whole burst before the scheduler saw its first request | `test_a_burst_of_streams_reaches_the_scheduler_one_request_at_a_time` |
-| Streamed Llama 3 text loses letters: `'something'` arrives as `'omething'` | The tokenizer deleted spaces before punctuation after decoding, so a stream's pieces no longer lined up | `test_legacy_chat_template_loads_from_a_local_snapshot` |
 | After `LLM.generate` fails on a bad prompt, the next call returns another call's tokens | The prompts before the bad one were already queued | `test_offline_generation_reports_a_bad_prompt_after_the_others_finish` |
 | A stream loses its last word at the token limit | Text held for an incomplete character was never flushed | `test_final_token_flushes_text_held_for_an_incomplete_character` |
 | Generation runs past `<|endoftext|>` on Qwen3 | Stop tokens came from `config.json`; `generation_config.json` lists more | `test_stop_tokens_come_from_every_config` |
-| Mistral with a window of 8 is 4.96 logprob off HF, yet short tests pass | `sliding_window` was dropped; the kernels attended to the whole prefix | `test_checkpoints_the_decoder_would_compute_wrongly_are_rejected` |
 | KV sizing leaves too little activation memory at a short context | Warm-up ran one prompt of one context length, not a full batch of short ones | `test_warmup_covers_the_largest_batch_the_scheduler_can_form` |
 | A checkpoint missing `up_proj` loads, leaving that half uninitialized | A duplicate `gate_proj` file balanced the element count | `test_weight_loading_fills_every_parameter_or_fails` |
 | Batched `fi,trtllm` decode returns garbage or NaN after an unrelated allocation change | XQA keeps synchronization counters in a workspace that was allocated uninitialized | `test_trtllm_workspace_starts_with_zeroed_synchronization_counters` |

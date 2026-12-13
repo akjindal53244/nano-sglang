@@ -1,4 +1,4 @@
-"""The pinned Qwen3.8 text geometry, without downloading the 27B checkpoint."""
+"""The supported Qwen decoders and their defaults, without downloading weights."""
 
 import json
 from dataclasses import replace
@@ -8,7 +8,11 @@ import torch
 from nanosgl.config import Config, ModelConfig, parse_args
 from nanosgl.distributed import DistributedInfo
 from nanosgl.utils import load_eos_token_ids
-from transformers import Qwen3_5Config
+from transformers import AutoConfig, Qwen3_5Config, Qwen3MoeConfig
+from transformers.models.auto.modeling_auto import (
+    MODEL_FOR_CAUSAL_LM_MAPPING_NAMES,
+    MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES,
+)
 
 
 @pytest.fixture
@@ -48,6 +52,55 @@ def qwen_config():
     )
 
 
+@pytest.mark.parametrize("model_type", ["llama", "mistral", "mistral3", "qwen2", "qwen3"])
+def test_reject_retired_decoders(model_type):
+    """Retired checkpoints fail at config parsing, before any weights are allocated."""
+    architectures = MODEL_FOR_CAUSAL_LM_MAPPING_NAMES | MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
+    config = AutoConfig.for_model(model_type, architectures=[architectures[model_type]])
+    with pytest.raises(ValueError, match="Unsupported model architecture"):
+        ModelConfig.from_hf(config)
+
+
+def test_moe_defaults(tmp_path):
+    """The routed model has full attention on every layer and can reuse KV prefixes."""
+    config = Qwen3MoeConfig(
+        architectures=["Qwen3MoeForCausalLM"], head_dim=128, rope_theta=1_000_000
+    )
+    config.save_pretrained(tmp_path)
+    engine = Config(str(tmp_path)).resolve_model_defaults()
+    model = engine.model_config
+    assert engine.cache_type == "radix"
+    assert not model.is_qwen3_5 and model.vision_config is None
+    assert (model.num_experts, model.num_experts_per_tok) == (128, 8)
+    assert (model.rotary_dim, model.rope_theta) == (128, 1_000_000)
+
+    # Only the expert width is sharded in a routed layer.
+    config.moe_intermediate_size = 129
+    config.save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="parallel layout"):
+        Config(str(tmp_path), tp_info=DistributedInfo(0, 2)).resolve_model_defaults()
+
+
+@pytest.mark.parametrize(
+    "field, value, message",
+    [
+        ("hidden_act", "gelu", "activation"),
+        ("attention_bias", True, "bias-free"),
+        ("mlp_only_layers", [0], "routed experts"),
+        ("decoder_sparse_step", 2, "routed experts"),
+        ("num_experts_per_tok", 129, "routed experts"),
+        ("num_key_value_heads", 3, "query/KV"),
+        ("sliding_window", 8, "Sliding-window"),
+        ("rope_parameters", {"rope_type": "yarn", "rope_theta": 10_000}, "default RoPE"),
+    ],
+)
+def test_reject_incompatible_moe_settings(field, value, message):
+    config = Qwen3MoeConfig(architectures=["Qwen3MoeForCausalLM"])
+    setattr(config, field, value)
+    with pytest.raises(ValueError, match=message):
+        ModelConfig.from_hf(config)
+
+
 def test_text_geometry_and_stop_ids(qwen_config, tmp_path):
     """Generation settings supplement the text tower even when the outer EOS is absent."""
     model_config = ModelConfig.from_hf(qwen_config)
@@ -76,7 +129,7 @@ def test_default_mrope_sections_match_transformers(qwen_config):
     del parameters["mrope_section"]
     reference = Qwen3_5TextRotaryEmbedding(qwen_config.text_config)
     config = ModelConfig.from_hf(qwen_config)
-    assert config.rope_scaling["mrope_section"] == reference.mrope_section
+    assert config.mrope_sections == tuple(reference.mrope_section)
     assert "mrope_section" not in parameters
 
 

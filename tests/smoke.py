@@ -28,15 +28,15 @@ def generate_recording_logits(llm, prompts, settings):
     logits_by_step, current = {}, {}
     original_forward, original_sample = engine.Engine.forward_batch, engine.sample
 
-    def forward_batch(self, batch, args):
+    def forward_batch(self, batch):
         """Remember the batch, so that sample knows which request each logits row belongs to."""
         current["batch"] = batch
-        return original_forward(self, batch, args)
+        return original_forward(self, batch)
 
     def sample(logits, args):
         """Save the logits [vocab] of each row that samples an output token, then sample."""
-        for row, request in enumerate(current["batch"].reqs):
-            if not request.is_prefill_chunk:
+        for row, request in enumerate(current["batch"].requests):
+            if not request.is_intermediate_prefill:
                 step = request.scheduled_len - request.prompt_len - 1
                 logits_by_step[request.uid, step] = logits[row].float().cpu()
         return original_sample(logits, args)

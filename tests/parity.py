@@ -253,7 +253,7 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
     import torch
     from nanosgl.core import SamplingParams
     from nanosgl.llm import LLM
-    from nanosgl.server import tokenize as server_tokenize
+    from nanosgl.media import PromptEncoder
 
     options = {
         "num_page_override": 32768,
@@ -272,13 +272,13 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
     current = prompt = forced = None  # forced is None while the engine samples freely.
     original_forward, original_sample = engine.Engine.forward_batch, engine.sample
 
-    def forward_batch(self, batch, args):
+    def forward_batch(self, batch):
         """Note the batch that is about to run, and plant the RoPE fault if asked."""
         nonlocal current
         current = batch  # Also runs for decode graphs, outside the captured forward.
         if fault == "decode-rope-shift" and not batch.is_prefill:
             batch.positions = batch.positions + 1  # RoPE rotates each new token too far.
-        return original_forward(self, batch, args)
+        return original_forward(self, batch)
 
     def keep(logprobs, targets):  # logprobs: [N, V]. targets: [N] token IDs.
         """Record each target's score, and each row's top five."""
@@ -291,7 +291,7 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
         batch = inputs[0]
         if forced is None or hidden is None or not batch.is_prefill:
             return
-        request = batch.reqs[0]  # Scoring sends one prompt at a time.
+        request = batch.requests[0]  # Scoring sends one prompt at a time.
         end = min(request.scheduled_len, len(prompt) - 1)
         count = end - request.cached_len
         if count > 0:
@@ -302,7 +302,7 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
 
     def sample(logits, args):  # logits: [1, V] while scoring, which sends one request.
         """While scoring, record the logits' scores and return the forced token, not a sample."""
-        if forced is None or current.reqs[0].is_prefill_chunk:
+        if forced is None or current.requests[0].is_intermediate_prefill:
             return original_sample(logits, args)  # The scheduler discards a chunk's token.
         token = forced[len(scores) - (len(prompt) - 1)]  # Prompt scores come first.
         keep(logits.float().log_softmax(-1), torch.tensor([token], device=logits.device))
@@ -316,7 +316,8 @@ def dump_nanosgl(model_path, dtype, reference, fault=None, **settings) -> dict:
                 if hasattr(module, "renormalize"):
                     module.renormalize = False  # Expert weights no longer sum to one.
         tokenizer = llm.tokenizer
-        report["tokenized"] = [server_tokenize(tokenizer, p) for p in prompt_texts(tokenizer)]
+        encoder = PromptEncoder(model_path, tokenizer)
+        report["tokenized"] = [encoder.encode(p) for p in prompt_texts(tokenizer)]
         hook = model.model.register_forward_hook(score_prefill)
         engine.Engine.forward_batch, engine.sample = forward_batch, sample
         try:

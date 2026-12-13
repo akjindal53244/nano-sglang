@@ -501,6 +501,9 @@ def test_a_stop_signal_interrupts_the_server_once(monkeypatch, when):
 def test_shell_mode_runs_a_single_request_row():
     """--shell means one request row and at most the size-1 graph. No flag: the engine picks."""
     config = parse_args(["--model", "model", "--shell"])
-    assert config.max_running_req == 1 and config.cuda_graph_bs == [1]
+    assert config.max_running_req == 1 and config.cuda_graph_bs is None
+    assert parse_args(
+        ["--model", "model", "--shell", "--cuda-graph-max-bs", "4"]
+    ).cuda_graph_bs == [1]
     assert parse_args(["--model", "model", "--cuda-graph-max-bs", "0"]).cuda_graph_bs == []
     assert parse_args(["--model", "model"]).cuda_graph_bs is None  # The engine picks the sizes.

@@ -23,10 +23,6 @@ class DistributedInfo:
         """Check that the rank exists in a group of this size."""
         assert 0 <= self.rank < self.size
 
-    def is_primary(self) -> bool:
-        """Whether this is rank 0: it logs the routine messages and talks to the frontend."""
-        return self.rank == 0
-
 
 _TP_INFO: DistributedInfo | None = None  # Shards each layer; trivial under PP.
 _WORLD_INFO: DistributedInfo | None = None  # Every rank in the job, TP or PP.
@@ -51,31 +47,35 @@ def get_world_info() -> DistributedInfo:
 
 
 def all_reduce(x: torch.Tensor) -> torch.Tensor:
-    """Sum tensor-parallel partial results in place."""
+    """Sum each rank's contribution in place. Every rank keeps the full [T, H] shape."""
     if get_tp_info().size > 1:
         dist.all_reduce(x)
     return x
 
 
-def all_gather(x: torch.Tensor) -> torch.Tensor:
-    """Concatenate each rank's tensor along dimension zero."""
-    tp_size = get_tp_info().size
-    if tp_size == 1:
+def gather_features(x: torch.Tensor) -> torch.Tensor:
+    """Join tensor-parallel features of each token. All ranks receive [T, full_width]."""
+    ranks = get_tp_info().size
+    if ranks == 1:
         return x
-    output = x.new_empty((x.shape[0] * tp_size, *x.shape[1:]))
-    dist.all_gather_into_tensor(output, x)
-    return output
+    tokens, local_width = x.shape
+    # NCCL concatenates whole ranks, with all T rows of rank 0 first.
+    gathered = x.new_empty((ranks * tokens, local_width))
+    dist.all_gather_single(gathered, x.contiguous())
+    # [rank, token, feature] -> [token, rank, feature] -> [token, full_width].
+    by_rank = gathered.view(ranks, tokens, local_width)
+    return by_rank.transpose(0, 1).reshape(tokens, ranks * local_width)
 
 
-def stage_layers(num_layers: int, pp: DistributedInfo) -> range:
+def get_stage_layers(num_layers: int, pp: DistributedInfo) -> range:
     """The contiguous decoder layers one pipeline stage owns; early stages take extras."""
     assert pp.size <= num_layers, f"{pp.size} pipeline stages need that many layers"
-    base, extra = divmod(num_layers, pp.size)
-    start = pp.rank * base + min(pp.rank, extra)
-    return range(start, start + base + (pp.rank < extra))
+    layers_per_stage, extra_layers = divmod(num_layers, pp.size)
+    first_layer = pp.rank * layers_per_stage + min(pp.rank, extra_layers)
+    return range(first_layer, first_layer + layers_per_stage + (pp.rank < extra_layers))
 
 
-def destroy_distributed() -> None:
+def reset_parallel_info() -> None:
     """Forget the ranks, so that a later engine in this process starts clean."""
     global _TP_INFO, _WORLD_INFO
     _TP_INFO = _WORLD_INFO = None

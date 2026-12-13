@@ -403,3 +403,10 @@ def test_16bit_png_uses_the_processor_pixel_range():
     assert remaining == 0
     assert pixels.dtype == torch.uint8 and pixels.shape == (3, 64, 64)
     assert torch.all(pixels == 40000 // 256)
+
+
+def test_video_frame_budget_is_shared_across_attachments(media, monkeypatch):
+    monkeypatch.setattr("nanosgl.media.MAX_VIDEO_FRAMES", 5)
+    clip = {"type": "video", "video": [Image.new("RGB", (64, 64))] * 3}
+    with pytest.raises(ValueError, match="Too many video frames"):
+        media.encode(make_chat_messages(clip, clip))

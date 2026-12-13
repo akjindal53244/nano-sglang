@@ -39,7 +39,7 @@ def _get_local_head_counts(config: ModelConfig) -> tuple[int, int]:
 
 
 class RecurrentStatePool:
-    """One slot per live request on this pipeline stage, indexed by its table row."""
+    """One row per live request plus the row reserved for graph padding."""
 
     def __init__(self, config: ModelConfig, num_layers: int, num_slots: int, device, dtype):
         """Allocate only local heads. Fresh requests ignore old data in both arrays."""
@@ -207,7 +207,6 @@ def apply_delta_rule(q, k, v, g, beta, state, is_prefill=False, tp_size=1):
     def normalize_and_expand_heads(x):
         """Normalize over Dk, then pair each query or key with its value heads."""
         unit = x.float() * torch.rsqrt(x.float().square().sum(-1, keepdim=True) + 1e-6)
-        # Qwen3.8 uses three consecutive value heads per key. FLA does this internally.
         # [B,L,Hk,Dk] -> [B,L,Hv,Dk]. Three consecutive value heads share a key.
         return unit.repeat_interleave(v.size(2) // x.size(2), dim=2)
 
@@ -273,15 +272,15 @@ def run_conv_and_delta_rule(
             rows = slice(start, end)
             start = end
             resume = request.cached_len > 0
-            slot_slice = slice(request.table_row, request.table_row + 1)
+            state_row = slice(request.table_row, request.table_row + 1)
             output, next_history, next_state = advance(
                 packed_qkv[None, rows],
                 g[None, rows],
                 beta[None, rows],
-                history[slot_slice] if resume else None,
-                state[slot_slice] if resume else None,
+                history[state_row] if resume else None,
+                state[state_row] if resume else None,
             )
-            history[slot_slice], state[slot_slice] = next_history, next_state
+            history[state_row], state[state_row] = next_history, next_state
             outputs.append(output[0])
         return torch.cat(outputs)
 

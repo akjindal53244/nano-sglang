@@ -35,7 +35,7 @@ from typing import Annotated, Literal
 import torch
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from jinja2 import TemplateError
 from nanosgl.config import Config, parse_args
 from nanosgl.core import Output, SamplingParams
@@ -329,6 +329,33 @@ async def _collect_reply(stream, http_request: Request) -> tuple[str, str | None
         await asyncio.gather(reply_task, disconnect_task, return_exceptions=True)
 
 
+# Eight base64-encoded 32 MiB attachments fit, with space for text and JSON.
+MAX_BODY_BYTES = 384 << 20
+
+
+def limit_request_size(app):
+    """Bound the body before FastAPI parses it, including chunked uploads."""
+
+    async def handle(scope, receive, send):
+        if scope["type"] != "http":
+            return await app(scope, receive, send)
+        remaining = MAX_BODY_BYTES
+        if int(dict(scope["headers"]).get(b"content-length", 0)) > remaining:
+            return await JSONResponse({"detail": "Request too large"}, 413)(scope, receive, send)
+
+        async def read_chunk():
+            nonlocal remaining
+            message = await receive()
+            remaining -= len(message.get("body", b""))
+            if remaining < 0:
+                raise HTTPException(413, "Request too large")
+            return message
+
+        return await app(scope, read_chunk, send)
+
+    return handle
+
+
 def create_app(frontend: Frontend) -> FastAPI:
     """The HTTP application: GET /v1/models and POST /v1/chat/completions."""
 
@@ -343,6 +370,7 @@ def create_app(frontend: Frontend) -> FastAPI:
         loop.remove_reader(frontend.reply_pipe.fileno())
 
     app = FastAPI(title="Nano-SGLang", lifespan=lifespan)
+    app.add_middleware(limit_request_size)
     model = frontend.config.served_model_name or frontend.config.model_path
 
     @app.get("/v1/models")

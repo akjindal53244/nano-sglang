@@ -543,7 +543,7 @@ class Engine:
                 div_ceil(peak_bytes, len(visual_features)) + visual_features[0].nbytes
             )
 
-        # The scheduler finishes a split prompt before starting the next.
+        # A resumed visual prompt finishes before the next vision pass.
         # Short prompts in the batch share one prefill token budget. Their
         # merged features and the input embeddings can coexist with the tower.
         self.vision_bytes_per_token = self._get_max_bytes_across_ranks(bytes_per_visual_token)

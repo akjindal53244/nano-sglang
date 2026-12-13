@@ -1020,3 +1020,38 @@ def test_media_too_large_for_empty_mount_is_not_retryable(monkeypatch):
     )
     assert post(create_app(frontend), prompt="image")[0] == 413
     assert not frontend.request_queue.sent
+
+
+def test_http_body_is_bounded_before_json_parsing(monkeypatch):
+    monkeypatch.setattr("nanosgl.server.MAX_BODY_BYTES", 50)
+    frontend = make_frontend(monkeypatch)
+    assert post(create_app(frontend), prompt="x" * 51)[0] == 413
+    assert not frontend.request_queue.sent
+
+
+def test_slow_media_does_not_block_text(monkeypatch):
+    from threading import Event
+
+    frontend = make_frontend(monkeypatch)
+    started, release = Event(), Event()
+
+    def prepare(prompt, **options):
+        if isinstance(prompt, list):
+            started.set()
+            release.wait(timeout=5)
+        return [42]
+
+    frontend.encoder.encode = prepare
+
+    async def check():
+        video = [{"role": "user", "content": [{"type": "video_url"}]}]
+        task = asyncio.create_task(frontend.prepare(video))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert await asyncio.wait_for(frontend.prepare("hi"), timeout=2) == [42]
+            assert not task.done()
+        finally:
+            release.set()
+            await task
+
+    asyncio.run(check())

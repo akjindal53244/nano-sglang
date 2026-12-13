@@ -72,6 +72,7 @@ class Scheduler:
             if self.eos_token_ids & self.excluded_ids:
                 raise ValueError("A stop token is outside the text tokenizer vocabulary")
             sampling_mask = torch.zeros(config.model_config.vocab_size, dtype=torch.bool)
+            # A True entry excludes that ID from both greedy and random sampling.
             sampling_mask[list(self.excluded_ids)] = True
             self.sampling_mask = sampling_mask.to(self.device)
         if config.overlap:
@@ -245,7 +246,9 @@ class Scheduler:
             request.scheduled_len = min(request.cached_len + remaining_tokens, request.prompt_len)
             remaining_tokens -= request.num_new_tokens
             scheduled_requests.append(request)
-            if preserve_chunk_boundaries and request.cached_len:
+            # The vision budget covers one retained prompt plus this batch's
+            # embeddings. Release a resumed image before encoding the next one.
+            if request.cached_len and (preserve_chunk_boundaries or request.media is not None):
                 break
         # An unfinished prompt keeps its place at the front of the queue.
         unfinished_prompts = [

@@ -452,3 +452,19 @@ def test_visual_memory_rejection_happens_before_admission(scheduler):
     scheduler.engine.max_visual_tokens = 3
     scheduler.submit(1, prompt, SamplingParams())
     assert scheduler.pending[0].media is prompt
+
+
+@pytest.mark.parametrize("visual", [True, False])
+def test_resumed_media_releases_features_before_another_large_image(scheduler, visual):
+    """A text continuation leaves room for more work. Vision holds features until forward ends."""
+    object.__setattr__(scheduler.config, "max_extend_tokens", 5)
+    scheduler.cache_manager = KVCacheManager(4, 4, scheduler.engine.page_table, "naive")
+    for uid in range(2):
+        scheduler.submit(uid, [uid] * 6, SamplingParams(max_tokens=1))
+        if visual:
+            scheduler.pending[-1].media = SimpleNamespace(rope_delta=0)
+    (first,) = scheduler._build_prefill_batch().requests
+    simulate_forward(scheduler, first)
+    batch = scheduler._build_prefill_batch()
+    assert [r.num_new_tokens for r in batch.requests] == ([1] if visual else [1, 4])
+    assert batch.prefill_padding == 0

@@ -210,6 +210,7 @@ def test_automatic_kv_sizing_keeps_space_for_vision(monkeypatch, tp, pp, ranks_p
         memory_ratio=1.0,
         max_extend_tokens=64,
         max_running_req=3,
+        cuda_graph_bs=[],
     )
     model = config.model_config
     model.head_dim, model.num_kv_heads, model.num_layers = 64, 2, 4
@@ -225,7 +226,7 @@ def test_automatic_kv_sizing_keeps_space_for_vision(monkeypatch, tp, pp, ranks_p
     engine.device, engine.cpu_group = torch.device("cpu"), None
     engine.ranks_per_gpu = ranks_per_gpu
     free_bytes, allocated_before, peak_bytes = 512 << 20, 128 << 20, 48 << 20
-    engine._get_min_free_memory = lambda: free_bytes
+    engine.config, engine.kv_cache = config, Mock()
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: allocated_before)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: None)
     monkeypatch.setattr(
@@ -233,53 +234,42 @@ def test_automatic_kv_sizing_keeps_space_for_vision(monkeypatch, tp, pp, ranks_p
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
 
-    pages = engine._compute_kv_page_count(free_bytes, text_peak, config)
+    embedding_bytes = 64 * 256 * config.dtype.itemsize
+    bytes_per_tower = text_peak + 2 * embedding_bytes + 2 * (peak_bytes + features.nbytes)
+    # A PP stage without a vision tower needs only its decoder activations.
+    reserved_bytes = tp * bytes_per_tower + (pp - 1) * text_peak
+    engine._get_min_free_memory = Mock(side_effect=[free_bytes, reserved_bytes])
+    engine._allocate_kv_cache(free_bytes, text_peak, 64)
     visual.assert_called_once()
     pixels = visual.call_args.args[0]
     assert pixels.shape == (4096, 3 * 2 * 4**2) and pixels.dtype == config.dtype
     assert visual.call_args.kwargs["grid_thw"].tolist() == [[1, 64, 64]]
-    embedding_bytes = 64 * 256 * config.dtype.itemsize
-    assert engine.vision_bytes_per_token == peak_bytes // 1024 + features[0].nbytes
-    bytes_per_tower = text_peak + 2 * embedding_bytes + 2 * (peak_bytes + features.nbytes)
-    # A PP stage without a vision tower needs only its decoder activations.
-    reserved_bytes = tp * bytes_per_tower + (pp - 1) * text_peak
     page_bytes = 2 * (4 // pp) * (2 // tp) * 64 * config.dtype.itemsize
-    assert pages + 1 == (free_bytes - reserved_bytes) // (page_bytes * ranks_per_gpu)
-    assert engine._estimate_visual_token_capacity(reserved_bytes, text_peak) == 2048
-    assert engine._estimate_visual_token_capacity(reserved_bytes - 1, text_peak) == 2047
-    assert engine._estimate_visual_token_capacity(0, text_peak) == 0
+    pages = (free_bytes - reserved_bytes) // (page_bytes * ranks_per_gpu)
+    engine.kv_cache.resize.assert_called_once_with(pages)
+    assert engine.max_visual_tokens == 2048
+    engine._get_min_free_memory = Mock(side_effect=[free_bytes, reserved_bytes - 1])
+    engine._allocate_kv_cache(free_bytes, text_peak, 64)
+    assert engine.max_visual_tokens == 2047
 
-    # A tiny KV pool must also bound the size of the vision warm-up.
+    # A fixed KV pool must still profile the tower and reject media that
+    # cannot fit. The profiling grid is bounded by KV capacity as well.
     object.__setattr__(config, "num_page_override", 64)
-    engine._measure_vision_memory(config)
+    engine._get_min_free_memory = lambda: 0
+    engine._allocate_kv_cache(free_bytes, text_peak, 64)
     assert len(visual.call_args.args[0]) == 64 * 4
+    assert engine.max_visual_tokens == 0
+    engine.kv_cache.resize.assert_called_with(65)
 
 
 def test_later_pipeline_stages_use_first_stages_vision_budget():
     """No encoder on stage one, but its KV capacity must match stage zero."""
-    config = make_config_with_context(
-        4096, max_running_req=1, max_extend_tokens=64, pp_info=DistributedInfo(1, 2)
-    )
-    object.__setattr__(config, "max_visual_tokens_per_item", 2048)
-    config.model_config.hidden_size = 256
     engine = object.__new__(Engine)
+    engine.config = make_config_with_context(4096, pp_info=DistributedInfo(1, 2))
     engine.model = SimpleNamespace(visual=None)
-    engine.ranks_per_gpu = 1
     engine._get_max_bytes_across_ranks = Mock(return_value=65536)
-    assert engine._measure_vision_memory(config) == (128 << 20) + 2 * 64 * 256 * 2
+    assert engine._measure_vision_bytes_per_token(2048) == 65536
     engine._get_max_bytes_across_ranks.assert_called_once_with(0)
-
-
-def test_fixed_kv_pool_still_estimates_visual_request_capacity():
-    """Changing the KV allocation must not disable the visual admission check."""
-    config = make_config_with_context(4096, num_page_override=64)
-    model = config.model_config
-    model.head_dim, model.num_kv_heads, model.num_layers = 64, 2, 4
-    model.vision_config = object()
-    engine = object.__new__(Engine)
-    engine._measure_vision_memory = Mock(return_value=1234)
-    assert engine._compute_kv_page_count(0, 0, config) == 64
-    engine._measure_vision_memory.assert_called_once_with(config)
 
 
 @pytest.mark.parametrize(

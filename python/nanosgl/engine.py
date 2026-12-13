@@ -491,22 +491,39 @@ class Engine:
                 self._measure_prefill_memory([single_length], list(range(single_length))),
             )
         self.kv_cache.resize(0)  # Release the warm-up pool before measuring what is left.
-        self.vision_bytes_per_token = 0
-        self.num_pages = self._compute_kv_page_count(initial_free_memory, activation_memory, config)
-        self.kv_cache.resize(self.num_pages + 1)  # +1 for the dummy page
-        kv_capacity = self.num_pages * config.page_size
-        self.max_context_len = min(config.max_seq_len, kv_capacity)
+        self._allocate_kv_cache(initial_free_memory, activation_memory, sum(warmup_lengths))
 
+    def _allocate_kv_cache(
+        self, initial_free_memory: int, text_peak: int, prefill_tokens: int
+    ) -> None:
+        """Reserve text and vision workspace before sizing KV. Check what fits after graph capture."""
+        config = self.config
+        reserved_per_rank = text_peak
+        if config.model_config.vision_config is not None:
+            # Only the first PP stage embeds images. TP replicates the vision tower.
+            towers = 1 if config.pp_info.size > 1 else self.ranks_per_gpu
+            token_limit = min(config.max_visual_tokens_per_item, config.max_seq_len)
+            if config.num_page_override:
+                token_limit = min(token_limit, config.num_page_override * config.page_size)
+            bytes_per_token = self._measure_vision_bytes_per_token(token_limit)
+            # Source and merged embeddings can coexist during placeholder replacement.
+            embedding_bytes = (
+                2 * prefill_tokens * config.model_config.hidden_size * config.dtype.itemsize
+            )
+            vision_peak = towers * (embedding_bytes + token_limit * bytes_per_token)
+            reserved_per_rank += div_ceil(vision_peak, self.ranks_per_gpu)
+
+        self.num_pages = self._compute_kv_page_count(initial_free_memory, reserved_per_rank, config)
+        self.kv_cache.resize(self.num_pages + 1)  # One private page for graph padding.
+        self.max_context_len = min(config.max_seq_len, self.num_pages * config.page_size)
         self.graph_runner = GraphRunner(self)
 
         free_memory = self._get_min_free_memory()
         logger.info(f"Free memory after initialization: {format_memory(free_memory)}")
-        if self.vision_bytes_per_token:
-            # A fixed KV pool or many attachments can leave less space than
-            # one full image needs. Reject such a request before its forward.
-            self.max_visual_tokens = self._estimate_visual_token_capacity(
-                free_memory, activation_memory
-            )
+        if config.model_config.vision_config is not None:
+            # Explicit page counts can leave less than one full image's worth of space.
+            free_per_tower = (free_memory - text_peak * self.ranks_per_gpu) // towers
+            self.max_visual_tokens = max(0, free_per_tower - embedding_bytes) // bytes_per_token
             logger.info(f"Estimated GPU capacity for {self.max_visual_tokens} visual tokens")
 
     def _initialize_communication(self, config: Config) -> torch.distributed.ProcessGroup | None:
@@ -567,13 +584,11 @@ class Engine:
         return peak_bytes
 
     @torch.inference_mode()
-    def _measure_vision_memory(self, config: Config) -> int:
-        """Estimate vision workspace from the checkpoint and a small SDPA pass."""
+    def _measure_vision_bytes_per_token(self, token_limit: int) -> int:
+        """Estimate peak activation and retained feature bytes for one merged token."""
         vision_encoder = self.model.visual
+        config = self.config
         bytes_per_visual_token = 0
-        max_visual_tokens = min(config.max_visual_tokens_per_item, config.max_seq_len)
-        if config.num_page_override:
-            max_visual_tokens = min(max_visual_tokens, config.num_page_override * config.page_size)
         if vision_encoder is not None:  # Only the first pipeline stage embeds prompts.
             vision_config = config.model_config.vision_config
             values_per_patch = (
@@ -585,7 +600,7 @@ class Engine:
             # SDPA does not materialize a square attention matrix. Measure
             # bytes per merged token without encoding a giant photo at startup.
             # This grid is used only for profiling, never to resize user media.
-            merged_grid_side = min(32, isqrt(max_visual_tokens))
+            merged_grid_side = min(32, isqrt(token_limit))
             patch_grid_side = merged_grid_side * merge_size
             allocated_before = torch.cuda.memory_allocated(self.device)
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -606,23 +621,7 @@ class Engine:
                 div_ceil(peak_bytes, len(visual_features)) + visual_features[0].nbytes
             )
 
-        # Merged features and embeddings can coexist with the tower. Offline
-        # groups check their combined patch count against the measured capacity.
-        self.vision_bytes_per_token = self._get_max_bytes_across_ranks(bytes_per_visual_token)
-        self.vision_batch_bytes = (
-            2
-            * sum(plan_warmup_lengths(config))
-            * config.model_config.hidden_size
-            * config.dtype.itemsize
-        )
-        vision_memory = self.vision_batch_bytes + max_visual_tokens * self.vision_bytes_per_token
-        self.towers_per_gpu = 1 if config.pp_info.size > 1 else self.ranks_per_gpu
-        return div_ceil(vision_memory * self.towers_per_gpu, self.ranks_per_gpu)
-
-    def _estimate_visual_token_capacity(self, free_memory: int, text_peak: int) -> int:
-        """All ranks need decoder space. Only pipeline stage zero owns a vision tower."""
-        bytes_per_tower = (free_memory - text_peak * self.ranks_per_gpu) // self.towers_per_gpu
-        return max(0, (bytes_per_tower - self.vision_batch_bytes) // self.vision_bytes_per_token)
+        return self._get_max_bytes_across_ranks(bytes_per_visual_token)
 
     def _get_max_bytes_across_ranks(self, local_bytes: int) -> int:
         """Reserve enough space on every rank for the busiest one."""
@@ -658,8 +657,6 @@ class Engine:
             * max_kv_layers
         )
         num_pages = config.num_page_override
-        if getattr(model_config, "vision_config", None) is not None:
-            activation_memory += self._measure_vision_memory(config)
         if num_pages is None:
             # Weights, page tables, and workspaces are allocated; activations are not.
             # Both measurements are device-wide: share usage as well as budget.

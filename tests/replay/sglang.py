@@ -1,6 +1,6 @@
 """Collect stock SGLang Engine results with one engine per sampling seed."""
 
-from .inputs import EXAMPLES, MODEL, REVISION, prepare_input_messages
+from .inputs import EXAMPLES, prepare_input_messages
 from .runner import decode_final_answer, save_generation_result
 from .scores import (
     TOP_PREDICTIONS,
@@ -66,11 +66,12 @@ def extract_token_scores(result, tokenizer):
 
 def generate_with_sglang(engine, tokenizer, request):
     """Render the checkpoint template and let SGLang decode the original media."""
-    input_messages = prepare_input_messages(request["example_name"])
+    input_messages = prepare_input_messages(request["example_name"], model=request["model"])
     prompt = tokenizer.apply_chat_template(
         input_messages, tokenize=False, add_generation_prompt=True, **request["thinking_config"]
     )
-    first_user_item = input_messages[-1]["content"][0]
+    content = input_messages[-1]["content"]
+    first_user_item = content[0] if isinstance(content, list) else {"type": "text"}
     media_type = first_user_item["type"]
     media_inputs = (
         {} if media_type == "text" else {f"{media_type}_data": first_user_item[media_type]}
@@ -103,7 +104,8 @@ def run_sglang(runs, saved_results):
     from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer
 
-    checkpoint = snapshot_download(MODEL, revision=REVISION)
+    request = runs[0][0]
+    checkpoint = snapshot_download(request["model"], revision=request["revision"])
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     seed = runs[0][0]["seed"]
     example_order = [request["example_name"] for request, _ in runs]

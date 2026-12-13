@@ -138,7 +138,7 @@ def test_kl_handles_rounded_probabilities():
 @pytest.mark.parametrize("chunks", [[4], [2, 2], [3, 1]])
 @pytest.mark.parametrize("visual", [True, False])
 @pytest.mark.parametrize("mode", ["greedy", "eos", "replay"])
-def test_nanosgl_scores_each_prediction_once(chunks, visual, mode):
+def test_nanosgl_scores_each_prediction_once(chunks, visual, mode, monkeypatch):
     """Chunk tails predict the next prompt token. Only the last predicts generated output."""
     prompt_ids = [2, 6, 6, 3]
     targets = [4, 1] if mode == "eos" else [4, 7, 5]
@@ -152,9 +152,13 @@ def test_nanosgl_scores_each_prediction_once(chunks, visual, mode):
         logits[-1, 7] = 9  # The forced token must still be 5.
     sampling = engine.BatchSamplingArgs(None, excluded=torch.arange(8) == 0)
 
+    from nanosgl import model as decoder_module
+
+    monkeypatch.setattr(decoder_module, "add_and_normalize", lambda norm, x: (norm(x), x))
+
     class Decoder(torch.nn.Module):
         def forward(self, batch):
-            return self.norm(batch.token_logits)
+            return decoder_module.add_and_normalize(self.norm, batch.token_logits)[0]
 
     decoder = Decoder()
     decoder.norm = torch.nn.Identity()
@@ -226,3 +230,23 @@ def test_hybrid_smoke_compares_single_and_batched_logits(monkeypatch):
     smoke.assert_same_distribution(record_logits(llm, prompts, sampling_params), batch)
     with pytest.raises(AssertionError, match="uid=1"):
         smoke.check_batch_invariance(llm, prompts, sampling_params, batch)
+
+
+def test_full_kl_detects_a_change_outside_the_top_five(tmp_path):
+    import numpy as np
+
+    reference, candidate = tmp_path / "reference", tmp_path / "candidate"
+    probabilities = np.array([[0.32, 0.22, 0.17, 0.14, 0.10, 0.04, 0.01]], dtype=np.float32)
+    np.log(probabilities).tofile(reference)
+    # Overlap can append one unused row after EOS.
+    np.log(np.repeat(probabilities, 2, axis=0)).tofile(candidate)
+    row = scores.compare_full_distributions(reference, candidate, 1)
+    assert row["exact_vocab_rows"] == 1 and row["full_kl_max"] == 0
+    probabilities[:, [5, 6]] = probabilities[:, [6, 5]]
+    np.log(probabilities).tofile(candidate)
+    row = scores.compare_full_distributions(reference, candidate, 1)
+    assert row["exact_vocab_rows"] == 0
+    assert row["full_kl_max"] == pytest.approx(0.03 * math.log(4))
+    candidate.write_bytes(b"")
+    with pytest.raises(ValueError, match="trace length"):
+        scores.compare_full_distributions(reference, candidate, 1)

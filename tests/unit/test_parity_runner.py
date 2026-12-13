@@ -194,7 +194,7 @@ def test_exact_greedy_checks_every_position_and_eos():
     assert row["nanosgl_correct"] and row["transformers_correct"]
 
 
-def test_sampled_replay_does_not_replace_free_answer():
+def test_sampled_replay_does_not_replace_free_answer(tmp_path):
     reference = make_generation_result(42)
     result = deepcopy(reference)
     result["generated_ids"][0] = 99
@@ -203,6 +203,12 @@ def test_sampled_replay_does_not_replace_free_answer():
     result["replay"] = reference
     row = compare_with_transformers(reference, result)
     assert row["scores_match"] and not row["same_answer"] and not row["same_ids"]
+    assert (
+        parity.write_parity_report(
+            [{"transformers": reference, "nanosgl": result}], tmp_path, "sampling"
+        )
+        == 1
+    )
     assert row["nanosgl_answer"] == "Lyon"
     assert row["expected"] == "Paris"
 
@@ -366,7 +372,9 @@ def test_sampled_reuse_only_scores_missing_reference(tmp_path, monkeypatch):
     )
     parity.run_models(args)
     collect.assert_called_once_with(
-        [(reference["request"], path, sample, reference["generated_ids"])], reference=True
+        [(reference["request"], path, sample, reference["generated_ids"])],
+        reference=True,
+        score_dir=None,
     )
 
 

@@ -1,4 +1,4 @@
-"""Six Qwen3.8 conversations, three with a system instruction."""
+"""Shared prompts and the checkpoint-specific template and stopping tokens."""
 
 from pathlib import Path
 
@@ -8,6 +8,23 @@ ROOT = Path(__file__).resolve().parents[2]
 INPUTS = ROOT / "docs/parity/inputs"
 
 thinking_config = {"enable_thinking": True, "reasoning_effort": "xhigh"}
+MODELS = {
+    MODEL: {
+        "revision": REVISION,
+        "thinking": thinking_config,
+        "media": True,
+        "eos_ids": (248046, 248044),
+        "end_thinking_id": 248069,
+    },
+    "Qwen/Qwen3-0.6B": {
+        "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+        "thinking": {"enable_thinking": True},
+        "media": False,
+        "eos_ids": (151645, 151643),
+        "end_thinking_id": 151668,
+    },
+}
+
 SAMPLING_PARAMETERS = {
     "temperature": 1.0,
     "top_p": 0.95,
@@ -53,10 +70,12 @@ EXAMPLES = {
 }
 
 
-def prepare_input_messages(example_name, *, relative_paths=False):
+def prepare_input_messages(example_name, *, model=MODEL, relative_paths=False):
     """Build the chat turns, using relative media paths in saved requests."""
     example = EXAMPLES[example_name]
     user_content = []
+    if "media" in example and not MODELS[model]["media"]:
+        raise ValueError(f"{model} does not accept {example_name}")
     if "media" in example:
         media_path = example["media"]
         if relative_paths:
@@ -68,18 +87,20 @@ def prepare_input_messages(example_name, *, relative_paths=False):
     input_messages = []
     if "system" in example:
         input_messages.append({"role": "system", "content": example["system"]})
-    input_messages.append({"role": "user", "content": user_content})
+    input_messages.append(
+        {"role": "user", "content": user_content if MODELS[model]["media"] else example["question"]}
+    )
     return input_messages
 
 
-def prepare_generation_request(example_name, max_new_tokens, seed):
+def prepare_generation_request(example_name, max_new_tokens, seed, *, model=MODEL):
     """Describe the exact conversation and decoding parameters for this run."""
     return {
-        "model": MODEL,
-        "revision": REVISION,
+        "model": model,
+        "revision": MODELS[model]["revision"],
         "example_name": example_name,
-        "thinking_config": thinking_config,
-        "messages": prepare_input_messages(example_name, relative_paths=True),
+        "thinking_config": MODELS[model]["thinking"],
+        "messages": prepare_input_messages(example_name, model=model, relative_paths=True),
         "max_new_tokens": max_new_tokens,
         "seed": seed,
         "sampling": SAMPLING_PARAMETERS if seed is not None else {"temperature": 0},

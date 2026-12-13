@@ -1,6 +1,6 @@
-"""Compare Qwen3.8-27B with xhigh thinking on six fixed conversations.
+"""Compare a configured checkpoint on one or more conversations.
 
-Default: greedy Transformers vs nanosgl reference mode. Use --serving for batched math and paged decode.
+Default: greedy Transformers vs stock nanosgl. Use --serving for experimental batched Qwen3.8 decode.
 Use --temperature 1 for one draw per seed. See tests/README.md for report files.
 
 python tests/parity.py
@@ -15,11 +15,12 @@ import json
 import sys
 from itertools import product
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tests.replay.inputs import EXAMPLES, MODEL, prepare_generation_request, thinking_config
+from tests.replay.inputs import EXAMPLES, MODEL, MODELS, prepare_generation_request
 from tests.replay.runner import run_nanosgl, run_transformers
 from tests.replay.scores import write_parity_report, write_reasoning_report
 from tests.replay.sglang import run_sglang, write_sglang_report
@@ -33,6 +34,8 @@ def parse_arguments(argv):
     )
     parser.add_argument("command", nargs="?", choices=["example"])
     parser.add_argument("example_name", nargs="?", choices=["list", *EXAMPLES])
+    parser.add_argument("--model", choices=MODELS, default=MODEL)
+    parser.add_argument("--examples", nargs="+", choices=EXAMPLES)
     parser.add_argument("--libraries", nargs="+", choices=LIBRARIES, default=LIBRARIES[:2])
     saved = parser.add_mutually_exclusive_group()
     saved.add_argument(
@@ -58,10 +61,19 @@ def parse_arguments(argv):
     parser.add_argument(
         "--serving",
         action="store_true",
-        help="Test normal nanosgl serving instead of BF16 reference mode",
+        help="Opt in to batched projections and paged FlashInfer decode for Qwen3.8",
     )
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument(
+        "--full-kl",
+        action="store_true",
+        help="Compare every vocab score from fresh Transformers and nanosgl runs. Allow 55 GiB scratch for Qwen3.8 greedy.",
+    )
     args = parser.parse_args(argv)
+    if args.model != MODEL:
+        args.serving = True  # Only the hybrid decoder has a reference mode.
+        if args.output_dir is None:
+            args.output_dir = Path(".parity") / args.model.split("/")[-1].lower()
     if args.output_dir is None:
         args.output_dir = Path(".parity/qwen38-serving" if args.serving else ".parity/qwen38")
     if args.command and not args.example_name:
@@ -71,10 +83,29 @@ def parse_arguments(argv):
     if args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be positive")
 
-    args.example_names = [args.example_name] if args.example_name else list(EXAMPLES)
+    if args.examples and args.example_name:
+        parser.error("Choose either example NAME or --examples")
+    available = [
+        name
+        for name, example in EXAMPLES.items()
+        if MODELS[args.model]["media"] or "media" not in example
+    ]
+    args.example_names = (
+        [args.example_name]
+        if args.example_name and args.example_name != "list"
+        else args.examples or available
+    )
+    if not set(args.example_names) <= set(available):
+        parser.error(f"{args.model} accepts only {', '.join(available)}")
+    if len(set(args.example_names)) != len(args.example_names):
+        parser.error("Choose each example only once")
     if not args.temperature:
         args.seeds = [None]  # Greedy generation runs once, without a random seed.
 
+    if args.full_kl and (
+        args.resume or not {"transformers", "nanosgl"} <= set(args.libraries) - set(args.reuse)
+    ):
+        parser.error("--full-kl needs fresh transformers and nanosgl runs")
     args.libraries = set(args.libraries) | set(args.reuse)
     return args
 
@@ -83,7 +114,9 @@ def prepare_runs(args):
     """Pair requests with their output paths and check references before loading weights."""
     runs, saved_results = [], {}
     for seed, example_name in product(args.seeds, args.example_names):
-        request = prepare_generation_request(example_name, args.max_new_tokens, seed)
+        request = prepare_generation_request(
+            example_name, args.max_new_tokens, seed, model=args.model
+        )
         run_label = "greedy" if seed is None else f"sample-{seed}"
         output_paths = {}
         for library in args.libraries:
@@ -111,7 +144,7 @@ def prepare_runs(args):
     return runs, saved_results
 
 
-def run_models(args):
+def run_models(args, score_dir=None):
     """Load one model at a time. Every library saves its own free reply."""
     runs, saved_results = prepare_runs(args)
     if "transformers" in args.libraries:
@@ -126,7 +159,7 @@ def run_models(args):
             from multiprocessing import get_context
 
             worker = get_context("spawn").Process(
-                target=run_transformers, args=(transformers_runs,)
+                target=run_transformers, args=(transformers_runs, score_dir)
             )
             worker.start()
             worker.join()
@@ -154,7 +187,7 @@ def run_models(args):
                 continue
             nanosgl_runs.append((request, output_path, saved_reply, reference_token_ids))
         if nanosgl_runs:
-            run_nanosgl(nanosgl_runs, reference=not args.serving)
+            run_nanosgl(nanosgl_runs, reference=not args.serving, score_dir=score_dir)
 
     if "sglang" in args.libraries:
         for seed in args.seeds:
@@ -188,18 +221,24 @@ def write_reports(args, result_paths):
 def main(argv=None):
     args = parse_arguments(argv)
     if args.example_name == "list":
-        for example_name, example in EXAMPLES.items():
+        for example_name in args.example_names:
+            example = EXAMPLES[example_name]
             print(f"{example_name:18} {example['question'].splitlines()[-1]}")
         return 0
 
     print(
-        f"{MODEL} · {thinking_config['reasoning_effort']} · temperature {args.temperature} · "
+        f"{args.model} · {MODELS[args.model]['thinking']} · temperature {args.temperature} · "
         f"{args.output_dir.resolve()}",
         flush=True,
     )
     if "nanosgl" in args.libraries:
         print("nanosgl mode:", "serving" if args.serving else "reference", flush=True)
-    result_paths = run_models(args)
+    if args.full_kl:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=args.output_dir) as scratch:
+            result_paths = run_models(args, Path(scratch))
+    else:
+        result_paths = run_models(args)
     return write_reports(args, result_paths)
 
 

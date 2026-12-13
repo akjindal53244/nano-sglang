@@ -1,7 +1,7 @@
 # Follow-up work
 
 - [ ] **Benchmark attention backends on RTX PRO 6000 Blackwell with larger models.**
-  Keep `fi` for the original decoders on SM120 and eager SDPA for Qwen3.8.
+  Compare `sdpa,fi` serving and `--reference` on Qwen3.8. Use `fi` for the original decoders on SM120.
   Compare prefill and decode separately,
   including `fi,trtllm` (FA2 prefill, XQA decode), longer contexts, and larger
   batches. Investigate SM120-compatible cuDNN/FMHAv2 prefill before changing the
@@ -12,16 +12,18 @@
   [SGLang discussion](https://github.com/sgl-project/sglang/issues/24633#issuecomment-4579300993)
   for the distinction between unsupported TRT-LLM MLA prefill and alternatives.
 
-- [ ] **Validate TP and PP on real multi-GPU hardware.** Both pass on one GPU with
-  ranks sharing it over loopback TCP. Real interconnects and memory limits per GPU
-  are untested.
+- [ ] **Validate TP and PP on real multi-GPU hardware.** The Gloo CPU test
+  checks two TP ranks with a tiny model. It cannot measure NCCL or GPU memory.
+
+- [ ] **Re-verify older decoders after the rewrite.** Port the forced-token
+  comparison, fault controls, TP, PP and graph runs from `a59d2ea`.
 
 - [ ] **Extend [Qwen3.8 validation](docs/parity/README.md).**
   Isolate the first operation behind the SGLang score difference at
-  position 1,562 in the financial report. Verify SGLang's visual inputs
+  position 1,562 and the larger distribution shift at 2,688 in the financial report. Verify SGLang's visual inputs
   before comparing image or video scores. Test longer videos.
-  Measure paged FA2 and batched execution separately from the default
-  single-request path. Compare raw scores on identical token histories
+  Measure paged FA2 and batched execution separately from single-request
+  reference mode. Compare raw scores on identical token histories
   before enabling kernel fusions. Measure the cost of gathering long KV
   prefixes during chunked prefill.
 

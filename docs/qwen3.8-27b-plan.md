@@ -3,8 +3,7 @@
 V0 serves text, images and video on one RTX PRO 6000 Blackwell (96 GB).
 Follow [five text tokens](learning-guide.md#follow-five-tokens-through-qwen38)
 or [one image](learning-guide.md#how-an-image-becomes-six-tokens) through the engine.
-The [original text-only proposal](https://github.com/akjindal53244/nano-sglang/blob/c85d37f6372f9064418c531979fe9a3004fadd6a/docs/qwen3.8-27b-plan.md)
-is archived in Git.
+Read the [component guide](qwen3.8-27b-architecture.md) for shapes and code entry points.
 
 ## What survives between tokens
 
@@ -21,7 +20,7 @@ plain scale and a SiLU gate.
 - **16 full-attention layers** store 64 KiB of KV per token in total. Each
   has 24 query heads and four KV heads of width 256. Interleaved M-RoPE
   rotates 64 coordinates using 11 temporal, 11 height and 10 width pairs.
-  The query projection also supplies a sigmoid gate for each head's output.
+  The query projection also supplies a sigmoid gate per output feature.
   [Full attention](../python/nanosgl/model.py) keeps Q, K and V projections
   separate to preserve the reference BF16 matrix shapes. GDN loads the
   checkpoint’s combined QKV projection. The MLP keeps gate and up separate.
@@ -31,7 +30,7 @@ plain scale and a SiLU gate.
   The checkpoint processor chooses the resolution. A small encoder pass
   estimates memory per visual token for KV sizing and request admission.
 
-V0 uses eager PyTorch SDPA and a private cache per request. Reusing KV alone
+V0 uses SDPA prefill, paged FlashInfer decode and private state per request. Reusing KV alone
 would lose the recurrent matrices, convolution history and visual context.
 
 ## Pinned checkpoint audit
@@ -66,6 +65,6 @@ cover short chats, a long financial report, two photographs and a video.
 The [parity guide](parity/README.md) explains the measurements, independent
 sampling runs and how to reproduce them.
 
-The default single-request check covers the BF16 decoder and the checkpoint
+The saved single-request reference check covers the BF16 decoder and the checkpoint
 processor. Paged FA2, batching and multi-GPU execution each need their own
-measurements. See [follow-up work](../TODO.md) before changing the defaults.
+measurements. Run `python tests/parity.py --serving` to check the new default.

@@ -17,3 +17,11 @@ weights are needed for these commands.
 The [processor comparison](../../docs/parity/README.md#check-the-inputs-without-loading-model-weights)
 also needs a local Qwen processor. Check the skipped tests with `python -m pytest -q -rs`.
 Once the focused checks pass, run the [GPU smoke and parity tests](../README.md).
+
+To include the real processor and tokenizer, point this variable at your local
+snapshot. The Gloo test starts two CPU processes and needs loopback sockets.
+
+```bash
+export NANOSGL_QWEN_PATH="$HOME/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots/37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+python -m pytest -q -rs tests/unit/test_qwen_model.py tests/unit/test_media.py tests/unit/test_server.py
+```

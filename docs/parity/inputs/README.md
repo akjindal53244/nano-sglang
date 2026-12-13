@@ -29,13 +29,19 @@ python tests/parity.py example financial-report --output-dir .parity/single-inpu
 The [Federal Reserve's February 7, 2025 Monetary Policy Report](https://www.federalreserve.gov/monetarypolicy/2025-02-mpr-part1.htm)
 supplies the long text. The file contains the domestic and financial developments
 sections up to the international section, with figures and footnote markers removed.
+The [Board’s reuse notice](https://www.federalreserve.gov/disclaimer.htm) places
+Board information in the public domain unless otherwise identified.
 The average monthly job gains fell from 267,000 to 159,000. The difference is 108,000.
 
 The [local candy photo](media/candy.JPG) comes from the
 [Hugging Face documentation images](https://huggingface.co/datasets/huggingface/documentation-images/blob/main/p-blog/candy.JPG)
 used in the Qwen example. The file retains the original pixels and orientation
 with location and device-name metadata removed. The question specifies the
-teal candy and requests a one-word answer.
+teal candy and requests a one-word answer. Credit goes to Hugging Face,
+[documentation-images / p-blog](https://huggingface.co/datasets/huggingface/documentation-images/tree/main/p-blog).
+The dataset lists [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+The local copy retains those terms, including attribution, noncommercial use and
+share-alike for adaptations. The source does not name a photographer.
 
 - [Mallard duck close-up](https://commons.wikimedia.org/wiki/File:Mallard_duck_close-up.jpg)
   by Jon Sullivan, PD Photo.org. The author released this photograph into the

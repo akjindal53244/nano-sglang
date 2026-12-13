@@ -1,4 +1,4 @@
-# nanosgl
+# Nano-SGLang
 
 A small LLM inference engine for learning how serving works, from a chat message
 to GPU execution and back. This educational revamp builds on
@@ -6,19 +6,25 @@ to GPU execution and back. This educational revamp builds on
 readability goals of [nanoGPT](https://github.com/karpathy/nanoGPT) and
 [nanochat](https://github.com/karpathy/nanochat).
 
-New to the code? [Follow a photo through Qwen3.8-27B](#inside-qwen38-27b)
-before reading the Python. The [parity results](#qwen38-27b-parity) compare
+Start with the [Qwen3.8 architecture guide](docs/qwen3.8-27b-architecture.md),
+then [trace a photo through the decoder](#inside-qwen38-27b). The [parity results](#qwen38-27b-parity) compare
 nanosgl with Hugging Face Transformers and SGLang on six conversations and
 include commands to reproduce the measurements.
 
 The package is **15 Python files with no native extensions of its own**. The
 transformer is an ordinary PyTorch `nn.Module`. One scheduler handles both offline
-and online inference. The optimizations remain visible: continuous batching,
-chunked prefill, paged KV storage, radix prefix reuse, CUDA graphs, CPU/GPU
-overlap, tensor and pipeline parallelism, and routed experts.
+and online inference. You can follow continuous batching, chunked
+prefill, paged KV storage, CUDA graphs, CPU/GPU overlap and parallel execution
+in the source. The older decoders also illustrate radix reuse and routed experts.
 
 [Source map](python/nanosgl/README.md) · [Walk through a request](docs/learning-guide.md)
 · [Test commands](tests/README.md) · [Benchmark commands](benchmark/README.md)
+
+**Qwen3.8 has two execution modes.** Serving batches the projections and uses
+paged FlashInfer decode with CUDA graphs. The saved parity measurements cover
+`--reference`, which uses eager SDPA and runs projections per request to match
+Transformers rounding. Serving results can differ. The new default still needs
+a 27B GPU comparison. Qwen3.8 uses private recurrent state and disables radix reuse.
 
 ## Inside Qwen3.8-27B
 
@@ -78,8 +84,8 @@ Try `What is 2+2? /no_think`. Qwen3 otherwise may produce a long thinking trace.
 `/reset` clears the conversation; `/exit` closes the workers.
 
 This checkout is tested on **RTX PRO 6000 Blackwell (SM120)**. `--attn auto` selects
-FlashInfer for both phases of the original decoders. The hybrid Qwen path below
-defaults to PyTorch SDPA. Backend performance tuning remains in
+FlashInfer for both phases of the original decoders. Hybrid Qwen uses PyTorch SDPA for
+prefill and paged FlashInfer for decode. Backend performance tuning remains in
 [TODO.md](TODO.md). [constraints.txt](constraints.txt) records the tested direct
 dependency versions; it is a reference environment, not a complete platform lock.
 
@@ -134,7 +140,7 @@ frames at 24 fps. The processor receives RGB frames. For files, use PNG,
 JPEG, WebP or a short MP4 with fixed dimensions, a frame count and a frame
 rate. The decoder applies the MP4 display rotation before patch extraction.
 Each request can include up to eight items, 32 MiB per file,
-3,600 source frames per MP4 and 64 Mi pixels across decoded images and sampled
+3,600 source video frames in total and 64 Mi pixels across decoded images and sampled
 frames. The checkpoint processor chooses the resolution for each input.
 Transformers 5.19 reads encoded images in file order. PIL inputs honor EXIF
 rotation. Each group of four patches becomes a visual token.
@@ -150,9 +156,13 @@ and [the parity measurements](docs/parity/README.md).
 
 Qwen3.8 defaults to 32 request rows, a 2,048-token prefill budget and the naive
 cache. The shell uses one row. Prefix reuse would need a matching snapshot of
-every recurrent layer. The default uses eager PyTorch attention for both
-phases. Try `--attn sdpa,fi --cuda-graph-max-bs 4` to experiment with paged
-FA2 decode. That experimental path has changed long greedy continuations in earlier tests.
+every recurrent layer. SDPA prefill gathers the KV prefix for each resumed
+chunk. FlashInfer reads paged KV directly during decode. A long prefill takes
+priority over running decodes and can pause their streams.
+
+Use `--reference` or `LLM(..., reference=True)` for the slow comparison path.
+It also reproduces full-width matrix shapes on each tensor-parallel rank.
+`--attn sdpa` alone selects eager attention and keeps batched projections.
 
 **Qwen3.8 chat defaults to thinking enabled with medium effort in nanosgl.**
 The [published template](https://huggingface.co/Qwen/Qwen3.8-27B#instruct-or-non-thinking-mode)
@@ -163,7 +173,11 @@ or `"chat_template_kwargs": {"enable_thinking": false}` over HTTP. Omit effort
 when thinking is disabled. Raw prompts bypass the template.
 
 Assistant history accepts `reasoning_content` and the template option
-`preserve_thinking`. Replies include the model's generated reasoning markers.
+`preserve_thinking`. Both thinking switches work inside `chat_template_kwargs`.
+HTTP returns raw generated text. On the next turn, nanosgl separates the
+reasoning at `</think>` before rendering Qwen history. A truncated thought
+stays intact. Increase HTTP `max_tokens` above its 1,024 default if reasoning
+uses the entire budget before the answer.
 
 ## Qwen3.8-27B parity
 
@@ -179,6 +193,8 @@ python tests/build_parity_report.py --from-published --output-dir .parity/publis
 The [six inputs](docs/parity/inputs/) cover two short text prompts, a financial
 report, two photos and a video. Three include a system message. Each runs alone
 with the same BF16 checkpoint, thinking enabled and `xhigh` effort.
+These are **single-request reference-mode results** from the earlier eager
+implementation. The new serving path has no entry in this table.
 
 | BF16 comparison | Target log-probabilities | Exact top-five predictions | Generated token IDs | Fixed answers correct |
 |---|---|---|---|---|
@@ -187,17 +203,26 @@ with the same BF16 checkpoint, thinking enabled and `xhigh` effort.
 | [nanosgl vs SGLang 1.0.0, greedy](docs/parity/README.md#sglang) | 183/10,354 exact on shared text targets | 34/10,354 | 2/6 replies identical | 5/5 each |
 | [nanosgl vs SGLang 1.0.0, temperature 1](docs/parity/qwen3.8-27b/sglang-sampling-comparison.json) | No replay | No replay | 3/30 replies identical | 25/25 each |
 
-Transformers and nanosgl matched through EOS on all 1,532 greedy IDs, including
-reasoning. At temperature 1, all three engines sampled independently across
+The 33,991 greedy targets include **10,631 prompt text and control tokens,
+21,828 visual placeholders and 1,532 generated IDs** including reasoning and EOS.
+Placeholder scores probe hidden states. They do not measure language quality.
+Transformers and nanosgl share the template, processor, M-RoPE position builder,
+vision tower, FLA kernels, SDPA in reference mode and prompt scorer. The
+comparison checks nanosgl’s decoder and state handling within that shared stack.
+
+All 1,532 generated IDs matched. At temperature 1, all three engines sampled independently across
 five seeds. They got all fixed answers right and used [different reasoning
 lengths](docs/parity/qwen3.8-27b/reasoning.md), particularly on the video.
 The KV explanation has no single correct wording. The sampled score comparison
-uses a separate nanosgl pass over the Transformers tokens.
+uses a separate nanosgl pass over the Transformers tokens. It tests the forward
+pass on sampled histories and cannot establish sampler equivalence.
 
 SGLang uses its own kernels and media processing. Its visual log-probabilities
 are unverified. The largest text score difference was 17.814 nats inside
 the financial report, even though all three engines generated the same
-reply on that input.
+reply on that input. All three text comparisons with SGLang exceed at least
+one [historical dense score limit](docs/parity/README.md#sglang). The
+largest KL lower bound was 4.004 nats at a different prompt position.
 
 ### Run one input
 
@@ -220,7 +245,7 @@ run `python tests/parity.py example candy --output-dir .parity/candy-run`.
 
 Install the `sglang` extra and FFmpeg shared libraries for the video.
 Run both modes on all six inputs. The second command uses five seeds.
-The last command verifies the saved comparisons and builds
+The last command recomputes comparisons from the traces and builds
 `.parity/qwen38/report.html` using the cached tokenizer.
 
 ```bash
@@ -229,11 +254,39 @@ python tests/parity.py --libraries transformers nanosgl sglang --temperature 1
 python tests/build_parity_report.py
 ```
 
-After changing nanosgl, rerun it against the saved greedy references with
+After your own full run, rerun nanosgl against the greedy reference traces
+it saved under `.parity/qwen38`. A fresh clone lacks those files. Use
 `python tests/parity.py --libraries nanosgl --reuse transformers sglang`.
 Add `--temperature 1` for the saved samples. See [test commands](tests/README.md)
 for resuming partial runs and [how to interpret parity](docs/parity/README.md)
 for score definitions and known differences.
+
+### Check normal Qwen serving
+
+Run the same six inputs with the serving defaults. The runner writes
+`.parity/qwen38-serving/greedy.md` and JSON separately from reference mode.
+It reports exact scores and the older dense score bounds side by side.
+Greedy generation still has to match through EOS. Each input runs alone.
+Use the smoke tests below for concurrent requests.
+
+```bash
+python tests/parity.py --serving
+python tests/parity.py --serving --temperature 1
+```
+
+### Older decoders
+
+Qwen2/2.5, Qwen3, Qwen3-MoE, Llama and Mistral remain implemented. Their
+**numerical parity is unverified after this rewrite**. The
+[old SGLang runs, tiny checkpoints and deliberate faults](https://github.com/akjindal53244/nano-sglang/tree/a59d2ea/docs/parity)
+describe the engine at `a59d2ea`. The following checks exercise loaders and
+compare two runs of Qwen3-0.6B within this checkout.
+
+```bash
+python -m pytest -q tests/unit/test_model.py
+python tests/smoke.py --report /tmp/nanosgl-reference.json
+python tests/smoke.py --serial --no-graph --page-size 16 --compare /tmp/nanosgl-reference.json
+```
 
 ## Follow a single request
 
@@ -305,11 +358,16 @@ python -m nanosgl --model Qwen/Qwen3.8-27B
 
 In another terminal, send `messages` with inline data URLs in user turns. HTTP
 accepts `image_url` and `video_url` blocks and rejects local paths and remote
-URLs. In a container, allow space for queued CPU tensors with `--shm-size=1g`.
-The server reserves one eighth of `/dev/shm` for other work. If a visual prompt
-would exceed the remaining space, the server returns HTTP 503 before streaming.
-Retry after the interval in `Retry-After` or reduce the input. Text-only requests
-bypass this check.
+URLs. HTTP bodies including base64 and JSON may total up to 384 MiB.
+For large attachments start with `--shm-size=2g` in a container.
+The server reserves one eighth of `/dev/shm` for other work. HTTP 413 means
+the body is too large or the prompt exceeds the usable mount even when
+empty. Reduce the input or increase the mount for shared memory errors. HTTP 503 means space is temporarily busy. Retry after
+`Retry-After`. Text bypasses this check.
+
+Video input is limited to 3,600 source frames per request, including frames
+skipped during sampling. Encoded images follow the checkpoint loader's file
+orientation. Offline PIL images honor EXIF orientation.
 
 ```python
 import base64
@@ -349,12 +407,15 @@ tokens back. If a scheduler dies, the server exits with a nonzero code.
 ## Check correctness
 
 Run the unit suite first, then check chunked prefill, cancellation and request
-reuse with the real scheduler. The Qwen3.8 smoke test also compares each
-request alone and in a batch on the default SDPA path.
+reuse with the real scheduler. Point `NANOSGL_QWEN_PATH` at a local snapshot
+to enable processor and chat-template checks. Review the skip reasons.
+The GPU smoke test in reference mode also checks each prompt alone and batched.
 
 ```bash
-python -m pytest -q
+export NANOSGL_QWEN_PATH="$HOME/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots/37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+python -m pytest -q -rs
 python tests/smoke.py --model Qwen/Qwen3.8-27B
+python tests/smoke.py --model Qwen/Qwen3.8-27B --reference
 ```
 
 See [tests/README.md](tests/README.md) for CPU-only checks, comparing CUDA
@@ -368,6 +429,7 @@ Run `python -m nanosgl --help` for the CLI. Useful switches are `--attn`,
 
 The implemented decoder families are Llama, Qwen2/2.5, Qwen3, Qwen3-MoE,
 the Qwen3.5 architecture used by Qwen3.8-27B, and Mistral text decoders.
+The [older decoders](#older-decoders) still need numerical verification.
 See the [architecture table](docs/learning-guide.md#start-with-the-transformer). Visual inputs require the Qwen3.5
 conditional architecture. Active short sliding windows, quantization and
 speculative decoding remain unsupported.
@@ -375,7 +437,8 @@ speculative decoding remain unsupported.
 `--tp N` splits each layer across N ranks; `--pp N` splits the decoder into N stages
 of layers. They are alternatives, not a grid. With fewer GPUs than ranks, ranks
 share a GPU and NCCL runs over loopback TCP: slow, but the real code path, so both
-can be studied on one GPU. Only that single-GPU mode has been tested so far.
+can be studied on one GPU. A CPU test checks two Gloo ranks against
+Transformers. Multi-GPU behavior remains unverified.
 
 The setup above includes the OpenAI client and Parquet reader. See
 [benchmark/README.md](benchmark/README.md) for workloads and timing definitions.
@@ -383,4 +446,4 @@ The setup above includes the OpenAI client and Parquet reader. See
 See [follow-up work](TODO.md) for open parity questions, multi-GPU testing
 and teaching ideas.
 
-nanosgl is released under the [MIT license](LICENSE).
+Nano-SGLang code uses the [MIT license](LICENSE). The [parity media](docs/parity/inputs/README.md#sources) have separate terms, including a noncommercial license for Candy.

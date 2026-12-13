@@ -16,17 +16,22 @@ the first generated token. The last score includes EOS when the model stops.
 |---|---|
 | [inputs.py](inputs.py) | `EXAMPLES` holds the messages, local assets and expected answers. `prepare_generation_request` records the exact request. |
 | [runner.py](runner.py) | Transformers uses `generate`. nanosgl observes the decoder output and sampler. Both save the independent reply first. |
-| [scores.py](scores.py) | `compare_generation_results` checks IDs, then compares target log-probabilities and the ordered top five IDs and scores. |
+| [scores.py](scores.py) | `compare_with_transformers` checks IDs, then compares target log-probabilities and the ordered top five IDs and scores. |
 | [sglang.py](sglang.py) | SGLang reports native scores. Compare greedy text only while histories and targets match. Visual scores remain unverified. |
 
 ## Read the comparison
 
-For Transformers and nanosgl, a successful comparison requires complete answers
+For Transformers and nanosgl reference mode, a successful comparison requires complete answers
 through EOS and exact scores. Greedy runs also require identical generated IDs
 and final text. Expected-answer accuracy is reported separately. SGLang
 differences appear in `sglang-*-comparison.json` and do not decide this exit status.
 
-At temperature 1 each library samples freely. If the replies differ, nanosgl
+Use `python tests/parity.py example france --serving` to check the default
+engine against Transformers using the [historical score limits](../../docs/parity/README.md#sglang).
+New traces record runtime versions, the GPU, CUDA and the repository revision.
+The SGLang trace also includes selected resolved server settings.
+
+At either temperature each library generates freely. If the replies differ, nanosgl
 then scores the Transformers tokens on a separate pass. Those scores live in
 `replay`. Sampled score index zero predicts the first generated token.
 `reasoning.md` counts only the independent replies.

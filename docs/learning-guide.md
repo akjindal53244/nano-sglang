@@ -1,6 +1,6 @@
 # Walk through an inference engine
 
-For a model-first introduction, open [Inside Qwen3.8-27B](qwen3.8-27b.html)
+For a model-first introduction, read the [component guide](qwen3.8-27b-architecture.md), then open [Inside Qwen3.8-27B](qwen3.8-27b.html)
 in a browser from your checkout. It follows the Candy photo through the vision
 encoder and all 64 decoder layers. This guide goes deeper into the engine
 that runs those layers for many requests.
@@ -17,20 +17,20 @@ named `Output` tuples with a token, finish reason or error.
 
 | Read | File | What it owns |
 |---|---|---|
-| 1 | [model.py](../python/nanosgl/model.py) | Decoder forward, RoPE, fused norms, TP layers, architecture differences, checkpoint loading |
-| 2 | [core.py](../python/nanosgl/core.py) | Request state, batches, sampling settings, step outputs |
-| 3 | [llm.py](../python/nanosgl/llm.py) | Offline loop: submit prompts, step the scheduler, collect tokens |
-| 4 | [scheduler.py](../python/nanosgl/scheduler.py) | Admission, prefill/decode selection, overlap, completion |
-| 5 | [engine.py](../python/nanosgl/engine.py) | GPU setup, weights, KV sizing, decode graphs, model execution, sampling, D2H copy |
-| 6 | [kvcache.py](../python/nanosgl/kvcache.py) | KV tensors and their Triton store, physical pages, radix prefixes, locks, eviction |
-| 7 | [attention.py](../python/nanosgl/attention.py) | Kernel calls and phase-specific attention metadata |
-| 8 | [distributed.py](../python/nanosgl/distributed.py) | Rank information, GPU collectives, pipeline stages |
-| 9 | [server.py](../python/nanosgl/server.py) | HTTP and shell, incremental text decoding, one scheduler process per rank |
-| 10 | [moe.py](../python/nanosgl/moe.py) | Routing, expert weights, the Triton grouped expert matmul, and the weighted sum |
-| 11 | [config.py](../python/nanosgl/config.py) | One runtime Config, normalized ModelConfig, CLI |
-| 12 | [utils.py](../python/nanosgl/utils.py) | Shape arithmetic, Hub loading, logging |
-| 13 | [gdn.py](../python/nanosgl/gdn.py) | Gated DeltaNet, recurrent matrices, convolution history and slot ownership |
-| 14 | [media.py](../python/nanosgl/media.py) | Text and visual chats, frame sampling, placeholder expansion and position IDs |
+| 1 | [config.py](../python/nanosgl/config.py) | One runtime Config, normalized ModelConfig, CLI |
+| 2 | [llm.py](../python/nanosgl/llm.py) | Offline loop: submit prompts, step the scheduler, collect tokens |
+| 3 | [media.py](../python/nanosgl/media.py) | Text and visual chats, frame sampling, placeholder expansion and position IDs |
+| 4 | [model.py](../python/nanosgl/model.py) | Decoder forward, RoPE, fused norms, TP layers, architecture differences, checkpoint loading |
+| 5 | [gdn.py](../python/nanosgl/gdn.py) | Gated DeltaNet, recurrent matrices, convolution history and slot ownership |
+| 6 | [attention.py](../python/nanosgl/attention.py) | Kernel calls and phase-specific attention metadata |
+| 7 | [core.py](../python/nanosgl/core.py) | Request state, batches, sampling settings, step outputs |
+| 8 | [scheduler.py](../python/nanosgl/scheduler.py) | Admission, prefill/decode selection, overlap, completion |
+| 9 | [engine.py](../python/nanosgl/engine.py) | GPU setup, weights, KV sizing, decode graphs, model execution, sampling, D2H copy |
+| 10 | [kvcache.py](../python/nanosgl/kvcache.py) | KV tensors and their Triton store, physical pages, radix prefixes, locks, eviction |
+| 11 | [distributed.py](../python/nanosgl/distributed.py) | Rank information, GPU collectives, pipeline stages |
+| 12 | [server.py](../python/nanosgl/server.py) | HTTP and shell, incremental text decoding, one scheduler process per rank |
+| 13 | [moe.py](../python/nanosgl/moe.py) | Routing, expert weights, the Triton grouped expert matmul, and the weighted sum |
+| 14 | [utils.py](../python/nanosgl/utils.py) | Shape arithmetic, Hub loading, logging |
 | 15 | [__main__.py](../python/nanosgl/__main__.py) | CLI entry point |
 
 There is no native code. GPU collectives are `torch.distributed` calls on NCCL,
@@ -99,7 +99,7 @@ The ninth gate row would overlap the first up row and leave the last row unwritt
 Start with a puzzle. Two clients send the same prompt. Can the second request
 skip the prompt if we saved every key and value from the first one?
 
-Look at `DecoderModel` in [model.py](../python/nanosgl/model.py). The checkpoint
+Look at `DecoderForCausalLM` in [model.py](../python/nanosgl/model.py). The checkpoint
 calls its decoder `qwen3_5_text`. In the 27B model each group of four blocks has
 three Gated DeltaNet (GDN) layers followed by one full-attention layer. All four
 have a dense feed-forward network. They differ in **what they remember**.
@@ -132,16 +132,16 @@ head supplies three consecutive value heads, each with its own matrix.
 
 On GPU, Flash Linear Attention (FLA) computes that update in chunks for prompts
 and one step at a time for cached decode. PyTorch computes the depthwise
-convolution and then SiLU. Only the indexed state copy needs a custom GDN
-kernel here.
+convolution and SiLU. During decode, `index_select` collects the active rows
+and `index_copy_` returns the new state to those same rows.
 [The independent scalar test](../tests/unit/test_gdn.py) uses unequal key and value
 widths so that a transposed matrix cannot accidentally pass.
 
 ### When can the row be reused?
 
 Suppose `Scheduler._admit` assigns row 2 to prompt `A B C D E`, and the prefill
-budget is three. Follow `Batch.bind_recurrent_state` in
-[core.py](../python/nanosgl/core.py). Each letter below stands for the
+budget is three. Follow `run_conv_and_delta_rule` in
+[gdn.py](../python/nanosgl/gdn.py). Each letter below stands for the
 current layer's raw projection of a token. The width-four convolution needs
 the three most recent projections before the current one.
 
@@ -155,10 +155,11 @@ F has already been returned before it has a key, a value or a matrix update.
 The scheduler's `cached_len` counts processed inputs. Look for the distinction
 between scheduled and delivered tokens in the next sections.
 
-Graph replay can pad that last row to four requests. Slot IDs `[2, -1, -1, -1]`
-make three rows read zeros and write nothing. When a new owner gets row 2,
-its first prefill ignores both old states. The engine stream orders its writes
-after the previous owner's last update, even if that request was cancelled.
+A four-row graph can run one request by sending its three padding rows to
+the spare row. With 32 request rows, the graph would read `[2, 32, 32, 32]`.
+No request can own row 32. When a new owner gets row 2, its first prefill
+ignores both old states. All updates run in order on the engine stream, even
+if the previous owner was cancelled.
 
 Now return to the puzzle. Reusing KV through E would also require the exact
 history and matrix **after E** for every GDN layer. A matrix after F has
@@ -167,6 +168,10 @@ shared prompt. At BF16, the 16 full layers need 64 KiB per token. The other
 48 layers together need about 146.8 MiB per active row, mostly FP32 matrices.
 
 ### Where can the numbers diverge?
+
+The next three sections explain the **reference mode** used by the parity
+runner. Normal serving packs the projections across requests, uses TP shards
+at their actual widths and skips the padding described here.
 
 Compare `RotaryAttention` and `GatedDeltaNet`. In full attention, each query
 head sits beside its sigmoid gate. Only the first 64 of 256 coordinates
@@ -236,13 +241,13 @@ On the GPU, the shape can select a different reduction order. The same
 thing can happen inside RMSNorm, even though it normalizes each row
 independently.
 
-On the eager BF16 path, [apply_per_request](../python/nanosgl/model.py) splits
+With `--reference`, [apply_per_request](../python/nanosgl/model.py) splits
 the rows for projections and normalization and concatenates the results in
 the original order. During decode the split is one row per request.
 The scheduler still advances the requests together, and GDN still updates
 all active state slots in one call. This costs extra kernel launches and
-weight reads. Choosing `sdpa,fi` keeps the same prefill shapes. Only decode
-uses packed projections and can replay CUDA graphs. To see the difference in isolation, run
+weight reads. Serving batches projections for both phases and replays CUDA
+graphs for eligible decode sizes. To see the difference in isolation, run
 `python -m pytest -q tests/unit/test_qwen_model.py -k bf16_reductions` on CUDA.
 The test moves the same request from first to last and checks every feature
 of its normalized rows and gate projections.
@@ -261,7 +266,7 @@ Follow [the offline test](../tests/unit/test_media.py) through three steps.
    It also returns the pixels, the patch grid and a type for every token.
 2. **Replace the six embeddings.** Stage zero runs the Transformers vision
    encoder and merger. Each merged vector has the same width as a word
-   embedding. `DecoderModel._insert_visual_features` in
+   embedding. `DecoderForCausalLM._insert_visual_features` in
    [model.py](../python/nanosgl/model.py) copies those six vectors into the
    six placeholder rows. This is where red and blue first differ in the
    decoder. All six rows pass through both kinds of attention.
@@ -433,7 +438,7 @@ elaborate fairness policy or mixed prefill/decode batches.
 | `page_table` | Request row, logical position | Physical KV token slot |
 | KV pool | K/V, layer, page, token, local KV head, feature | K or V vector |
 | GDN pool | Linear layer, request row | Last three raw projections and one matrix per local value head |
-| `free_pages` | Free-page entry | Page-aligned physical token offset |
+| `free_page_starts` | Free-page entry | Page-aligned physical token offset |
 | Radix tree | CPU token prefix | Reusable physical KV token slots |
 
 Follow a prefill with two requests through [`_prepare_batch`](../python/nanosgl/scheduler.py).
@@ -444,7 +449,7 @@ and **T = 5 new tokens**.
 
 | Batch field | Shape | Example values | What the numbers index |
 |---|---|---|---|
-| `request_rows` | `[B]` | `[7, 2]` | Rows of the page table |
+| `table_rows` | `[B]` | `[7, 2]` | Rows of the page table |
 | `positions` | `[T]` | `[4, 5, 6, 0, 1]` | Positions within each request |
 | `kv_write_slots` | `[T]` | `[12, 13, 14, 4, 5]` | Physical destinations for the new keys and values |
 | `last_token_indices` | `[B]` | `[2, 4]` | Rows of the flattened hidden states sent to the language model head |
@@ -462,14 +467,15 @@ After loading weights and allocating recurrent state, `Engine` measures peak
 memory for prefill and sampling on a temporary KV pool. Several short prompts
 can fill the token budget together, and each request adds a vocabulary-sized
 logit row. The warm-up spreads tokens across the available rows, with at
-least one token per row to cover a full decode batch.
+least one token per row to cover a full decode batch. For Qwen the engine
+also measures one long chunk and uses the larger peak.
 
 `--num-pages` limits the temporary pool too. With 512 one-token pages and 256
 rows, each row gets two distinct slots even if the prefill budget is 8,192.
 The first pipeline stage runs a small synthetic image through the vision
 tower to estimate bytes per merged token. For automatic sizing we reserve
 space based on the checkpoint's image and video settings. The scheduler
-finishes a split prompt before starting the next. Short prompts in a batch
+ends the batch after a resumed visual prompt. Short prompts in a batch
 share a single token budget. This bounds the embeddings that can coexist
 with the vision tower. After allocating KV, we estimate how many visual
 tokens fit in the remaining memory and check each actual prompt against it.
@@ -547,8 +553,8 @@ updates. Prefill and sampling remain outside the captured model forward.
 
 | `--attn` | Implementation in this checkout |
 |---|---|
-| `sdpa` | Qwen3.8 default, eager PyTorch attention for both phases |
-| `sdpa,fi` | Qwen3.8 experimental paged FA2 decode, also selected by requesting decode graphs |
+| `sdpa` | Eager PyTorch attention for both phases. Also used by `--reference` |
+| `sdpa,fi` | Qwen3.8 default, SDPA prefill and paged FA2 decode |
 | `fi` | FlashInfer FA2 for the original decoders, shorthand for `sdpa,fi` on Qwen3.8 |
 | `trtllm` | FlashInfer TRTLLM context and decode entry points |
 | `fi,trtllm` | FlashInfer prefill, TRTLLM decode |
@@ -570,12 +576,12 @@ kernel changes.
 ## Add tensor parallelism, pipeline parallelism, and experts
 
 Each tensor-parallel rank owns a group of heads and a slice of the MLP.
-For the earlier decoders, the output projections sum partial dot products.
+By default, the output projections sum partial dot products across ranks.
 In BF16 this can lose a small value. Split `1 + 1/256 - 1` after the second
 term. The first rank rounds `1 + 1/256` to `1`. Adding the other rank's
 `-1` gives zero. Completing the dot product first gives `1/256`.
 
-Qwen's [GatheredLinear](../python/nanosgl/model.py) gathers the input features
+In Qwen reference mode, [GatheredLinear](../python/nanosgl/model.py) gathers the input features
 so each rank computes whole dot products for its own weight rows. A second
 gather restores the hidden state for the residual. Both gathers turn
 `[rank, token, feature]` into `[token, rank, feature]` before flattening.
@@ -583,7 +589,7 @@ The vocabulary projection already has the full input and needs just the
 output gather. When ranks outnumber KV heads, adjacent ranks share a head.
 
 Matrix shape matters too. On the tested GPU, changing the number of output
-rows can change how cuBLAS groups additions. Qwen temporarily pads the
+rows can change how cuBLAS groups additions. Reference mode temporarily pads the
 projection to its original width. FLA prefill similarly needs the original
 head count to choose its reduction. The extra heads cannot affect real
 heads and never enter the state pool.

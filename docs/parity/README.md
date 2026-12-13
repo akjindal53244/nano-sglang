@@ -204,6 +204,11 @@ of the score comparison.
 greedy answers right. The comparisons below are identical against Transformers
 and nanosgl. **All three text inputs fail exact parity.**
 
+We regenerated the Transformers and nanosgl traces at `2980bd2` and rescored
+the saved SGLang 1.0.0 generations against both. SGLang ran at `f00c93b`
+for greedy decoding and at `ac97ce5` and `004f4c4` for sampling. Each trace
+retains its original engine settings and revision.
+
 | Input | Generated IDs, nanosgl / SGLang | Same IDs | Exact log-probs | Median error | Max prefill error | Max decode error |
 |---|---:|---|---:|---:|---:|---:|
 | France | 33 / 33 | Yes | 16/111 | 0.0067 | 0.6247 | 0.1643 |
@@ -214,9 +219,16 @@ and nanosgl. **All three text inputs fail exact parity.**
 | Candy | 119 / 119 | No | Unverified | — | — | — |
 
 Errors are in nats. The KV explanation shares 59 prompt targets and 44
-generated targets before diverging. Across all three text prompts, 14,878 of
-15,578 predictions have the same top token. Nine agree on all five ordered
-tokens and scores. The mean KL lower bounds of 0.001412, 0.001138 and
+generated targets before diverging. At zero-based score 103, the engines
+see the same history but choose different tokens. Transformers and nanosgl
+favor “instead” over “during” by 0.125 nats. SGLang favors “during” by 0.250
+nats. Their margins add up to **0.375 nats**. Expand [the first different reply
+token](report.html#tokens?input=kv-cache&pair=sglang) to inspect both rankings.
+We exclude that row from target
+log-probability errors because the targets differ. Across the three text
+inputs there are 15,578 shared targets and 15,579 shared histories. Of those
+histories, 14,878 have the same top token and nine match on all five ordered
+tokens and scores. The mean KL lower bounds of 0.001412, 0.001246 and
 0.024981 all exceed the
 [earlier short-prompt diagnostic](https://github.com/akjindal53244/nano-sglang/blob/a59d2ea/tests/parity.py#L111-L124)
 of 0.001.

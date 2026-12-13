@@ -224,6 +224,7 @@ function renderOverview() {
     : libraries.map((library, index) => `${labels[library]} answered ${correct[index]}/${fixed} correctly.`).join(" ");
   const selected = rows.filter(row => row.positions);
   const total = sum(selected.map(row => row.positions));
+  const distributions = rows => sum(rows.map(row => row.distribution_positions ?? row.positions));
   const tally = field => sum(selected.map(row => row[field]));
   const maxError = Math.max(...selected.map(row => row.max));
   const identical = rows.filter(row => row.same_ids).length;
@@ -231,7 +232,7 @@ function renderOverview() {
     ? (sampled ? "Scored generated tokens only." : "Scored prompt targets and generated tokens.") +
       (rows.some(row => row.replayed) ? " When replies differ, nanosgl replays the Transformers tokens for scoring." : " All scores came from independent generations. No replay was needed.")
     : sampled ? "SGLang generated independent samples. There is no SGLang replay for comparing scores."
-      : "Scores cover identical text histories and targets only. SGLang does not expose the visual tensors.";
+      : "Log-probabilities cover shared text targets. Rankings also include the prediction where replies first differ. SGLang does not expose the visual tensors.";
   const setup = escapeHTML(getRun("nanosgl").environment?.gpu ?? "Unknown GPU");
   const fullRows = selected.filter(row => row.exact_vocab_rows !== undefined);
   const fullCoverage = fullRows.length ? `<p class="caption"><strong>Full vocabulary</strong> ·
@@ -262,12 +263,12 @@ function renderOverview() {
          <td data-label="Expected answer">${expected === null ? '<span class="muted">Open ended</span>' : escapeHTML(expected)}</td>
          <td data-label="Identical replies"><span class="status ${matches === group.length ? "yes" : "no"}">${icon(matches === group.length ? "check" : "split")}${matchesLabel}</span></td>
          ${positions ? `<td data-label="Exact log-probs"><a href="${scoresLink}">${ratio(sum(group.map(row => row.exact_logprobs)), positions)}</a></td>
-          <td data-label="Exact top 5">${ratio(sum(group.map(row => row.top5_exact)), positions)}</td>
+          <td data-label="Exact top 5">${ratio(sum(group.map(row => row.top5_exact)), distributions(group))}</td>
           <td data-label="Max |Δ| (nats)">${formatScore(Math.max(...group.map(row => row.max)))}</td>` :
           `<td class="muted" data-label="Score comparison">${sampled ? "No replay" : "Unverified"}</td><td>—</td><td>—</td>`}
          <td>${icon("arrow")}</td></tr>`;
      })}</tbody><tfoot><tr><th>Measured inputs</th><td></td><td data-label="Identical replies">${ratio(identical, rows.length)}</td>
-     ${total ? `<td data-label="Exact log-probs">${ratio(tally("exact_logprobs"), total)}</td><td data-label="Exact top 5">${ratio(tally("top5_exact"), total)}</td>
+     ${total ? `<td data-label="Exact log-probs">${ratio(tally("exact_logprobs"), total)}</td><td data-label="Exact top 5">${ratio(tally("top5_exact"), distributions(selected))}</td>
      <td data-label="Max |Δ| (nats)">${formatScore(maxError)}</td>` : "<td>—</td><td>—</td><td>—</td>"}<td></td></tr></tfoot></table></div>
      ${fullCoverage}
      <p class="caption">${coverage} Select an input to inspect the original messages and replies.</p>
@@ -281,7 +282,7 @@ function renderMetrics(rows) {
     prompt_ids_match: "Same reported prompt IDs", positions: "Targets", prefill: "Prefill", decode: "Decode",
     exact_logprobs: "Exact log-probs", mean: "Mean |Δ|", median: "Median |Δ|", max: "Max |Δ|",
     prefill_max: "Max prefill |Δ|", decode_max: "Max decode |Δ|", first_logprob_mismatch: "First score difference",
-    top1: "Same top 1", top5_exact: "Exact top 5", top5_shared: "Shared top 5 IDs",
+    distribution_positions: "Ranked predictions", top1: "Same top 1", top5_exact: "Exact top 5", top5_shared: "Shared top 5 IDs",
     top5_mean: "Mean top 5 |Δ|", top5_max: "Max top 5 |Δ|", flip_max: "Max flip margin",
     vocab_size: "Vocabulary width", exact_vocab_rows: "Exact vocabulary rows",
     full_kl_mean: "Mean full KL", full_kl_max: "Max full KL",
@@ -296,7 +297,7 @@ function renderMetrics(rows) {
     <div class="scroll"><table class="metrics"><thead><tr><th>Input</th>
     ${joinHTML(Object.values(fields), field => `<th>${field}</th>`)}</tr></thead>
     <tbody>${joinHTML(rows, row => `<tr><th><a href="${linkTo({page:"inputs", input:row.example_name, seed:row.seed})}">${titles[row.example_name]} ${row.seed ?? ""}</a></th>
-      ${joinHTML(Object.keys(fields), field => `<td>${format(row[field])}</td>`)}</tr>`)}</tbody></table></div>`;
+      ${joinHTML(Object.keys(fields), field => `<td>${format(field === "distribution_positions" ? row[field] ?? row.positions : row[field])}</td>`)}</tr>`)}</tbody></table></div>`;
 }
 
 function renderControls() {
@@ -396,7 +397,10 @@ function scoreCoverage(row) {
   if (row.replayed)
     return "nanosgl scored the generated Transformers tokens on a separate replay. Independent nanosgl samples are available under single-library scores.";
   if (row.shared_generated_prefix !== undefined && !row.same_ids)
-    return `Comparison stops after ${row.shared_generated_prefix} matching generated tokens. Select a single library to continue.`;
+    return `Targets end after ${row.shared_generated_prefix} matching generated tokens. ` +
+      (row.distribution_positions > row.positions
+        ? `Rank and KL metrics include the next prediction (score ${row.positions}). ` : "") +
+      "Select a single library to inspect the remaining tokens.";
   return "The first generated token is a prefill target. Cached decode starts at the second generated token.";
 }
 
@@ -415,6 +419,11 @@ function tokenText(id) {
   return escapeHTML(evidence.tokens[id].replaceAll(" ", "·").replaceAll("\n", "↵").replaceAll("\t", "⇥"));
 }
 
+function renderRanking(library, [candidates, values], id) {
+  return `<div>${engineLabel(library)}${joinHTML(candidates, (token, rank) =>
+    `<div class="candidate ${library} ${token === id ? "actual" : ""}" style="--probability:${100*Math.exp(values[rank])}%" title="ID ${token} · ${(100*Math.exp(values[rank])).toPrecision(4)}%"><code>${tokenText(token)}</code><span>${formatScore(values[rank])}</span></div>`)}</div>`;
+}
+
 function renderTokens() {
   const comparison = getComparison();
   const sources = {compare: comparison.replayed ? "Compare replay scores" : "Compare scores"};
@@ -424,6 +433,15 @@ function renderTokens() {
   return heading("Token explorer", "Target log-probabilities and ordered top-five predictions, in nats.") +
     `<div class="section-title token-controls">${renderControls()}${select("source", sources, "Score source")}</div>
     <p class="notice">${notice} <a href="${linkTo({page:"inputs"})}">Inspect replies ${icon("next")}</a></p>
+    ${!single && comparison.distribution_positions > comparison.positions ?
+      `<details class="panel">
+        <summary>Score ${comparison.positions} · First different reply token</summary>
+        <p>Both engines saw the same tokens up to this point. Each column highlights the token its engine chose. Because the targets differ, only the rankings and KL bound use this row.</p>
+        <div class="rankings">${joinHTML(pairs[view.pair], library => {
+          const trace = getRun(library);
+          return renderRanking(library, trace.top5[comparison.positions], trace.generated_ids[comparison.shared_generated_prefix]);
+        })}</div>
+      </details>` : ""}
     ${!single && !comparison.positions ? `<div class="panel detail"><h2>Single-library scores</h2><div class="row">${joinHTML(libraries,
       library => `<a href="${linkTo({source:library})}">${engineLabel(library)} ${icon("next")}</a>`)}</div></div>` :
       `<div class="panel explorer">
@@ -555,11 +573,8 @@ function bindExplorer() {
          <dl>${joinHTML(engines, (library, column) => `<div><dt>${engineLabel(library)} log p</dt><dd>${scores[column]}</dd></div>`)}
          ${single ? "" : `<div><dt>Absolute error</dt><dd>${error}</dd></div>`}</dl>
          <div class="section-title"><h3>Top five predictions</h3><span>Bar length shows probability</span></div>
-         <div class="rankings">${joinHTML(engines, (library, column) => {
-           const [candidates, values] = predictions[column];
-           return `<div>${engineLabel(library)}${joinHTML(candidates, (token, rank) =>
-             `<div class="candidate ${library} ${token === id ? "actual" : ""}" style="--probability:${100*Math.exp(values[rank])}%" title="ID ${token} · ${(100*Math.exp(values[rank])).toPrecision(4)}%"><code>${tokenText(token)}</code><span>${formatScore(values[rank])}</span></div>`)}</div>`;
-         })}</div>
+         <div class="rankings">${joinHTML(engines, (library, column) =>
+           renderRanking(library, predictions[column], id))}</div>
          <details><summary>Full precision and top-five IDs</summary>${renderJSON(Object.fromEntries(engines.map((library, column) =>
            [library, {target_id:id, logprob:scores[column], top_ids:predictions[column][0], logprobs:predictions[column][1]}])))}</details>`}
       <div class="pager"><button data-position="${position-1}" ${position === 0 ? "disabled" : ""}>← Previous token</button>
@@ -622,11 +637,12 @@ function renderMethod() {
   const serving = evidence.execution_mode === "serving";
   const environment = getRun("nanosgl").environment;
   const suffix = serving ? " --serving" : "";
-  const audit = evidence.comparisons.greedy.every(row => row.full_kl_max !== undefined) ? " --full-kl" : "";
+  const fullScores = ["greedy", "sampling"].every(mode =>
+    evidence.comparisons[mode].every(row => row.full_kl_max !== undefined));
   const budget = request.max_new_tokens === 8192 ? "" : " --max-new-tokens " + request.max_new_tokens;
-  const command = "python tests/parity.py --libraries transformers nanosgl sglang" + suffix + budget + audit;
+  const command = "python tests/parity.py --libraries transformers nanosgl sglang" + suffix + budget + (fullScores ? " --full-kl" : "");
   const commands = {
-    "Run both modes and build a timestamped report": "python tests/run_parity.py --models Qwen/Qwen3.8-27B" + suffix + budget + (audit || " --no-full-kl") + " --seeds " + seeds.join(" "),
+    "Run both modes and build a timestamped report": "python tests/run_parity.py --models Qwen/Qwen3.8-27B" + suffix + budget + (fullScores ? "" : " --no-full-kl") + " --seeds " + seeds.join(" "),
     "Collect greedy generations": command,
     "Collect independent samples": command + " --temperature 1 --seeds " + seeds.join(" "),
     "Rebuild both comparisons and the standalone HTML from saved runs":
@@ -638,11 +654,13 @@ function renderMethod() {
     <h2>Run configuration</h2><dl>${joinHTML(Object.entries({
       "nanosgl mode": serving ? "Serving" : "BF16 reference",
       Checkpoint: request.model, Revision: request.revision, Weights: "BF16",
-      ...environment ? {GPU: environment.gpu, CUDA: environment.cuda, PyTorch: environment.packages.torch, Commit: environment.commit?.slice(0, 10)} : {},
+      ...environment ? {GPU: environment.gpu, CUDA: environment.cuda, PyTorch: environment.packages.torch, Commit: environment.commit?.replace(/^([a-f0-9]{10})[a-f0-9]+/, "$1")} : {},
       Transformers: getRun("transformers").version, SGLang: getRun("sglang").version,
       "Reasoning effort": request.thinking_config.reasoning_effort, "Max new tokens": count(request.max_new_tokens),
       "EOS termination": "Enabled", Seeds: seeds.join(", ")
     }), ([key, value]) => `<div><dt>${key}</dt><dd>${escapeHTML(value)}</dd></div>`)}</dl>
+    <details><summary>Trace environments</summary>${renderJSON(Object.fromEntries(
+      Object.entries(evidence.runs).map(([, run]) => [run.environment?.commit ?? "unknown", run.environment])))}</details>
     <h3>Sampling parameters</h3>${renderJSON(sampled.sampling)}
     <details><summary>SGLang engine settings</summary>${renderJSON(getRun("sglang").server_args)}</details>
     <button id="raw">Export all traces</button></aside>
@@ -653,7 +671,7 @@ function renderMethod() {
     <h3>Identical replies and correct answers</h3>
     <p>Identical replies require every generated ID to match, including reasoning and EOS. Accuracy checks only the answer after <code>&lt;/think&gt;</code>, trimming outer whitespace. Every input except the KV cache explanation has a fixed answer. The reasoning count excludes the closing marker.</p>
     <h3>Which scores can be compared?</h3>
-    <p>Greedy runs compare targets on identical histories. A prompt of P tokens produces P prefill predictions, ending at the first reply token. A reply of R tokens adds R − 1 cached predictions. Each score uses the raw target log-probability in nats. The runner computes log-softmax in FP32 before sampling filters for Transformers and nanosgl. SGLang supplies its native scores.</p>
+    <p>Greedy runs compare targets on identical histories. A prompt of P tokens produces P prefill predictions, ending at the first reply token. A reply of R tokens adds R − 1 cached predictions. Each score uses the raw target log-probability in nats. The runner computes log-softmax in FP32 before sampling filters for Transformers and nanosgl. SGLang supplies its native scores. At the first different greedy text token the history is still the same. That row counts toward the rankings and KL bound only.</p>
     <p>At temperature 1, each library draws independently. The same seed can yield different samples. At either temperature, when outputs differ, nanosgl separately scores the Transformers continuation. That replay measures score agreement and never replaces an answer. SGLang does not replay. A small sample cannot establish distributional equivalence.</p>
     <h3>Exact equality and uncertainty</h3>
     <p>Exact counts compare the saved values with no tolerance. Top one compares the first-ranked ID. Exact top five requires all five ordered IDs and scores. The exported KL lower bound uses shared predictions and bounds the missing probability mass. The flip margin measures how strongly two rankings favor different top choices. Full vocabulary logits were not saved.</p>
@@ -663,7 +681,7 @@ function renderMethod() {
     ${joinHTML(Object.entries(commands), ([name, command]) =>
       `<h3>${name}</h3><div class="command"><button aria-label="Copy command">${icon("copy")}</button><pre>${command}</pre></div>`)}
     <h3>Input sources</h3>
-    <p>Lewis Carroll · <a href="https://huggingface.co/datasets/rwcitek/gutenberg">Alice’s Adventures in Wonderland</a>. Border collie · <a href="https://huggingface.co/datasets/linoyts/repo-to-space-example-videos">linoyts</a>. Mallard · Jon Sullivan. Candy · <a href="https://huggingface.co/datasets/huggingface/documentation-images/blob/main/p-blog/candy.JPG">Hugging Face documentation images</a>.</p>
+    <p>Lewis Carroll · <a href="https://huggingface.co/datasets/rwcitek/gutenberg">Alice’s Adventures in Wonderland</a>. Border collie · <a href="https://huggingface.co/datasets/linoyts/repo-to-space-example-videos">linoyts</a>. Mallard · Jon Sullivan. Candy · <a href="https://huggingface.co/datasets/huggingface/documentation-images/blob/e1ea84a888f97c3a54652fc13f81f8802bf63077/p-blog/candy.JPG">Hugging Face documentation images</a> · <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>.</p>
     </article></section>`;
 }
 

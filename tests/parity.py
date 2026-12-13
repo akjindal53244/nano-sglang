@@ -1,9 +1,10 @@
-"""Compare Qwen3.8-27B with xhigh thinking on six fixed conversations.
+"""Compare Qwen3.8-27B or Inkling-2-Mini with xhigh thinking on six fixed conversations.
 
 The default run compares greedy Transformers and nanosgl replies in .parity/qwen38.
 Use --temperature 1 for one draw per seed. See tests/README.md for report files.
 
 python tests/parity.py
+python tests/parity.py --model inkling-2-mini
 python tests/parity.py example list
 python tests/parity.py example candy --libraries transformers
 python tests/parity.py example candy --libraries nanosgl --reuse transformers
@@ -19,9 +20,15 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tests.replay.inputs import EXAMPLES, MODEL, prepare_generation_request, thinking_config
+from tests.replay.inputs import (
+    EXAMPLES,
+    INKLING_MODEL,
+    MODEL,
+    prepare_generation_request,
+    thinking_config,
+)
 from tests.replay.runner import run_nanosgl, run_transformers
-from tests.replay.scores import write_parity_report, write_reasoning_report
+from tests.replay.scores import compare_full_vocabulary, write_parity_report, write_reasoning_report
 from tests.replay.sglang import run_sglang, write_sglang_report
 
 LIBRARIES = ("transformers", "nanosgl", "sglang")
@@ -33,6 +40,7 @@ def parse_arguments(argv):
     )
     parser.add_argument("command", nargs="?", choices=["example"])
     parser.add_argument("example_name", nargs="?", choices=["list", *EXAMPLES])
+    parser.add_argument("--model", choices=("qwen3.8-27b", "inkling-2-mini"), default="qwen3.8-27b")
     parser.add_argument("--libraries", nargs="+", choices=LIBRARIES, default=LIBRARIES[:2])
     parser.add_argument(
         "--reuse",
@@ -48,8 +56,13 @@ def parse_arguments(argv):
         default=8192,
         help="Token budget per reply, including reasoning. Defaults to %(default)s.",
     )
-    parser.add_argument("--output-dir", type=Path, default=Path(".parity/qwen38"))
+    parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args(argv)
+    args.model = INKLING_MODEL if args.model == "inkling-2-mini" else MODEL
+    if args.output_dir is None:
+        args.output_dir = Path(
+            ".parity/inkling" if args.model == INKLING_MODEL else ".parity/qwen38"
+        )
     if args.command and not args.example_name:
         parser.error("Choose an example or list")
     if len(set(args.seeds)) != len(args.seeds):
@@ -71,7 +84,7 @@ def prepare_runs(args):
     # Named references are required. Bare --reuse takes any existing results.
     reuse = args.libraries if args.reuse == [] else args.reuse or ()
     for seed, example_name in product(args.seeds, args.example_names):
-        request = prepare_generation_request(example_name, args.max_new_tokens, seed)
+        request = prepare_generation_request(example_name, args.max_new_tokens, seed, args.model)
         run_label = "greedy" if seed is None else f"sample-{seed}"
         output_paths = {}
         for library in args.libraries:
@@ -124,9 +137,11 @@ def run_models(args):
         for request, output_paths in runs:
             output_path = output_paths["nanosgl"]
             saved_reply = saved_results.get(output_path)
-            # Only sampling may need an extra pass to score the reference tokens.
+            # Compare a divergent reply on the reference history in a separate pass.
             reference_token_ids = None
-            if request["seed"] is not None and "transformers" in output_paths:
+            if "transformers" in output_paths and (
+                request["seed"] is not None or args.model == INKLING_MODEL
+            ):
                 path = output_paths["transformers"]
                 reference = saved_results.get(path) or json.loads(path.read_text())
                 reference_token_ids = reference["generated_ids"]
@@ -141,6 +156,9 @@ def run_models(args):
             run_nanosgl(nanosgl_runs)
 
     if "sglang" in args.libraries:
+        for _, paths in runs:
+            if "transformers" in paths and paths["transformers"] not in saved_results:
+                saved_results[paths["transformers"]] = json.loads(paths["transformers"].read_text())
         for seed in args.seeds:
             runs_for_seed = [
                 (request, output_paths["sglang"])
@@ -160,6 +178,25 @@ def write_reports(args, result_paths):
         {library: json.loads(path.read_text()) for library, path in output_paths.items()}
         for output_paths in result_paths
     ]
+    if args.model == INKLING_MODEL and {"transformers", "nanosgl"} <= args.libraries:
+        for run, paths in zip(results, result_paths, strict=True):
+            reference, result = run["transformers"], run["nanosgl"]
+            if reference["prompt_ids"] != result["prompt_ids"]:
+                continue
+            replay = reference["generated_ids"] != result["generated_ids"]
+            trace = result["replay"] if replay else result
+            if trace["generated_ids"] != reference["generated_ids"]:
+                raise ValueError("Full-vocabulary KL needs identical histories")
+            trace.update(
+                compare_full_vocabulary(
+                    paths["transformers"].with_suffix(".f32"),
+                    paths["nanosgl"].with_suffix(".replay.f32" if replay else ".f32"),
+                    len(reference["logprobs"]),
+                )
+            )
+            paths["nanosgl"].write_text(
+                json.dumps(result, allow_nan=False, separators=(",", ":")) + "\n"
+            )
     if args.temperature:
         write_reasoning_report(results, output_dir)
     if "sglang" in args.libraries and len(args.libraries) > 1:
@@ -177,7 +214,7 @@ def main(argv=None):
         return 0
 
     print(
-        f"{MODEL} · {thinking_config['reasoning_effort']} · temperature {args.temperature} · "
+        f"{args.model} · {thinking_config['reasoning_effort']} · temperature {args.temperature} · "
         f"{args.output_dir.resolve()}",
         flush=True,
     )

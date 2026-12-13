@@ -10,6 +10,7 @@ from nanosgl.media import MediaPrompt
 
 from tests import smoke
 from tests.replay import runner, scores
+from tests.replay.inputs import prepare_generation_request
 
 TOKEN_IDS = [1, 2, 3, 4, 5]
 LOGPROBS = [-1, -2, -3, -4, -5]
@@ -188,7 +189,7 @@ def test_nanosgl_scores_each_prediction_once(chunks, visual, mode):
     scheduler = SimpleNamespace(engine=SimpleNamespace(model=model))
     tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda _: 248069)
     llm = SimpleNamespace(generate=generate, scheduler=scheduler, tokenizer=tokenizer)
-    request = {"seed": None, "sampling": {"temperature": 0}, "max_new_tokens": 3}
+    request = prepare_generation_request("france", 3, None)
     result = runner.generate_with_nanosgl(
         llm, prompt, request, replay_ids=targets if mode == "replay" else None
     )

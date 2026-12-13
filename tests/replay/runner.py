@@ -1,14 +1,24 @@
-"""Collect raw Qwen scores with the same request and independent generation in each library."""
+"""Collect raw token scores with the same request and independent generation in each library."""
 
 import json
+import os
+from contextlib import nullcontext
 from unittest.mock import patch
 
-from .inputs import MODEL, REVISION, prepare_input_messages
+from .inputs import INKLING_MODEL, render_messages
 from .scores import SCORING_BATCH_SIZE, record_token_scores, score_prompt_tokens
 
 
-def decode_final_answer(tokenizer, token_ids):
+def decode_final_answer(tokenizer, token_ids, model=None):
     """Separate the answer from the reasoning. Keep every token for parity."""
+    if model == INKLING_MODEL:
+        # Inkling emits separate thinking and text messages. Preserve the
+        # generated control IDs for comparison, but show only the text reply.
+        reply = tokenizer.decode(token_ids, skip_special_tokens=False)
+        return " ".join(
+            part.partition("<|end_message|>")[0].strip()
+            for part in reply.split("<|content_text|>")[1:]
+        )
     end_thinking_id = tokenizer.convert_tokens_to_ids("</think>")
     if end_thinking_id not in token_ids:
         return ""
@@ -17,13 +27,13 @@ def decode_final_answer(tokenizer, token_ids):
     ).strip()
 
 
-def generate_with_transformers(model, processor, request):
+def generate_with_transformers(model, processor, request, raw_logits=None):
     """Use generate's public outputs. The first hidden state tuple covers the whole prompt."""
     import torch
 
     seed = request["seed"]
     inputs = processor.apply_chat_template(
-        prepare_input_messages(request["example_name"]),
+        render_messages(request),
         **request["thinking_config"],
         tokenize=True,
         add_generation_prompt=True,
@@ -38,42 +48,79 @@ def generate_with_transformers(model, processor, request):
         # Transformers does not implement presence_penalty. Zero is a no-op.
         generation_options = dict(request["sampling"], do_sample=True)
         del generation_options["presence_penalty"]
-    generation = model.generate(
-        **inputs,
-        **generation_options,
-        max_new_tokens=request["max_new_tokens"],
-        return_dict_in_generate=True,
-        output_logits=True,
-        output_hidden_states=seed is None,
-    )
+    inkling = request["model"] == INKLING_MODEL
+    prompt_states = []
+
+    def observe_prefill(_module, _inputs, output):
+        # Read only the final decoder states. Asking generate to retain all
+        # 48 visits on a 10K prompt can exhaust a 96 GB GPU.
+        if not prompt_states:
+            prompt_states.append(output.last_hidden_state[0])
+
+    with (
+        model.model.language_model.register_forward_hook(observe_prefill)
+        if inkling and seed is None
+        else nullcontext()
+    ):
+        generation = model.generate(
+            **inputs,
+            **generation_options,
+            max_new_tokens=request["max_new_tokens"],
+            return_dict_in_generate=True,
+            output_logits=True,
+            output_hidden_states=seed is None and not inkling,
+        )
     generated_tokens = generation.sequences[0, len(prompt_ids) :]
-    target_logprobs, top_five = [], []
+    hidden = None
     if seed is None:
-        # Index by generation step, layer and batch to get [prompt_length, hidden].
-        # The last prompt row predicts the first reply token, already in logits[0].
-        prompt_hidden = generation.hidden_states[0][-1][0]
-        score_prompt_tokens(
-            model.lm_head, prompt_hidden[:-1], prompt_ids[1:], target_logprobs, top_five
-        )
-    for start in range(0, len(generated_tokens), SCORING_BATCH_SIZE):
-        # Join one [1, vocab] row per step into [steps, vocab] in token order.
-        steps = slice(start, start + SCORING_BATCH_SIZE)
-        record_token_scores(
-            torch.cat(generation.logits[steps]),
-            generated_tokens[steps],
-            target_logprobs,
-            top_five,
-        )
+        hidden = prompt_states[0] if inkling else generation.hidden_states[0][-1][0]
+    scores = score_generation(
+        model.lm_head,
+        prompt_ids,
+        hidden,
+        generated_tokens,
+        generation.logits,
+        raw_logits,
+        model.logit_softcap if inkling else None,
+    )
     generated_ids = generated_tokens.tolist()
-    stopped_at_eos = generated_ids[-1] in model.generation_config.eos_token_id
+    eos = model.generation_config.eos_token_id
+    stopped_at_eos = generated_ids[-1] in (eos if isinstance(eos, list) else [eos])
     return {
         "prompt_ids": prompt_ids.tolist(),
         "generated_ids": generated_ids,
-        "answer": decode_final_answer(processor.tokenizer, generated_ids),
+        "answer": decode_final_answer(processor.tokenizer, generated_ids, request["model"]),
         "stop_reason": "eos" if stopped_at_eos else "length",
-        "logprobs": target_logprobs,
-        "top5": top_five,
+        **scores,
     }
+
+
+def score_generation(
+    lm_head, prompt_ids, hidden, generated_tokens, logits_by_step, raw_logits, softcap
+):
+    """Project the prompt in tiles, followed by each original next-token prediction."""
+    import torch
+
+    target_logprobs, top_five = [], []
+
+    def record(logits, targets):
+        record_token_scores(logits, targets, target_logprobs, top_five)
+        if raw_logits is not None:
+            logits.float().cpu().numpy().tofile(raw_logits)
+
+    if hidden is not None:
+        # Hidden row i predicts input i+1. The last prompt row already
+        # appears as the first generation step, so never count it twice.
+        for start in range(0, len(prompt_ids) - 1, SCORING_BATCH_SIZE):
+            stop = min(start + SCORING_BATCH_SIZE, len(prompt_ids) - 1)
+            logits = lm_head(hidden[start:stop])
+            if softcap is not None:
+                logits = softcap(logits.float())
+            record(logits, prompt_ids[start + 1 : stop + 1])
+    for start in range(0, len(generated_tokens), SCORING_BATCH_SIZE):
+        steps = slice(start, start + SCORING_BATCH_SIZE)
+        record(torch.cat(logits_by_step[steps]), generated_tokens[steps])
+    return {"logprobs": target_logprobs, "top5": top_five}
 
 
 def save_generation_result(output_path, result):
@@ -91,20 +138,28 @@ def run_transformers(pending_runs):
     import transformers
     from transformers import AutoModelForMultimodalLM, AutoProcessor
 
-    processor = AutoProcessor.from_pretrained(MODEL, revision=REVISION)
-    model = AutoModelForMultimodalLM.from_pretrained(MODEL, revision=REVISION, device_map="auto")
-    if model.dtype != torch.bfloat16:
-        raise ValueError("Expected the official BF16 checkpoint")
+    first = pending_runs[0][0]
+    inkling = first["model"] == INKLING_MODEL
+    checkpoint = os.getenv("NANOSGL_INKLING_PATH") if inkling else None
+    source = checkpoint or first["model"]
+    processor = AutoProcessor.from_pretrained(source, revision=first["revision"])
+    model = AutoModelForMultimodalLM.from_pretrained(
+        source, revision=first["revision"], device_map="auto"
+    )
+    if model.lm_head.weight.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 output projection")
     with torch.inference_mode():
         for request, output_path in pending_runs:
             print(f"Running {output_path.stem} · {request['example_name']}", flush=True)
-            result = generate_with_transformers(model, processor, request)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            with output_path.with_suffix(".f32").open("wb") if inkling else nullcontext() as raw:
+                result = generate_with_transformers(model, processor, request, raw)
             save_generation_result(
                 output_path, dict(result, request=request, version=transformers.__version__)
             )
 
 
-def generate_with_nanosgl(llm, prompt, request, *, replay_ids=None):
+def generate_with_nanosgl(llm, prompt, request, output_path=None, *, replay_ids=None):
     """Observe normal sampling, or replay the Transformers reply in a separate pass."""
     import torch
     from nanosgl import engine
@@ -123,6 +178,12 @@ def generate_with_nanosgl(llm, prompt, request, *, replay_ids=None):
             **{key: sampling[key] for key in ("temperature", "top_k", "top_p") if key in sampling},
         )
 
+    if request["model"] == INKLING_MODEL:
+        suffix = ".f32" if replay_ids is None else ".replay.f32"
+        with output_path.with_suffix(suffix).open("wb") as raw:
+            return generate_with_inkling(
+                llm.inkling, prompt, request, sampling_params, raw, replay_ids
+            )
     model = llm.scheduler.engine.model
     sample = engine.sample
     prompt_ids = prompt.input_ids if isinstance(prompt, MediaPrompt) else prompt
@@ -197,27 +258,89 @@ def generate_with_nanosgl(llm, prompt, request, *, replay_ids=None):
     return result
 
 
+def generate_with_inkling(model, prompt, request, params, raw_logits, replay_ids):
+    """Observe the norm output during prefill and the actual sampler input at every step."""
+    import torch
+    from nanosgl import inkling
+
+    logits_by_step, prompt_states, generated = [], [], []
+    sample_token = inkling.sample_token
+
+    def observe_prefill(_module, _inputs, hidden):
+        if not prompt_states:
+            prompt_states.append(hidden[0].to(model.lm_head.weight.dtype))
+
+    def observe_prediction(logits, params):
+        logits_by_step.append(logits)
+        if replay_ids is None:
+            token = sample_token(logits, params)
+        else:
+            token = torch.tensor([replay_ids[len(generated)]], device=logits.device)
+        generated.append(token)
+        return token
+
+    with (
+        model.model.language_model.norm.register_forward_hook(observe_prefill)
+        if request["seed"] is None
+        else nullcontext(),
+        patch.object(inkling, "sample_token", observe_prediction),
+    ):
+        delivered = model.generate(prompt, params)
+
+    tokens = torch.cat(generated)
+    prompt_ids = prompt["input_ids"][0].to(tokens.device)
+    hidden = prompt_states[0] if prompt_states else None
+    scores = score_generation(
+        model.lm_head, prompt_ids, hidden, tokens, logits_by_step, raw_logits, model.logit_softcap
+    )
+    generated_ids = tokens.tolist()
+    if replay_ids is not None:
+        if delivered != replay_ids:
+            raise ValueError("Incomplete Inkling replay")
+        return dict(scores, generated_ids=generated_ids)
+    stopped = generated_ids[-1] == model.config.eos_token_id
+    if delivered != (generated_ids[:-1] if stopped else generated_ids):
+        raise ValueError("Scored tokens differ from the delivered reply")
+    return dict(
+        scores,
+        request=request,
+        prompt_ids=prompt_ids.tolist(),
+        generated_ids=generated_ids,
+        answer=decode_final_answer(model.tokenizer, generated_ids, request["model"]),
+        stop_reason="eos" if stopped else "length",
+    )
+
+
 def run_nanosgl(pending_runs):
     import torch
     from huggingface_hub import snapshot_download
     from nanosgl.llm import LLM
     from nanosgl.media import MediaPrompt
 
-    checkpoint = snapshot_download(
-        MODEL, revision=REVISION, allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.txt"]
+    first = pending_runs[0][0]
+    inkling = first["model"] == INKLING_MODEL
+    checkpoint = os.getenv("NANOSGL_INKLING_PATH") if inkling else None
+    checkpoint = checkpoint or snapshot_download(
+        first["model"],
+        revision=first["revision"],
+        allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.txt", "tiktoken/*"],
+        ignore_patterns="mtp.safetensors",
     )
     with torch.inference_mode(), LLM(checkpoint) as llm:
+        encoder = llm.inkling if inkling else llm.encoder
         for request, output_path, saved_reply, reference_token_ids in pending_runs:
             print(f"Running {output_path.stem} · {request['example_name']}", flush=True)
-            input_messages = prepare_input_messages(request["example_name"])
-            prompt = llm.encoder.encode(input_messages, **request["thinking_config"])
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            prompt = encoder.encode(render_messages(request), **request["thinking_config"])
             if saved_reply is not None:
                 prompt_ids = prompt.input_ids if isinstance(prompt, MediaPrompt) else prompt
+                if inkling:
+                    prompt_ids = prompt["input_ids"][0].tolist()
                 if prompt_ids != saved_reply["prompt_ids"]:
                     raise ValueError(f"Prompt changed since {output_path}. Rerun without --reuse.")
-            result = saved_reply or generate_with_nanosgl(llm, prompt, request)
+            result = saved_reply or generate_with_nanosgl(llm, prompt, request, output_path)
             if reference_token_ids and reference_token_ids != result["generated_ids"]:
                 result["replay"] = generate_with_nanosgl(
-                    llm, prompt, request, replay_ids=reference_token_ids
+                    llm, prompt, request, output_path, replay_ids=reference_token_ids
                 )
             save_generation_result(output_path, result)

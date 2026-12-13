@@ -1,4 +1,4 @@
-"""Exercise the same repeated decoder with tiny CPU weights and the real checkpoint."""
+"""Test the repeated decoder on CPU. tests/parity.py covers the official checkpoint."""
 
 from copy import deepcopy
 from types import SimpleNamespace
@@ -129,77 +129,55 @@ def test_fresh_request_discards_all_previous_passes(tiny_inkling):
         inkling.encode([{"role": "user", "content": [{"type": "video"}]}])
 
 
-@pytest.mark.parametrize(
-    "chat_options", [{}, {"reasoning_effort": "none"}], ids=["default", "none"]
-)
-@torch.inference_mode()
-def test_official_checkpoint(monkeypatch, chat_options):
-    """Opt-in GPU comparison of every generated logit, up to and including EOS."""
-    import gc
-    import os
-
-    path = os.getenv("NANOSGL_INKLING_PATH")
-    if not path:
-        pytest.skip("Set NANOSGL_INKLING_PATH to the official Inkling-2-Mini checkpoint")
-    from nanosgl import inkling
-    from transformers import AutoProcessor, Inkling2LoopForConditionalGeneration
-
-    from tests.replay.inputs import prepare_input_messages
-
-    examples = ("france", "mallard", "kv-cache", "candy", "financial-report")
-    params = SamplingParams(max_tokens=1024)
-    processor = AutoProcessor.from_pretrained(path)
-    reference = Inkling2LoopForConditionalGeneration.from_pretrained(
-        path, dtype=torch.bfloat16, device_map="auto"
-    )
-    # Run stock generate first. Save raw scores on CPU so only one model
-    # needs to fit in GPU memory and the two loads are independent.
-    expected = {}
-    for name in examples:
-        inputs = processor.apply_chat_template(
-            prepare_input_messages(name),
-            **chat_options,
-            add_generation_prompt=True,
-            tokenize=True,
-            return_dict=True,
-            return_tensors="pt",
-        ).to(reference.device)
+@pytest.mark.parametrize("top_k,top_p", [(0, 1.0), (3, 0.6), (20, 0.95)])
+def test_seeded_sampling_matches_stock_transformers(tiny_inkling, top_k, top_p):
+    reference, inkling = tiny_inkling
+    prompt = [1, 2, 3]
+    params = SamplingParams(max_tokens=5, temperature=1, top_k=top_k, top_p=top_p, ignore_eos=True)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
         output = reference.generate(
-            **inputs,
-            do_sample=False,
-            max_new_tokens=params.max_tokens,
-            return_dict_in_generate=True,
-            output_logits=True,
+            torch.tensor([prompt]),
+            do_sample=True,
+            top_k=top_k,
+            top_p=top_p,
+            max_new_tokens=5,
+            eos_token_id=None,
         )
-        prompt_length = inputs.input_ids.shape[1]
-        reply = output.sequences[0, prompt_length:].tolist()
-        print(f"Transformers {name}  {prompt_length} prompt tokens, {len(reply)} generated")
-        assert reply[-1] == reference.config.eos_token_id, f"{name} reached the token limit"
-        expected[name] = (inputs.input_ids.cpu(), reply, torch.cat(output.logits).cpu())
-        del inputs, output
-    del reference
-    gc.collect()
-    torch.cuda.empty_cache()
+        torch.manual_seed(42)
+        assert inkling.generate(prompt, params) == output[0, len(prompt) :].tolist()
 
-    # Observe the raw logits at nanosgl's sampler, including the EOS row
-    # that the public API strips from its reply.
-    sample = inkling.sample
 
-    def record_logits(logits, sampling):
-        rows.append(logits.cpu())
-        return sample(logits, sampling)
+@pytest.mark.parametrize("seed", [None, 123])
+@torch.inference_mode()
+def test_inkling_trace_covers_each_vocabulary_row_once(tiny_inkling, tmp_path, seed, monkeypatch):
+    """Tiny CPU run through the same observers used on the real checkpoint."""
+    from unittest.mock import Mock
 
-    monkeypatch.setattr(inkling, "sample", record_logits)
-    with LLM(path) as llm:
-        for name, (prompt, tokens, logits) in expected.items():
-            rows = []
-            messages = prepare_input_messages(name)
-            encoded = llm.inkling.encode(messages, **chat_options)
-            assert torch.equal(encoded["input_ids"], prompt)
-            (result,) = llm.chat([messages], params, **chat_options)
-            actual = torch.cat(rows)
-            assert result["token_ids"] == tokens[:-1]
-            assert actual.argmax(-1).tolist() == tokens
-            assert torch.isfinite(actual).all()
-            torch.testing.assert_close(actual, logits, rtol=0, atol=0)
-            print(f"nanosgl {name}  {len(rows)} generated, all logits identical through EOS")
+    from transformers import BatchEncoding
+
+    from tests.replay.inputs import INKLING_MODEL, prepare_generation_request
+    from tests.replay.runner import generate_with_nanosgl, generate_with_transformers
+    from tests.replay.scores import compare_full_vocabulary
+
+    reference, inkling = tiny_inkling
+    request = prepare_generation_request("france", 5, seed, INKLING_MODEL)
+    prompt = BatchEncoding({"input_ids": torch.tensor([[1, 2, 3, 4]])})
+    processor = Mock()
+    processor.apply_chat_template.return_value = prompt
+    processor.tokenizer.decode.return_value = ""
+    monkeypatch.setattr(inkling, "tokenizer", processor.tokenizer)
+    with (tmp_path / "transformers.f32").open("wb") as raw:
+        expected = generate_with_transformers(reference, processor, request, raw)
+    actual = generate_with_nanosgl(
+        SimpleNamespace(inkling=inkling), prompt, request, tmp_path / "nanosgl.json"
+    )
+    positions = len(expected["generated_ids"]) + (3 if seed is None else 0)
+    assert len(expected["logprobs"]) == positions
+    for name in ("prompt_ids", "generated_ids", "logprobs", "top5", "stop_reason"):
+        assert actual[name] == expected[name]
+    comparison = compare_full_vocabulary(
+        tmp_path / "transformers.f32", tmp_path / "nanosgl.f32", positions, 67
+    )
+    assert comparison["exact_logits"] == positions * 67
+    assert comparison["full_kl"] == [0] * positions

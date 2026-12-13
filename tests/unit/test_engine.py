@@ -306,8 +306,7 @@ def test_decode_batches_pad_to_the_next_captured_size():
 
 def make_sampling_args(*params, vocab_size):
     """The BatchSamplingArgs of a decode batch whose requests have these SamplingParams."""
-    requests = [SimpleNamespace(sampling_params=request_params) for request_params in params]
-    return prepare_sampling_args(Batch(requests, "decode"), torch.device("cpu"), vocab_size)
+    return prepare_sampling_args(list(params), torch.device("cpu"), vocab_size)
 
 
 def test_mixed_sampling_keeps_greedy_tied_maxima_deterministic(monkeypatch):

@@ -59,9 +59,10 @@ def make_device_tensor(data: list, dtype: torch.dtype, device: torch.device) -> 
     return torch.tensor(data, dtype=dtype, pin_memory=True).to(device, non_blocking=True)
 
 
-def prepare_sampling_args(batch: Batch, device: torch.device, vocab_size: int) -> BatchSamplingArgs:
+def prepare_sampling_args(
+    sampling_params: list[SamplingParams], device: torch.device, vocab_size: int
+) -> BatchSamplingArgs:
     """Collect the batch's sampling settings as tensors, leaving out filters nobody uses."""
-    sampling_params = [request.sampling_params for request in batch.requests]
     greedy_flags = [param.is_greedy for param in sampling_params]
     if all(greedy_flags):
         return BatchSamplingArgs(temperatures=None)
@@ -427,7 +428,7 @@ class Engine:
         if self.state_pool is not None:
             batch.bind_recurrent_state(self.state_pool)
         sampling_args = prepare_sampling_args(
-            batch, self.device, self.config.model_config.vocab_size
+            [sampling_params] * batch.size, self.device, self.config.model_config.vocab_size
         )
         torch.cuda.synchronize(self.device)
         allocated_before = torch.cuda.memory_allocated(self.device)

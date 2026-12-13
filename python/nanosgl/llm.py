@@ -1,6 +1,8 @@
-"""Offline inference: submit every prompt, step the scheduler until idle, collect tokens."""
+"""Offline text and visual inference with a shared chat and sampling API."""
 
 from __future__ import annotations
+
+from importlib.util import find_spec
 
 import torch
 from nanosgl.config import Config
@@ -8,6 +10,7 @@ from nanosgl.core import SamplingParams
 from nanosgl.media import MediaPrompt, PromptEncoder
 from nanosgl.scheduler import Scheduler
 from nanosgl.utils import resolve_model_path
+from transformers import PretrainedConfig
 
 
 class LLM:
@@ -16,8 +19,25 @@ class LLM:
     Use it as a context manager, or call shutdown(), to release the GPU memory.
     """
 
+    inkling = None
+
     def __init__(self, model_path: str, dtype: torch.dtype = torch.bfloat16, **kwargs):
         """Load the tokenizer and the engine. Other keyword arguments are Config fields."""
+        # Check dependencies before downloading weights. The Transformers release
+        # used by SGLang can read Inkling's JSON but cannot build its AutoConfig.
+        config, _ = PretrainedConfig.get_config_dict(model_path)
+        if config.get("model_type") == "inkling2_loop":
+            if kwargs or dtype != torch.bfloat16:
+                raise ValueError("Inkling supports single-GPU BF16 without scheduler options")
+            if find_spec("transformers.models.inkling2_loop") is None:
+                raise ImportError("Install nanosgl[inkling] for Inkling-2-Mini")
+            from nanosgl.inkling import Inkling
+
+            self.scheduler = None
+            self.inkling = Inkling.from_pretrained(model_path)
+            self.tokenizer = self.inkling.tokenizer
+            return
+
         model_path = resolve_model_path(model_path)
         self.encoder = PromptEncoder(model_path)
         self.tokenizer = self.encoder.tokenizer
@@ -30,11 +50,10 @@ class LLM:
         **template_options,
     ) -> list[dict]:
         """Render chats with optional image and video blocks, then generate in a batch."""
-        if self.scheduler is None:
+        if self.scheduler is None and self.inkling is None:
             raise RuntimeError("LLM is closed")
-        prepared_prompts = [
-            self.encoder.encode(conversation, **template_options) for conversation in conversations
-        ]
+        encoder = self.inkling or self.encoder
+        prepared_prompts = [encoder.encode(chat, **template_options) for chat in conversations]
         return self._generate_batch(prepared_prompts, sampling_params)
 
     def generate(
@@ -47,13 +66,15 @@ class LLM:
         A string is a raw prompt. Pass chat-template token IDs for a chat. One
         SamplingParams serves every prompt; a list gives each prompt its own.
         """
-        if self.scheduler is None:
+        if self.scheduler is None and self.inkling is None:
             raise RuntimeError("LLM is closed")
         # chat() already validated the processor output. Here the caller
         # can also supply a MediaPrompt built or modified by hand.
         prepared_prompts = []
         for prompt in prompts:
             if isinstance(prompt, MediaPrompt):
+                if self.inkling is not None:
+                    raise ValueError("Use chat() for Inkling image inputs")
                 prompt.validate(self.scheduler.config.hf_config)
             elif isinstance(prompt, str):
                 prompt = self.tokenizer.encode(prompt)
@@ -64,14 +85,27 @@ class LLM:
 
     def _generate_batch(self, prepared_prompts, sampling_params):
         """Submit only after every prompt has been prepared successfully."""
-        if not self.scheduler.idle:  # An interrupted call left requests numbered like ours.
-            raise RuntimeError("An earlier generate() did not finish; create a new LLM")
         if isinstance(sampling_params, SamplingParams):
             sampling_params = [sampling_params] * len(prepared_prompts)
         if len(sampling_params) != len(prepared_prompts) or not all(
             isinstance(params, SamplingParams) for params in sampling_params
         ):
             raise ValueError("Provide exactly one SamplingParams per prompt")
+        if self.inkling is not None:
+            token_lists = [
+                self.inkling.generate(prompt, params)
+                for prompt, params in zip(prepared_prompts, sampling_params)
+            ]
+        else:
+            token_lists = self._run_scheduler(prepared_prompts, sampling_params)
+        return [
+            {"text": self.tokenizer.decode(token_ids), "token_ids": token_ids}
+            for token_ids in token_lists
+        ]
+
+    def _run_scheduler(self, prepared_prompts, sampling_params):
+        if not self.scheduler.idle:  # An interrupted call left requests numbered like ours.
+            raise RuntimeError("An earlier generate() did not finish; create a new LLM")
         for request_id, request_params in enumerate(sampling_params):
             self.scheduler.submit(request_id, prepared_prompts[request_id], request_params)
         # This list belongs to chat() or generate(). Only the scheduler needs
@@ -88,13 +122,13 @@ class LLM:
                     generated_ids_by_request[output.uid].append(output.token_id)
         if first_error:  # Raised after the valid prompts finish, so this LLM stays usable.
             raise ValueError(first_error)
-        return [
-            {"text": self.tokenizer.decode(token_ids), "token_ids": token_ids}
-            for token_ids in generated_ids_by_request
-        ]
+        return generated_ids_by_request
 
     def shutdown(self) -> None:
         """Release the model, the KV pool, and the CUDA graphs. A second call does nothing."""
+        if self.inkling is not None:
+            self.inkling = None
+            torch.cuda.empty_cache()
         if self.scheduler is not None:
             self.scheduler.shutdown()
             self.scheduler = None  # Release model, KV pool, and graph buffers together.

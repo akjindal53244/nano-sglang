@@ -350,7 +350,8 @@ class Scheduler:
         if getattr(self.engine, "state_pool", None) is not None:
             batch.bind_recurrent_state(self.engine.state_pool)
         vocab_size = self.config.model_config.vocab_size
-        batch.sampling_args = prepare_sampling_args(batch, device, vocab_size)
+        sampling_params = [request.sampling_params for request in batch.requests]
+        batch.sampling_args = prepare_sampling_args(sampling_params, device, vocab_size)
         batch.sampling_args.excluded = self.sampling_mask
         batch.emits_token = [not request.is_intermediate_prefill for request in batch.requests]
 

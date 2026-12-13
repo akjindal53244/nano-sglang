@@ -441,3 +441,13 @@ def test_mp4_decode_budget_counts_skipped_frames_across_clips(media, monkeypatch
     monkeypatch.setattr("nanosgl.media.MAX_DECODE_PIXELS", 14 * pixels - 1)
     with pytest.raises(ValueError, match="decoding pixel limit"):
         media._decode_attachments(make_chat_messages(clip, clip))
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_pixels_are_rejected(media, value):
+    prompt = media.encode(
+        make_chat_messages({"type": "image", "image": Image.new("RGB", (64, 64))})
+    )
+    prompt.inputs["pixel_values"][1, 100] = value
+    with pytest.raises(ValueError, match="Invalid image patches"):
+        prompt.validate(media.config)

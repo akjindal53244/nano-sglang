@@ -119,7 +119,9 @@ class MediaPrompt:
                 patches is None
                 or patches.shape != (patch_count, values_per_patch)
                 or patches.dtype != torch.float32
-                or not torch.isfinite(patches).all()
+                # Both extrema propagate NaNs. Checking the two scalars avoids
+                # several full-sized temporaries for tens of millions of pixels.
+                or not torch.isfinite(torch.stack(torch.aminmax(patches))).all()
             ):
                 raise ValueError(f"Invalid {modality} patches")
         # Decode resumes one past the largest coordinate on any axis. A merged
@@ -251,6 +253,11 @@ def _decode_video(source, video_processor, pixels_left, frames_left, decode_pixe
             raise ValueError("Video decoding pixel limit exceeded. Use a shorter or smaller clip.")
         if sample_count * frame_pixels > pixels_left:
             raise ValueError("Too many video pixels. Use a shorter or smaller clip.")
+        # Frame threading decodes independent work in parallel while PyAV
+        # yields frames in presentation order. Bound extra frames in flight
+        # by the number already covered by the sampled pixel budget.
+        stream.codec_context.thread_count = min(16, sample_count)
+        stream.codec_context.thread_type = "AUTO"
         frames = []
         for frame_index, frame in enumerate(container.decode(stream)):
             if (frame.width, frame.height) != (initial_width, initial_height):

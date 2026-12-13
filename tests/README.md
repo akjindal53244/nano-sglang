@@ -9,6 +9,7 @@ The Transformers video processor needs FFmpeg shared libraries.
 | A layer, scheduler change or media conversion | [Unit tests](unit/README.md) |
 | Request batching, cache reuse or cancellation on a GPU | [Scheduler smoke tests](#scheduler-smoke-tests) |
 | Matching a Transformers or SGLang generation | [Parity runs](#parity-runs) |
+| Every row of a Qwen3.8 batch against Transformers | [Batch parity](#batch-parity) |
 | The saved measurements without downloading weights | [Offline report](../docs/parity/README.md#interactive-report) |
 
 ## Unit tests
@@ -82,6 +83,31 @@ Qwen3-0.6B supports text only. Its test disables nanosgl prefix reuse to score
 every prompt row. Selecting a single library records replies without a parity
 verdict. SGLang comparisons without comparable histories are marked unverified.
 Failed comparisons, execution errors and selections with no results exit nonzero.
+
+## Batch parity
+
+[batch_parity.py](batch_parity.py) calls Transformers `generate` once per batch
+and gives the same conversations to nanosgl `LLM.generate`. Both engines choose
+their own tokens through each request's EOS. The first command repeats each
+prompt in its own batch. The second mixes the two prompts in one batch.
+
+```bash
+python tests/batch_parity.py --examples france kv-cache --batch-sizes 2 8 32
+python tests/batch_parity.py --examples france kv-cache --mixed
+python tests/batch_parity.py --temperature 1 --seeds 42 --batch-sizes 2
+```
+
+Open `.parity/batches/<timestamp>/results.json` for per-request verdicts, layout,
+reasoning counts, final answers, log-probability errors, top five and full KL.
+The subdirectories hold each engine's token traces. Greedy runs score prompts
+and replies. Sampling scores replies only. Padding never counts. If replies
+diverge, KL stops at the first differing choice because later histories differ.
+Any changed token, score or incomplete answer fails the run.
+
+The default is 8,192 new tokens per request. `--max-prefill-length` sets the
+nanosgl prefill budget for a chunking experiment. Allow roughly 1 MB per scored
+position per engine for temporary distributions. Use the [offline benchmark](../benchmark/offline/bench_qwen.py)
+for timing, since collecting scores adds overhead.
 
 ## Parity runs
 

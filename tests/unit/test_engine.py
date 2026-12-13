@@ -685,3 +685,31 @@ def test_sampler_matches_transformers_distribution():
         (observed - expected).abs()
         <= 6 * (2 * probabilities[0] * (1 - probabilities[0]) / draws).sqrt()
     )
+
+
+def test_reference_sampler_preserves_the_draw_across_partial_chunks():
+    """Neither padding a prompt nor a tie at the top-k cutoff may move the seeded draw."""
+    from transformers import TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper
+
+    params = SamplingParams(temperature=0.8, top_k=3, top_p=0.95)
+    request = Request(1, [1, 2, 3], params)
+    logits = torch.tensor([[8, 2, 3, 2, 4, 1]], dtype=torch.bfloat16)
+    excluded = torch.tensor([True, False, False, False, False, False])
+    filtered = logits.float().masked_fill(excluded, -torch.inf)
+    for warper in (TemperatureLogitsWarper(0.8), TopKLogitsWarper(3), TopPLogitsWarper(0.95)):
+        filtered = warper(None, filtered)
+    assert filtered.isfinite().sum() == 4
+
+    def predict(end):
+        request.scheduled_len = end
+        args = prepare_sampling_args(Batch([request], "prefill"), logits.device, 6, reference=True)
+        args.excluded = excluded
+        return sample(logits, args)
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        expected = [torch.multinomial(filtered.softmax(-1), 1).item() for _ in range(32)]
+        torch.manual_seed(42)
+        predict(1)
+        predict(2)
+        assert [predict(3).item() for _ in expected] == expected

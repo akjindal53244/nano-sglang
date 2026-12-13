@@ -34,6 +34,7 @@ def scheduler():
     runner.padding_request = Request(-1, [0], SamplingParams(max_tokens=1), table_row=8)
     table[8].fill_(16)  # Slot 16 is one past the four real pages of four tokens.
     scheduler.engine = SimpleNamespace(
+        config=scheduler.config,
         page_table=table,
         max_context_len=16,
         stream=None,

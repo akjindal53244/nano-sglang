@@ -53,6 +53,7 @@ class BatchSamplingArgs:
     top_p: torch.Tensor | None = None
     greedy_mask: torch.Tensor | None = None
     excluded: torch.Tensor | None = None  # [vocab] unusable tokens for this model.
+    reference_params: list[SamplingParams] | None = None
 
 
 def make_device_tensor(data: list, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -62,12 +63,24 @@ def make_device_tensor(data: list, dtype: torch.dtype, device: torch.device) -> 
     )
 
 
-def prepare_sampling_args(batch: Batch, device: torch.device, vocab_size: int) -> BatchSamplingArgs:
+def prepare_sampling_args(
+    batch: Batch, device: torch.device, vocab_size: int, *, reference=False
+) -> BatchSamplingArgs:
     """Collect the batch's sampling settings as tensors, leaving out filters nobody uses."""
-    sampling_params = [request.sampling_params for request in batch.requests]
+    # A partial prompt emits nothing. Treat its unused prediction as greedy
+    # so splitting a prompt cannot shift the random stream of its reply.
+    sampling_params = [
+        SamplingParams()
+        if batch.is_prefill and request.is_intermediate_prefill
+        else request.sampling_params
+        for request in batch.requests
+    ]
     greedy_flags = [param.is_greedy for param in sampling_params]
     if all(greedy_flags):
         return BatchSamplingArgs(temperatures=None)
+
+    if reference:
+        return BatchSamplingArgs(temperatures=None, reference_params=sampling_params)
 
     MIN_TOP_P = MIN_TEMPERATURE = 1e-6
     temperature_values = [
@@ -92,6 +105,25 @@ def prepare_sampling_args(batch: Batch, device: torch.device, vocab_size: int) -
     return BatchSamplingArgs(temperatures, top_k=top_k, top_p=top_p, greedy_mask=greedy_mask)
 
 
+def sample_with_torch(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
+    """Filter one [1, vocab] row in logit space and draw in vocabulary order."""
+    if params.is_greedy:
+        return logits.argmax(dim=-1)
+    scores = logits.float() / max(params.temperature, 1e-6)
+    if 0 < params.top_k < scores.size(-1):
+        # Keep ties at the kth logit, including those outside the topk indices.
+        threshold = scores.topk(params.top_k).values[:, -1:]
+        scores = scores.masked_fill(scores < threshold, -torch.inf)
+    if params.top_p < 1:
+        # Discard the least likely tail. Scatter its mask back to token ID
+        # order so a fixed seed draws from the same bins as Transformers.
+        ordered, ids = scores.sort()
+        discard = ordered.softmax(-1).cumsum(-1) <= 1 - params.top_p
+        discard[:, -1] = False
+        scores = scores.masked_fill(discard.scatter(1, ids, discard), -torch.inf)
+    return torch.multinomial(scores.softmax(-1), 1).squeeze(1)
+
+
 @torch.cuda.nvtx.range("Sampler")
 def sample(logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
     """logits [B, vocab] -> token IDs [B]."""
@@ -99,6 +131,13 @@ def sample(logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
         # Broadcast [vocab] across all B rows. The out-of-place mask keeps the
         # raw scores intact for parity checks and reusable graph buffers.
         logits = logits.masked_fill(args.excluded, -torch.inf)
+    if args.reference_params is not None:
+        return torch.cat(
+            [
+                sample_with_torch(row, params)
+                for row, params in zip(logits.split(1), args.reference_params, strict=True)
+            ]
+        )
     if args.temperatures is None:
         return logits.argmax(dim=-1)
     import flashinfer.sampling as sampling
@@ -176,7 +215,9 @@ def prepare_batch(engine: Engine, batch: Batch, device: torch.device, vocab_size
         )
     engine.attention[batch.phase].prepare_metadata(batch)
     batch.state_pool = getattr(engine, "state_pool", None)
-    batch.sampling_args = prepare_sampling_args(batch, device, vocab_size)
+    batch.sampling_args = prepare_sampling_args(
+        batch, device, vocab_size, reference=engine.config.reference
+    )
 
 
 class GraphRunner:

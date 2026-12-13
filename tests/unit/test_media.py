@@ -362,7 +362,7 @@ def test_malformed_processor_output(media):
     )
     for key, value in [
         ("pixel_values", prompt.inputs["pixel_values"][:-1]),
-        ("image_grid_thw", torch.tensor([[1, 3, 4]])),
+        ("image_grid_thw", torch.tensor([[1, 1, 16]])),  # Right area, no 2 × 2 groups.
         ("image_grid_thw", torch.tensor([[1, 2**32, 2**32]])),
         ("mm_token_type_ids", torch.zeros(1, len(prompt), dtype=torch.long)),
     ]:
@@ -387,10 +387,10 @@ def test_grid_order_and_shared_pixel_budget(media, monkeypatch):
     images = [{"type": "image", "image": Image.new("RGB", size)} for size in [(64, 64), (96, 64)]]
     prompt = media.encode(make_chat_messages(*images))
     grid = prompt.inputs["image_grid_thw"]
-    with pytest.raises(ValueError, match="placeholders"):
-        replace(prompt, inputs={**prompt.inputs, "image_grid_thw": grid.flip(0)}).validate(
-            media.config
-        )
+    for invalid_grid in (grid.flip(0), grid[:1]):
+        inputs = {**prompt.inputs, "image_grid_thw": invalid_grid}
+        with pytest.raises(ValueError, match="placeholders"):
+            replace(prompt, inputs=inputs).validate(media.config)
     with pytest.raises(ValueError, match="eight"):
         media.encode(make_chat_messages(*images * 5))
     monkeypatch.setattr("nanosgl.media.MAX_PIXELS", 64 * 96)

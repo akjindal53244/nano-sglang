@@ -52,33 +52,22 @@ class MediaPrompt:
             raise ValueError("Visual prompts require a Qwen3.5 or Qwen3.8 checkpoint")
         vision = config.vision_config
         merge_size = vision.spatial_merge_size
-        # Each row of [patches, values_per_patch] holds one flattened block.
-        # Qwen3.8 uses 3 RGB channels × 2 frames × 16 × 16 pixels = 1,536 values.
+        # One flattened patch holds 3 RGB channels × 2 frames × 16 × 16 pixels.
         values_per_patch = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
-        if any(
-            not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
-            for tensor in [self.rotary_positions, *self.inputs.values()]
-        ):
-            raise ValueError("Expected CPU tensors for media")
-        # Two [tokens] masks give 0 for text, 1 for image and 2 for video.
-        # [None] restores the processor's single-item batch axis [1, tokens].
-        token_ids = torch.tensor(self.input_ids)
-        processor_token_types = self.inputs.get("mm_token_type_ids")
-        expected_token_types = (token_ids == config.image_token_id).long() + 2 * (
-            token_ids == config.video_token_id
-        )
-        if (
-            processor_token_types is None
-            or processor_token_types.dtype != torch.long
-            or not torch.equal(processor_token_types, expected_token_types[None])
-        ):
+        positions = self.rotary_positions
+        for tensor in (positions, *self.inputs.values()):
+            if not isinstance(tensor, torch.Tensor) or not tensor.is_cpu:
+                raise ValueError("Expected CPU tensors for media")
+
+        # The processor labels each token in [1, tokens] as text (0), image (1) or video (2).
+        ids = torch.tensor(self.input_ids)
+        labels = self.inputs.get("mm_token_type_ids")
+        expected = (ids == config.image_token_id).long() + 2 * (ids == config.video_token_id)
+        if labels is None or labels.dtype != torch.long or not labels.equal(expected[None]):
             raise ValueError("Media types do not match placeholders")
-        # Count consecutive placeholders per image or video time slice. Both
-        # outputs have shape [runs]. For [0, 1, 1, 0, 1], the types are
-        # [0, 1, 0, 1] and lengths are [1, 2, 1, 1]. The images stay separate.
-        run_token_types, run_lengths = torch.unique_consecutive(
-            expected_token_types, return_counts=True
-        )
+        # Each run of placeholders represents one image or one video time slice.
+        # [0, 1, 1, 0, 1] gives types [0, 1, 0, 1] and lengths [1, 2, 1, 1].
+        run_types, run_lengths = torch.unique_consecutive(labels, return_counts=True)
         media_count = 0
         for token_type, modality, pixel_key in (
             (1, "image", "pixel_values"),
@@ -87,33 +76,30 @@ class MediaPrompt:
             # Each [items, 3] grid describes time, height and width in patches.
             grid = self.inputs.get(f"{modality}_grid_thw")
             patches = self.inputs.get(pixel_key)
-            placeholder_counts = run_lengths[run_token_types == token_type].tolist()
-            if grid is None and patches is None and not placeholder_counts:
+            slice_lengths = run_lengths[run_types == token_type].tolist()
+            if grid is None and patches is None and not slice_lengths:
                 continue
             if grid is None or grid.dtype != torch.long or grid.shape[1:] != (3,) or not len(grid):
                 raise ValueError(f"Invalid {modality} grid")
             media_count += len(grid)
             if media_count > MAX_ITEMS:
                 raise ValueError("At most eight media items per request")
-            # Each run of placeholders must describe one complete time slice.
-            # Compare them in order so swapping two unequal images cannot pass.
-            patch_count = sum(placeholder_counts) * merge_size**2
-            remaining_slices = iter(placeholder_counts)
-            for time_slices, patch_rows, patch_columns in grid.tolist():
-                if (
-                    min(time_slices, patch_rows, patch_columns) < 1
-                    or patch_rows % merge_size
-                    or patch_columns % merge_size
-                    or (token_type == 1 and time_slices != 1)
-                ):
+            # Consume runs in order. Swapped images can have the right total patch count.
+            patch_count = sum(slice_lengths) * merge_size**2
+            for slices, height, width in grid.tolist():
+                if min(slices, height, width) < 1 or height % merge_size or width % merge_size:
                     raise ValueError(f"Invalid {modality} grid")
-                # Each square of merge_size × merge_size patches gives one token.
-                # Stop at the first missing run, even for a corrupt, enormous time axis.
-                tokens_per_slice = patch_rows * patch_columns // merge_size**2
-                for _ in range(time_slices):
-                    if next(remaining_slices, None) != tokens_per_slice:
-                        raise ValueError(f"Grid does not match {modality} placeholders")
-            if next(remaining_slices, None) is not None:
+                if modality == "image" and slices != 1:
+                    raise ValueError(f"Invalid {modality} grid")
+                # Bound the list expansion even if a corrupt grid claims billions of slices.
+                tokens_per_slice = height * width // merge_size**2
+                if (
+                    slices > len(slice_lengths)
+                    or slice_lengths[:slices] != [tokens_per_slice] * slices
+                ):
+                    raise ValueError(f"Grid does not match {modality} placeholders")
+                slice_lengths = slice_lengths[slices:]
+            if slice_lengths:
                 raise ValueError(f"Missing grid for {modality} placeholders")
             if (
                 patches is None
@@ -126,14 +112,10 @@ class MediaPrompt:
                 raise ValueError(f"Invalid {modality} patches")
         # Decode resumes one past the largest coordinate on any axis. A merged
         # 2 × 3 grid uses six tokens but advances the position by three (delta = -3).
-        if (
-            not media_count
-            or self.rotary_positions.shape != (3, len(self))
-            or self.rotary_positions.dtype != torch.long
-            or self.rotary_positions.min() < 0
-            or self.rotary_positions.max() >= len(self)
-            or self.rope_delta != int(self.rotary_positions.max()) + 1 - len(self)
-        ):
+        if not media_count or positions.shape != (3, len(self)) or positions.dtype != torch.long:
+            raise ValueError("Invalid multimodal positions or decode offset")
+        minimum, maximum = torch.aminmax(positions)
+        if minimum < 0 or maximum >= len(self) or self.rope_delta != int(maximum) + 1 - len(self):
             raise ValueError("Invalid multimodal positions or decode offset")
 
 

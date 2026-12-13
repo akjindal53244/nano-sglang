@@ -158,7 +158,7 @@ def run_sglang(runs, saved_results):
 
 
 def compare_with_sglang(reference, result):
-    """Only score shared targets before the first different token.
+    """Compare rankings through the decision that produced the first different token.
 
     SGLang does not expose the visual tensors. Its image placeholders can
     include cache hashes, so comparing reported prompt IDs alone is unsafe.
@@ -179,13 +179,25 @@ def compare_with_sglang(reference, result):
     ):
         return row
 
-    targets = reference["prompt_ids"][1:] + reference["generated_ids"][:shared_prefix_length]
-    count = len(targets)
-    if any(value is None for key in ("logprobs", "top5") for value in result[key][:count]):
+    # At the first disagreement the histories are still identical. Compare
+    # the distributions there, but never subtract scores of different tokens.
+    prompt_targets = reference["prompt_ids"][1:]
+    count = len(prompt_targets) + shared_prefix_length
+    both_predicted = shared_prefix_length < min(
+        len(reference["generated_ids"]), len(result["generated_ids"])
+    )
+    predictions = count + int(both_predicted)
+    if any(value is None for key in ("logprobs", "top5") for value in result[key][:predictions]):
         return dict(row, unavailable="SGLang did not return all requested scores")
     for trace in (reference, result):
-        validate_token_scores(targets, trace["logprobs"][:count], trace["top5"][:count])
-    return row | summarize_scores(reference, result, row["prompt_tokens"], count)
+        targets = prompt_targets + trace["generated_ids"]
+        validate_token_scores(
+            targets[:predictions], trace["logprobs"][:predictions], trace["top5"][:predictions]
+        )
+    row["distribution_positions"] = predictions
+    return row | summarize_scores(
+        reference, result, row["prompt_tokens"], count, distribution_positions=predictions
+    )
 
 
 def write_sglang_report(results, output_dir, mode):

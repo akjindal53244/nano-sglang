@@ -93,6 +93,12 @@ def prepare_input_messages(example_name, *, model=MODEL, relative_paths=False):
     return input_messages
 
 
+def trace_path(example_name: str, library: str, seed: int | None) -> Path:
+    """Path relative to a model's output directory, shared by generation, reuse and reporting."""
+    mode = "greedy" if seed is None else f"sample-{seed}"
+    return Path(example_name) / f"{library}-{mode}.json"
+
+
 def prepare_generation_request(example_name, max_new_tokens, seed, *, model=MODEL):
     """Describe the exact conversation and decoding parameters for this run."""
     return {

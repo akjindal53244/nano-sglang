@@ -66,7 +66,7 @@ footer{padding-bottom:44px}
 <h2>How to read the results</h2>
 <p><b>Pass</b> requires matching prompt IDs, independently generated token IDs through EOS, the same final answer and identical target log probabilities and ordered top five. Full KL runs additionally require equality across every vocabulary column. Open the input name to compare answers. A replay measures the same continuation after a difference and cannot turn it into a pass.</p>
 <p>Greedy scores include prompt targets. Temperature 1 measures generated targets. SGLang covers shared greedy text histories only. Visual inputs and independent samples without a shared score comparison are <b>unverified</b>. A single library can record a completed reply but cannot establish parity.</p>
-<p>Δ is the largest absolute target log-probability difference in nats. KL is the maximum divergence across positions. The bound uses shared top-five entries and the remaining mass. The full value uses every token.</p>
+<p>Δ is the largest absolute target log-probability difference in nats. KL is the maximum divergence across positions. Rankings and the KL bound include the first prediction where SGLang picks a different token. Target differences stop just before it. The bound uses shared top-five entries and the remaining mass. The full value uses every token.</p>
 </article>
 <footer><a href="results.json">Open results JSON ↗</a></footer>
 </main>
@@ -105,7 +105,7 @@ function renderRow(row){
   return `<tr><td>${badge(row.status)}</td><td><details><summary>${row.example_name}</summary>${answers}
     <p>${escapeHTML(detail)}</p></details></td><td>${row.seed ?? "—"}</td><td>${row.pair}</td>
     <td>${row.same_ids==null?"—":row.same_ids?"Yes":"No"}</td>
-    <td>${ratio(row.exact_logprobs,row.positions)}</td><td>${ratio(row.top5_exact,row.positions)}</td>
+    <td>${ratio(row.exact_logprobs,row.positions)}</td><td>${ratio(row.top5_exact,row.distribution_positions ?? row.positions)}</td>
     <td>${metric(row.max)}</td><td>${metric(row.kl_max)}</td><td>${metric(row.full_kl_max)}</td></tr>`;
 }
 function render(){

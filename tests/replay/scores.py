@@ -252,13 +252,13 @@ def compare_with_transformers(reference, result):
         )
     # The final prompt row predicts the first generated token.
     row.update(summarize_scores(reference, trace, prefill=len(prompt_targets) + 1))
-    if reference.get("score_run") == trace.get("score_run"):
+    if reference.get("score_run") and reference["score_run"] == trace.get("score_run"):
         row.update(trace.get("full_vocabulary", {}))
     return row
 
 
-def summarize_scores(reference, result, prefill, count=None):
-    """Limit both traces to positions with a shared history and target."""
+def summarize_scores(reference, result, prefill, count=None, *, distribution_positions=None):
+    """Compare target scores on equal tokens and rankings on equal histories."""
     errors = [
         abs(expected - actual)
         for expected, actual in zip(
@@ -267,12 +267,14 @@ def summarize_scores(reference, result, prefill, count=None):
     ]
     if not all(map(math.isfinite, errors)):
         raise ValueError("Nonfinite target log-probability")
-    reference_rows = reference["top5"][:count]
-    if not errors or len(reference_rows) != len(errors):
+    if distribution_positions is None:
+        distribution_positions = len(errors)
+    reference_rows = reference["top5"][:distribution_positions]
+    if not errors or len(reference_rows) != distribution_positions:
         raise ValueError("Incomplete top-five coverage")
-    ranks = compare_top_predictions(reference_rows, result["top5"][:count])
+    ranks = compare_top_predictions(reference_rows, result["top5"][:distribution_positions])
     return {
-        "scores_match": max(errors) == 0 and ranks["top5_exact"] == len(errors),
+        "scores_match": max(errors) == 0 and ranks["top5_exact"] == distribution_positions,
         "positions": len(errors),
         "exact_logprobs": errors.count(0),
         "prefill": min(len(errors), prefill),
@@ -287,8 +289,20 @@ def summarize_scores(reference, result, prefill, count=None):
     }
 
 
-def exact_parity(row):
+def exact_parity(row, *, require_full_kl=True):
     """A forced replay can diagnose a difference, but cannot repair a changed reply."""
+    if require_full_kl or row.keys() & {
+        "vocab_size",
+        "exact_vocab_rows",
+        "full_kl_mean",
+        "full_kl_max",
+    }:
+        if not (
+            row.get("vocab_size", 0) > 0
+            and row.get("exact_vocab_rows") == row["positions"]
+            and row.get("full_kl_mean") == row.get("full_kl_max") == 0
+        ):
+            return False
     return (
         row["complete"]
         and row["prompt_ids_match"]
@@ -296,13 +310,10 @@ def exact_parity(row):
         and row["same_answer"]
         and row["same_stop"]
         and row.get("scores_match", False)
-        and row["kl_max"] == 0
-        and row.get("exact_vocab_rows", row["positions"]) == row["positions"]
-        and row.get("full_kl_max", 0) == 0
     )
 
 
-def write_parity_report(results, output_dir, mode, *, serving=False):
+def write_parity_report(results, output_dir, mode, *, serving=False, require_full_kl=False):
     """Write the same measured values for one example or the whole suite."""
     import json
 
@@ -383,7 +394,7 @@ def write_parity_report(results, output_dir, mode, *, serving=False):
     report.write_text("\n".join(lines).strip() + "\n")
     print("\n".join(table))
     print(f"Saved {metrics} and {report}")
-    return int(not all(exact_parity(row) for row in rows))
+    return int(not all(exact_parity(row, require_full_kl=require_full_kl) for row in rows))
 
 
 def write_reasoning_report(results, output_dir):

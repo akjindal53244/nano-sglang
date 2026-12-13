@@ -12,7 +12,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tests.replay.inputs import EXAMPLES, REVISION, prepare_generation_request
+from tests.replay.inputs import EXAMPLES, REVISION, prepare_generation_request, trace_path
 from tests.replay.scores import compare_with_transformers
 from tests.replay.sglang import compare_with_sglang
 
@@ -34,12 +34,12 @@ def load_runs(results, comparisons):
         comparisons[mode] = []
         for row in rows:
             seed = row["seed"]
-            suffix = "greedy" if seed is None else f"sample-{seed}"
-            names = [
-                f"{row['example_name']}/{library}-{suffix}"
+            paths = [
+                trace_path(row["example_name"], library, seed)
                 for library in ("transformers", "nanosgl", "sglang")
             ]
-            traces = [json.loads((results / f"{name}.json").read_text()) for name in names]
+            names = [path.with_suffix("").as_posix() for path in paths]
+            traces = [json.loads((results / path).read_text()) for path in paths]
             transformers, nanosgl, sglang = traces
             request = prepare_generation_request(
                 row["example_name"], transformers["request"]["max_new_tokens"], seed

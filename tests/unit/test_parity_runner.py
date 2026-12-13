@@ -202,10 +202,25 @@ def make_generation_result(seed=None):
 def test_replacing_transformers_trace_invalidates_saved_full_kl():
     reference = make_generation_result()
     result = dict(reference, score_run="first", full_vocabulary={"full_kl_max": 0})
+    assert "full_kl_max" not in compare_with_transformers(reference, dict(result, score_run=None))
     reference["score_run"] = "first"
     assert compare_with_transformers(reference, result)["full_kl_max"] == 0
     reference["score_run"] = "second"
     assert "full_kl_max" not in compare_with_transformers(reference, result)
+
+
+def test_full_kl_requires_complete_vocabulary_evidence():
+    trace = make_generation_result()
+    row = compare_with_transformers(trace, deepcopy(trace))
+    assert exact_parity(row, require_full_kl=False)
+    assert not exact_parity(row)
+    audit = {"vocab_size": 248320, "exact_vocab_rows": 3, "full_kl_mean": 0, "full_kl_max": 0}
+    assert exact_parity(row | audit)
+    for missing in audit:
+        partial = {key: value for key, value in audit.items() if key != missing}
+        assert not exact_parity(row | partial, require_full_kl=False)
+    assert not exact_parity(row | dict(audit, exact_vocab_rows=2))
+    assert not exact_parity(row | dict(audit, full_kl_mean=1e-9, full_kl_max=1e-9))
 
 
 def test_exact_greedy_checks_every_position_and_eos():
@@ -311,7 +326,10 @@ def test_compare_sglang_stops_at_first_different_token(tmp_path):
     result = deepcopy(reference)
     result.update(version="1.0.0", coverage={"clipped_visual_prompt_positions": []})
     result["generated_ids"] = [3, 7, 248046]
-    result["logprobs"][2] = -6.0
+    # This prediction has identical history but a different target. Include
+    # it in rank metrics only. Subsequent rows would have different histories.
+    result["top5"][2] = [[7, 248046, 11, 12, 13], [-1.25, -1.5, -3.0, -4.0, -5.0]]
+    result["logprobs"][2] = -1.25
     for library, trace in (("transformers", reference), ("nanosgl", reference), ("sglang", result)):
         (output_dir / f"{library}-greedy.json").write_text(json.dumps(trace))
     assert (
@@ -335,6 +353,10 @@ def test_compare_sglang_stops_at_first_different_token(tmp_path):
     for row in rows:
         assert row["shared_generated_prefix"] == 1
         assert row["exact_logprobs"] == row["positions"] == 2
+        assert row["distribution_positions"] == 3
+        assert row["top1"] == row["top5_exact"] == 2
+        assert row["flip_max"] == 4.25
+        assert row["kl_max"] > 0
         assert not row["same_ids"]
 
     # Misaligned top-five scores in the shared history must fail the comparison.

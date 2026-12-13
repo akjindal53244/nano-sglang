@@ -107,7 +107,7 @@ def execution_environment():
             continue
     try:
         commit = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
+            ["git", "describe", "--always", "--abbrev=40", "--dirty"],
             cwd=Path(__file__).parent,
             text=True,
             stderr=subprocess.DEVNULL,

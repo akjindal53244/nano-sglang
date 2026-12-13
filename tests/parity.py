@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tests.replay.inputs import EXAMPLES, MODEL, MODELS, prepare_generation_request
+from tests.replay.inputs import EXAMPLES, MODEL, MODELS, prepare_generation_request, trace_path
 from tests.replay.runner import run_nanosgl, run_transformers
 from tests.replay.scores import write_parity_report, write_reasoning_report
 from tests.replay.sglang import run_sglang, write_sglang_report
@@ -118,10 +118,9 @@ def prepare_runs(args):
         request = prepare_generation_request(
             example_name, args.max_new_tokens, seed, model=args.model
         )
-        run_label = "greedy" if seed is None else f"sample-{seed}"
         output_paths = {}
         for library in args.libraries:
-            path = args.output_dir / example_name / f"{library}-{run_label}.json"
+            path = args.output_dir / trace_path(example_name, library, seed)
             output_paths[library] = path
             if not args.resume and library not in args.reuse:
                 continue
@@ -215,7 +214,9 @@ def write_reports(args, result_paths):
     if "sglang" in args.libraries and len(args.libraries) > 1:
         write_sglang_report(results, output_dir, mode)
     if {"transformers", "nanosgl"} <= args.libraries:
-        return write_parity_report(results, output_dir, mode, serving=args.serving)
+        return write_parity_report(
+            results, output_dir, mode, serving=args.serving, require_full_kl=args.full_kl
+        )
     return 0
 
 

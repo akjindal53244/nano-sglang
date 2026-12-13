@@ -1,7 +1,7 @@
 """Run the configured parity checks and open the printed report.html at any time.
 
 python tests/run_parity.py
-python tests/run_parity.py --models Qwen/Qwen3.8-27B --libraries transformers nanosgl --full-kl
+python tests/run_parity.py --models Qwen/Qwen3.8-27B --libraries transformers nanosgl
 python tests/run_parity.py --examples france kv-cache --temperatures 0
 """
 
@@ -17,7 +17,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests import parity
-from tests.replay.inputs import EXAMPLES, MODEL, MODELS
+from tests.replay.inputs import EXAMPLES, MODEL, MODELS, trace_path
 from tests.replay.scores import exact_parity
 
 
@@ -28,7 +28,7 @@ def parse_arguments(argv):
     parser.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS))
     parser.add_argument("--examples", nargs="+", choices=EXAMPLES, default=list(EXAMPLES))
     parser.add_argument(
-        "--libraries", "--frameworks", nargs="+", choices=parity.LIBRARIES, default=parity.LIBRARIES
+        "--libraries", nargs="+", choices=parity.LIBRARIES, default=parity.LIBRARIES
     )
     parser.add_argument("--temperatures", nargs="+", type=int, choices=[0, 1], default=[0, 1])
     parser.add_argument("--seeds", nargs="+", type=int, default=parity.DEFAULT_SEEDS)
@@ -65,7 +65,7 @@ def parse_arguments(argv):
     return args
 
 
-def collect_results(folder, mode, libraries, examples, seeds):
+def collect_results(folder, mode, libraries, examples, seeds, require_full_kl):
     """Use the same comparison rows as the individual CLI, including its replay flags."""
     rows = []
     if {"transformers", "nanosgl"} <= set(libraries):
@@ -74,7 +74,7 @@ def collect_results(folder, mode, libraries, examples, seeds):
                 dict(
                     row,
                     pair="Transformers / nanosgl",
-                    status="Pass" if exact_parity(row) else "Fail",
+                    status="Pass" if exact_parity(row, require_full_kl=require_full_kl) else "Fail",
                 )
             )
     if "sglang" in libraries and len(libraries) > 1:
@@ -82,7 +82,7 @@ def collect_results(folder, mode, libraries, examples, seeds):
             # SGLang hides visual inputs and has no forced sampling replay.
             status = "Unverified"
             if "positions" in row:
-                status = "Pass" if exact_parity(row) else "Fail"
+                status = "Pass" if exact_parity(row, require_full_kl=False) else "Fail"
             if not row["complete"]:
                 status = "Fail"
             rows.append(dict(row, pair=f"{row['reference']} / SGLang", status=status))
@@ -90,8 +90,7 @@ def collect_results(folder, mode, libraries, examples, seeds):
         library = libraries[0]
         for name in examples:
             for seed in seeds:
-                suffix = "greedy" if seed is None else f"sample-{seed}"
-                trace = json.loads((folder / name / f"{library}-{suffix}.json").read_text())
+                trace = json.loads((folder / trace_path(name, library, seed)).read_text())
                 complete = trace["stop_reason"] == "eos" and trace["answer"]
                 rows.append(
                     {
@@ -125,8 +124,7 @@ def run_job(args, directory, job):
     for library in args.reuse:
         for name in job["examples"]:
             for seed in seeds:
-                suffix = "greedy" if seed is None else f"sample-{seed}"
-                relative = Path(job["folder"]) / name / f"{library}-{suffix}.json"
+                relative = Path(job["folder"]) / trace_path(name, library, seed)
                 (directory / relative).parent.mkdir(exist_ok=True)
                 shutil.copyfile(args.reuse_from / relative, directory / relative)
 
@@ -169,14 +167,9 @@ def run_job(args, directory, job):
     ):
         raise RuntimeError(f"Runner exited with code {process.returncode}")
     mode = "sampling" if job["temperature"] else "greedy"
-    job["rows"] = collect_results(folder, mode, args.libraries, job["examples"], seeds)
-    if args.full_kl and any(
-        row["pair"] == "Transformers / nanosgl"
-        and row["status"] == "Pass"
-        and "full_kl_max" not in row
-        for row in job["rows"]
-    ):
-        raise RuntimeError("Missing full vocabulary scores")
+    job["rows"] = collect_results(
+        folder, mode, args.libraries, job["examples"], seeds, args.full_kl
+    )
     if process.returncode and not any(row["status"] == "Fail" for row in job["rows"]):
         raise RuntimeError(f"Runner exited with code {process.returncode}")
     job["status"] = "Done"

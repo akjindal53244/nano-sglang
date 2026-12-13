@@ -17,7 +17,7 @@ the first generated token. The last score includes EOS when the model stops.
 | [inputs.py](inputs.py) | `EXAMPLES` holds the messages, local assets and expected answers. `prepare_generation_request` records the exact request. |
 | [runner.py](runner.py) | Transformers uses `generate`. nanosgl observes the decoder output and sampler. Both save the independent reply first. |
 | [scores.py](scores.py) | `compare_with_transformers` checks IDs, then compares target log-probabilities and the ordered top five IDs and scores. |
-| [sglang.py](sglang.py) | SGLang reports native scores. Compare greedy text only while histories and targets match. Visual scores remain unverified. |
+| [sglang.py](sglang.py) | SGLang reports native scores. Compare rankings through the first differing greedy text token and target scores up to the preceding token. Visual scores remain unverified. |
 
 ## Read the comparison
 
@@ -31,7 +31,7 @@ backend. The [historical score limits](../../docs/parity/README.md#sglang) are d
 and compares every vocabulary entry in tiles. The JSON keeps the number of
 identical rows and the mean and maximum KL in nats. Without this flag the
 top-five comparison provides only a lower bound.
-New traces record runtime versions, the GPU, CUDA and the repository revision.
+New traces record runtime versions, the GPU, CUDA and the repository revision. A `-dirty` suffix flags uncommitted changes to tracked files.
 The SGLang trace also includes selected resolved server settings.
 
 At either temperature each library generates freely. If the replies differ, nanosgl

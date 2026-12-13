@@ -58,7 +58,7 @@ token explorer in `Qwen3.8-27B/report.html`.
 python tests/run_parity.py
 
 # Qwen3.8 only. Compare all 248,320 scores per row against Transformers.
-python tests/run_parity.py --models Qwen/Qwen3.8-27B --libraries transformers nanosgl --full-kl
+python tests/run_parity.py --models Qwen/Qwen3.8-27B --libraries transformers nanosgl
 
 # Two checkpoints, two text prompts and a single library
 python tests/run_parity.py --models Qwen/Qwen3.8-27B Qwen/Qwen3-0.6B \

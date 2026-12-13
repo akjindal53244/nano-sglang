@@ -19,7 +19,7 @@ also needs a local Qwen processor. Check the skipped tests with `python -m pytes
 Once the focused checks pass, run the [GPU smoke and parity tests](../README.md).
 
 To include the real processor and tokenizer, point this variable at your local
-snapshot. The Gloo test starts two CPU processes and needs loopback sockets.
+snapshot. The Gloo tests use two or four CPU processes and need loopback sockets.
 
 ```bash
 export NANOSGL_QWEN_PATH="$HOME/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots/37561816e66b5b9153b1b64c10968c18c1e6f4a0"

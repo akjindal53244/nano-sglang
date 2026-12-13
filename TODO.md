@@ -13,7 +13,7 @@
   for the distinction between unsupported TRT-LLM MLA prefill and alternatives.
 
 - [ ] **Validate TP and PP on real multi-GPU hardware.** The Gloo CPU test
-  checks two TP ranks with a tiny model. It cannot measure NCCL or GPU memory.
+  checks two and four TP ranks with a tiny model. It cannot measure NCCL or GPU memory.
 
 - [ ] **Re-verify older decoders after the rewrite.** Port the forced-token
   comparison, fault controls, TP, PP and graph runs from `a59d2ea`.

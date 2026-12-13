@@ -223,6 +223,13 @@ how the GPU sums the products. To keep those BF16 sums consistent, nanosgl
 temporarily pads the input to these two projections to 11,912 rows and
 discards the extra outputs. The larger projections run one chunk at a time.
 
+This has a cost. A prompt of `P` tokens takes `ceil(P / 2048)` chunks.
+Each of the 48 GDN layers runs its two gates on `P` rows for every chunk.
+Double the length of a long prompt and these projections do about four times
+the work. At 262,144 tokens the padded BF16 input alone is 2.5 GiB per layer
+per chunk. The engine reuses memory between layers. The experimental batched
+path skips that padding and can round differently.
+
 FLA normalizes the 16 query and key heads and maps each to three
 value heads. It can do this directly, so we only repeat heads explicitly
 in the reference loop.
@@ -740,9 +747,13 @@ log-probabilities directly would mix up two effects.
 For Qwen3.8, [sample_with_torch](../python/nanosgl/engine.py) keeps ties at
 the top-k cutoff. It sorts scores, excludes the low-probability tail for
 top-p, then moves the mask back to vocabulary order before calling
-`torch.multinomial`. Order matters because a random draw selects a position
-in that distribution. A different order can give the same token frequencies
-over many draws while changing which token a particular seed produces.
+`torch.multinomial`. For a single sample, [PyTorch](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/Distributions.cpp)
+draws an independent exponential value `E` for each token and picks the
+largest `probability / E`. Returning to token-ID order gives each token the
+same draw as in Transformers when both random generators start at the same
+point. A partial prefill chunk takes no draw. In a batch, other requests
+consume draws from the same generator, so changing the batch can still change
+a seeded reply. The published comparisons run one request at a time.
 
 The [runner](../tests/replay/runner.py) keeps both independent replies. If
 their IDs differ, it also runs nanosgl on the generated Transformers tokens

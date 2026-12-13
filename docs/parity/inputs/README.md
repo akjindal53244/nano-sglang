@@ -30,7 +30,7 @@ python tests/parity.py example border-collie --output-dir .parity/dog-run
 
 ## Sources
 
-- [Alice’s Adventures in Wonderland](https://huggingface.co/datasets/rwcitek/gutenberg/tree/74d5a84e340611efc71b115afe0410ac8bb26352/gutenberg) by Lewis Carroll. Chapters I–V from `cache/epub/11/pg11.txt` in the Hugging Face archive.
-- [Border collie running](https://huggingface.co/datasets/linoyts/repo-to-space-example-videos/blob/86e25b33e628cb085107fa3e3f2843fa143dd84c/border_collie_running.mp4) from linoyts on Hugging Face.
-- [Mallard duck close-up](https://commons.wikimedia.org/wiki/File:Mallard_duck_close-up.jpg) by Jon Sullivan, PD Photo.org.
-- [Candy](https://huggingface.co/datasets/huggingface/documentation-images/blob/main/p-blog/candy.JPG) from Hugging Face documentation images. Original pixels, location and device metadata removed. [Source details](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+- [Alice’s Adventures in Wonderland](https://huggingface.co/datasets/rwcitek/gutenberg/tree/74d5a84e340611efc71b115afe0410ac8bb26352/gutenberg) by Lewis Carroll. Chapters I–V from `cache/epub/11/pg11.txt` in the Hugging Face archive. [Public domain in the US](https://www.gutenberg.org/ebooks/11).
+- [Border collie running](https://huggingface.co/datasets/linoyts/repo-to-space-example-videos/blob/86e25b33e628cb085107fa3e3f2843fa143dd84c/border_collie_running.mp4) from linoyts. The [dataset card](https://huggingface.co/datasets/linoyts/repo-to-space-example-videos) lists CC0 1.0 and the clip metadata says “free-to-use (CC0-style)”.
+- [Mallard duck close-up](https://commons.wikimedia.org/wiki/File:Mallard_duck_close-up.jpg) by Jon Sullivan, PD Photo.org. Public domain.
+- [Candy](https://huggingface.co/datasets/huggingface/documentation-images/blob/e1ea84a888f97c3a54652fc13f81f8802bf63077/p-blog/candy.JPG) from [Hugging Face documentation images](https://huggingface.co/datasets/huggingface/documentation-images). Original pixels, location and device metadata removed. [CC BY-NC-SA 4.0 (noncommercial)](https://creativecommons.org/licenses/by-nc-sa/4.0/).

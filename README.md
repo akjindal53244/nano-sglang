@@ -166,6 +166,9 @@ cache. The shell uses one row. Prefix reuse would need a matching snapshot of
 every recurrent layer. Eager SDPA gathers the prefix on a resumed prompt and
 on every decode step. Long prefills can pause active decodes. The default
 `--reference` mode also reproduces full-width matrix shapes on each TP rank.
+For each chunk it pads the two small GDN gate projections to the prompt length
+to preserve BF16 rounding. At a fixed chunk size the work for those gates
+[grows quadratically with prompt length](docs/learning-guide.md#why-does-a-chunk-need-to-know-the-prompt-length).
 Selecting `--attn sdpa,fi` or requesting a positive CUDA graph size opts into
 batched execution and paged decode. In Python, use `LLM(path, attention_backend="sdpa,fi")`.
 
@@ -209,7 +212,7 @@ was identical. Mean and maximum full-vocabulary KL divergence were zero.
 |---|---:|---:|---:|---:|
 | [Transformers, greedy](docs/parity/qwen3.8-27b/greedy.md) | 37,608/37,608 | 37,608/37,608 | 6/6 | 5/5 each |
 | [Transformers, temperature 1](docs/parity/qwen3.8-27b/sampling.md) | 3,554/3,554 | 3,554/3,554 | 30/30 | 25/25 each |
-| [SGLang 1.0.0, greedy](docs/parity/README.md#sglang) | 106/15,578 on shared text histories | 9/15,578 | 3/6 | 5/5 each |
+| [SGLang 1.0.0, greedy](docs/parity/README.md#sglang) | 106/15,578 on shared text histories | 9/15,579 | 3/6 | 5/5 each |
 | [SGLang, temperature 1](docs/parity/qwen3.8-27b/sglang-sampling-comparison.json) | Unverified | Unverified | 0/30 | 25/25 each |
 
 The greedy comparison covers 15,606 prompt text and control targets, 21,412
@@ -221,16 +224,19 @@ Transformers and nanosgl share the template, processor, vision encoder,
 M-RoPE position builder, FLA kernels, PyTorch SDPA, multinomial sampling and
 score calculation. This tests nanosgl's decoder, scheduling and state handling
 on single requests. **SGLang score parity fails on all three text inputs.**
-SGLang media and sampled scores are unverified. See the [method and limitations](docs/parity/README.md).
+On the KV question, the ranking comparison includes the prediction where
+the replies first split. The target log-probability comparison stops one row
+earlier. SGLang media and sampled scores are unverified. See the [method and limitations](docs/parity/README.md).
 
 ### Run the complete Transformers check
 
 ```bash
-python tests/run_parity.py --models Qwen/Qwen3.8-27B --libraries transformers nanosgl --full-kl
+python tests/run_parity.py --models Qwen/Qwen3.8-27B --libraries transformers nanosgl
 ```
 
 Open the printed `.parity/runs/<UTC timestamp>/report.html` as the suite runs.
 The same directory holds `results.json`, the logs and each engine's traces.
+Fresh Transformers and nanosgl runs compare the full vocabulary by default.
 Allow 55 GiB for temporary scores. The runner exits nonzero on a mismatch.
 [Choose models, examples, libraries, temperatures or seeds](tests/README.md#run-the-parity-suite).
 
@@ -239,19 +245,16 @@ Allow 55 GiB for temporary scores. The runner exits nonzero on a mismatch.
 Use the [root environment](#run-it) on a GPU with space for the 27B model.
 The runner loads one library at a time and prints each answer and file path.
 Start with the [candy photo](docs/parity/inputs/media/candy.JPG). The expected
-answer is `Turtle`. These commands run greedy generation and one sampled draw.
+answer is `Turtle`. This command runs greedy generation and one sampled draw.
 
 ```bash
-python tests/parity.py example list
-python tests/parity.py example alice --output-dir .parity/alice-run
-python tests/parity.py example border-collie --output-dir .parity/dog-run
-python tests/parity.py example candy --libraries transformers nanosgl sglang --output-dir .parity/candy-run
-python tests/parity.py example candy --libraries transformers nanosgl sglang --output-dir .parity/candy-run --temperature 1 --seeds 42
+python tests/run_parity.py --models Qwen/Qwen3.8-27B --examples candy \
+  --libraries transformers nanosgl --seeds 42
 ```
 
-Open `.parity/candy-run/candy/greedy.md` or `sampling.md`. The JSON files
-include token scores and separate SGLang comparisons. For the default pair,
-run `python tests/parity.py example candy --output-dir .parity/candy-run`.
+Open the timestamped `report.html`. Each per-model directory contains
+`greedy.md`, `sampling.md` and per-library JSON traces. To include SGLang,
+add `sglang` after `nanosgl` in the command.
 
 ### Reproduce the full table and HTML report
 
@@ -261,46 +264,42 @@ plus a detailed token explorer under `Qwen3.8-27B/report.html`. It exits
 nonzero for the SGLang text mismatches recorded above.
 
 ```bash
-python tests/run_parity.py --models Qwen/Qwen3.8-27B --full-kl
+python tests/run_parity.py --models Qwen/Qwen3.8-27B
 ```
 
-To run the stages separately and write to `.parity/qwen38`, use the following.
-Run all inputs in order because SGLang seeds its engine once per sampling run.
+You can also rerun nanosgl against the greedy traces from **your own** full
+run. Replace `<timestamp>` with that run’s directory name. The checked-in
+summaries cannot serve as traces. Reusing a reference skips the fresh
+full-vocabulary comparison.
 
 ```bash
-python tests/parity.py --libraries transformers nanosgl sglang --full-kl
-python tests/parity.py --libraries transformers nanosgl sglang --temperature 1 --full-kl
-python tests/build_parity_report.py
+python tests/run_parity.py --models Qwen/Qwen3.8-27B --temperatures 0 \
+  --reuse-from ".parity/runs/<timestamp>" --reuse transformers sglang
 ```
 
-After your own full run, rerun nanosgl against the greedy reference traces
-it saved under `.parity/qwen38`. A fresh clone lacks those files. Use
-`python tests/parity.py --libraries nanosgl --reuse transformers sglang`.
-Add `--temperature 1` for the saved samples. See [test commands](tests/README.md)
-for resuming partial runs and [how to interpret parity](docs/parity/README.md)
-for score definitions and known differences.
+See [test commands](tests/README.md) for resuming partial runs and
+[how to interpret parity](docs/parity/README.md) for score definitions.
 
 ### Check experimental paged decode
 
 `--serving` tests batched projections and FlashInfer decode on the same six
-inputs. It writes separate reports in `.parity/qwen38-serving` and uses the
-same exact verdict. The [greedy comparison](docs/parity/qwen3.8-27b/serving-greedy.json) **fails**. All five
+inputs. It writes a separate timestamped report and uses the same exact verdict. The [greedy comparison](docs/parity/qwen3.8-27b/serving-greedy.json) **fails**. All five
 fixed answers agreed but only three of six replies matched token for token.
 Each request runs alone. Use the smoke test for concurrent requests.
 
 ```bash
-python tests/parity.py --serving
-python tests/parity.py --serving --temperature 1
+python tests/run_parity.py --models Qwen/Qwen3.8-27B --libraries transformers nanosgl --serving
 ```
 
 ### Older decoders
 
-The suite also supports Qwen3-0.6B for text. Two greedy spot checks on France
-and the KV explanation **failed exact parity** against Transformers. nanosgl and Transformers
+The suite also supports Qwen3-0.6B for text. [Two greedy spot checks](docs/parity/qwen3-0.6b.md)
+on France and the KV explanation **failed exact parity** against Transformers. nanosgl and Transformers
 both answered `Paris`, though the generated reasoning differed. Reproduce with
 
 ```bash
-python tests/run_parity.py --models Qwen/Qwen3-0.6B --examples france kv-cache --temperatures 0
+python tests/run_parity.py --models Qwen/Qwen3-0.6B --examples france kv-cache \
+  --libraries transformers nanosgl --temperatures 0
 ```
 
 Qwen2/2.5, other Qwen3 checkpoints, Qwen3-MoE, Llama and Mistral remain
@@ -462,8 +461,8 @@ speculative decoding remain unsupported.
 
 `--tp N` distributes the weights of each layer across N ranks. `--pp N` splits the decoder into N stages. They are alternatives, not a grid. With fewer GPUs than ranks, ranks
 share a GPU and NCCL runs over loopback TCP: slow, but the real code path, so both
-can be studied on one GPU. A CPU test checks two Gloo ranks against
-Transformers. Multi-GPU behavior remains unverified.
+can be studied on one GPU. CPU tests check two and four Gloo ranks, including
+KV-head replication. Multi-GPU behavior remains unverified.
 
 The setup above includes the OpenAI client and Parquet reader. See
 [benchmark/README.md](benchmark/README.md) for workloads and timing definitions.
@@ -471,4 +470,4 @@ The setup above includes the OpenAI client and Parquet reader. See
 See [follow-up work](TODO.md) for open parity questions, multi-GPU testing
 and teaching ideas.
 
-[Input sources](docs/parity/inputs/README.md#sources) · [License](LICENSE)
+The [MIT license](LICENSE) covers the code. See the [example credits](docs/parity/inputs/README.md#sources) for the text, photos and video, including the noncommercial Candy photo.

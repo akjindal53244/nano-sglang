@@ -1,6 +1,6 @@
 # Walk through an inference engine
 
-For a model-first introduction, read the [component guide](qwen3.8-27b-architecture.md), then open [Inside Qwen3.8-27B](qwen3.8-27b.html)
+For a model-first introduction, open [Inside Qwen3.8-27B](qwen3.8-27b.html)
 in a browser from your checkout. It follows the Candy photo through the vision
 encoder and all 64 decoder layers. This guide goes deeper into the engine
 that runs those layers for many requests.
@@ -304,12 +304,12 @@ chooses the spatial resolution and repeats the last frame to complete the
 third pair. Count the resulting placeholders to know how much space the
 video needs. Counting only complete pairs would miss the final slice.
 
-The timestamps themselves become text tokens. For [PIA26811](parity/inputs/media/PIA26811.mp4),
-861 frames play in 35.875 seconds, giving 24 frames per second. PyAV reports
-an average rate of about 23.944 for this file. That small difference can change
-the timestamp strings even when the sampler picks the same frames. nanosgl
-uses the presentation duration when available. Check both the pixels and
-the token IDs when debugging a video.
+Timestamps become text tokens. In the [border collie clip](parity/inputs/media/border_collie_running.mp4),
+300 frames play in 10.01 seconds. The processor selects 20 frames and forms
+10 pairs. The first pair is labeled `<0.3 seconds>` and the last `<9.7 seconds>`.
+With 80 × 44 patches per pair and a 2 × 2 merger, the clip contributes
+10 × 80 × 44 ÷ 4 = **8,800 visual tokens**. Check the prompt IDs alongside
+the pixels because a different frame rate can change the timestamp strings.
 
 Try `python -m pytest -q tests/unit/test_media.py tests/unit/test_qwen_model.py`.
 The tiny replay splits an image and a video inside one message, then checks

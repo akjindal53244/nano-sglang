@@ -6,10 +6,11 @@ to GPU execution and back. This educational revamp builds on
 readability goals of [nanoGPT](https://github.com/karpathy/nanoGPT) and
 [nanochat](https://github.com/karpathy/nanochat).
 
-Start with the [Qwen3.8 architecture guide](docs/qwen3.8-27b-architecture.md),
-then [trace a photo through the decoder](#inside-qwen38-27b). The [parity results](#qwen38-27b-parity) compare
-nanosgl with Hugging Face Transformers and SGLang on six conversations and
-include commands to reproduce the measurements.
+Start with [Inside Qwen3.8-27B](#inside-qwen38-27b). The interactive guide
+connects each component to the code as a photo moves through the decoder.
+The [parity results](#qwen38-27b-parity) show
+which conversations have been measured against Transformers and SGLang
+and how to run the current suite.
 
 The package is **15 Python files with no native extensions of its own**. The
 transformer is an ordinary PyTorch `nn.Module`. One scheduler handles both offline
@@ -92,8 +93,7 @@ dependency versions; it is a reference environment, not a complete platform lock
 ## Qwen3.8-27B with text, images and video
 
 Start with [five tokens through the hybrid decoder](docs/learning-guide.md#follow-five-tokens-through-qwen38).
-The [model overview](docs/qwen3.8-27b-plan.md) maps the checkpoint weights to
-the decoder, vision tower and unused draft head.
+The [checkpoint table](docs/qwen3.8-27b.html#config) maps weights to the decoder, vision tower and unused draft head. See the [Qwen checklist](docs/qwen3.8-27b-todo.md) for open questions.
 The example below uses one GPU with automatic KV sizing. The first launch
 downloads the full checkpoint. nanosgl loads about 50.1 GiB of
 BF16 text weights and 0.86 GiB of vision weights, including for text chats.
@@ -113,7 +113,7 @@ conversation so far. Use `/reset` to drop the previous attachments.
 /image docs/parity/inputs/media/mallard.jpg What bird is this?
 What color is its bill?
 /reset
-/video docs/parity/inputs/media/PIA26811.mp4 Does the silhouette move up or down?
+/video docs/parity/inputs/media/border_collie_running.mp4 Does the dog run toward or away from the camera?
 /exit
 ```
 
@@ -126,8 +126,8 @@ from nanosgl.llm import LLM
 
 parts = [
     {"type": "image", "image": "docs/parity/inputs/media/mallard.jpg"},
-    {"type": "video", "video": "docs/parity/inputs/media/PIA26811.mp4"},
-    {"type": "text", "text": "What color is the duck's bill? Does the silhouette move up or down?"},
+    {"type": "video", "video": "docs/parity/inputs/media/border_collie_running.mp4"},
+    {"type": "text", "text": "What color is the duck's bill? Does the dog run toward or away from the camera?"},
 ]
 chat = [{"role": "user", "content": parts}]
 with LLM("Qwen/Qwen3.8-27B") as llm:
@@ -150,7 +150,7 @@ nanosgl rejects the request without silently resizing it.
 
 Try the [actual prompts, photos and videos](docs/parity/inputs/), including
 [a mallard](docs/parity/inputs/media/mallard.jpg) and
-[a rover video](docs/parity/inputs/media/PIA26811.mp4). See
+[a border collie video](docs/parity/inputs/media/border_collie_running.mp4). See
 [how an image becomes six tokens](docs/learning-guide.md#how-an-image-becomes-six-tokens)
 and [the parity measurements](docs/parity/README.md).
 
@@ -182,7 +182,7 @@ uses the entire budget before the answer.
 ## Qwen3.8-27B parity
 
 **Inspect saved results without a GPU.** Open [report.html](docs/parity/report.html)
-from a local checkout. To share one file with all 108 generations, 30 replays
+from a local checkout. To share one file with 72 generations, 20 replays
 and the media embedded, run the following from the repo root with Python 3.11+
 and open `.parity/published/report.html`.
 

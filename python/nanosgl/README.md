@@ -1,7 +1,6 @@
 # Inside nanosgl
 
-For Qwen3.8, start with the [component guide](../../docs/qwen3.8-27b-architecture.md)
-and open the [interactive architecture guide](../../docs/qwen3.8-27b.html)
+For Qwen3.8, open the [interactive architecture guide](../../docs/qwen3.8-27b.html)
 in a browser from your checkout. Follow the Candy request into the source at
 each step, from visual embeddings to the last predicted token.
 

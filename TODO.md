@@ -1,7 +1,7 @@
 # Follow-up work
 
 - [ ] **Benchmark attention backends on RTX PRO 6000 Blackwell with larger models.**
-  Compare `sdpa,fi` serving and `--reference` on Qwen3.8. Use `fi` for the original decoders on SM120.
+  Use `fi` for the original decoders on SM120.
   Compare prefill and decode separately,
   including `fi,trtllm` (FA2 prefill, XQA decode), longer contexts, and larger
   batches. Investigate SM120-compatible cuDNN/FMHAv2 prefill before changing the
@@ -18,19 +18,7 @@
 - [ ] **Re-verify older decoders after the rewrite.** Port the forced-token
   comparison, fault controls, TP, PP and graph runs from `a59d2ea`.
 
-- [ ] **Extend [Qwen3.8 validation](docs/parity/README.md).**
-  Isolate the first operation behind the SGLang score difference at
-  position 1,562 and the larger distribution shift at 2,688 in the financial report. Verify SGLang's visual inputs
-  before comparing image or video scores. Test longer videos.
-  Measure paged FA2 and batched execution separately from single-request
-  reference mode. Compare raw scores on identical token histories
-  before enabling kernel fusions. Measure the cost of gathering long KV
-  prefixes during chunked prefill.
-
-- [ ] **Measure vision latency and the cost of sharing prefixes.**
-  Reuse requires a cache key that includes the visual inputs and rotary
-  positions. Restore the matching recurrent state and convolution history
-  whenever the decoder reuses KV pages.
+See the [Qwen3.8-27B checklist](docs/qwen3.8-27b-todo.md) for model-specific parity, memory and performance work.
 
 ## Learning materials and future models
 

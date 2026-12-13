@@ -196,17 +196,17 @@ def test_local_and_inline_files(media, tmp_path):
 
 
 def test_mp4_timestamps_use_presentation_duration(media):
-    """861 frames in 35.875 seconds gives 24 fps. PyAV reports 23.944 for this MP4."""
+    """The 300-frame clip spans 10.01 s. Qwen writes one timestamp per frame pair."""
     from tests.replay.inputs import EXAMPLES
 
-    clip = EXAMPLES["PIA26811"]["media"]
+    clip = EXAMPLES["border-collie"]["media"]
     local = media.encode(make_chat_messages({"type": "video", "video": clip}))
     inline = media.encode(
         make_chat_messages(make_inline_attachment("video/mp4", clip.read_bytes()))
     )
     assert local.input_ids == inline.input_ids
     rendered = media.processor.decode(local.input_ids)
-    assert "<0.2 seconds>" in rendered and "<35.8 seconds>" in rendered
+    assert "<0.3 seconds>" in rendered and "<9.7 seconds>" in rendered
 
 
 def test_jpeg_orientation_follows_the_input_type(media, tmp_path):

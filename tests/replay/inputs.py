@@ -27,13 +27,12 @@ EXAMPLES = {
         "question": "Explain KV caching in one sentence.",
         "expected_answer": None,  # Many one-sentence explanations are valid.
     },
-    "financial-report": {
-        "system": "You are a financial analyst. Use only the report supplied by the user.",
-        "question": (INPUTS / "financial-report.txt").read_text(encoding="utf-8")
-        + "\n\nAccording to the report, by how many jobs did the average monthly pace of job gains "
-        "decrease from the first quarter of 2024 to the remainder of 2024? "
-        "Return only the integer, without commas or units.",
-        "expected_answer": "108000",
+    "alice": {
+        "system": "Use only the supplied chapters to answer the question.",
+        "question": (INPUTS / "alice.txt").read_text(encoding="utf-8")
+        + "\nHow many inches taller was Alice just after finishing the “DRINK ME” bottle in "
+        "Chapter I than the upright Caterpillar in Chapter V? Answer with the integer only.",
+        "expected_answer": "7",
     },
     "mallard": {
         "system": "Describe only what is visible in the photograph. Do not infer colors from the species.",
@@ -41,11 +40,10 @@ EXAMPLES = {
         "question": "What is the predominant color of the duck's bill? Answer with one word.",
         "expected_answer": "Yellow",
     },
-    "PIA26811": {
-        "media": INPUTS / "media/PIA26811.mp4",
-        "question": "Relative to the bright circular disk, does the dark silhouette travel upward "
-        "or downward? Answer only UP or DOWN.",
-        "expected_answer": "DOWN",
+    "border-collie": {
+        "media": INPUTS / "media/border_collie_running.mp4",
+        "question": "Does the dog run toward the camera or away from it? Answer only TOWARD or AWAY.",
+        "expected_answer": "TOWARD",
     },
     "candy": {
         "media": INPUTS / "media/candy.JPG",

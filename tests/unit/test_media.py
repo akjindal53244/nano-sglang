@@ -410,3 +410,30 @@ def test_video_frame_budget_is_shared_across_attachments(media, monkeypatch):
     clip = {"type": "video", "video": [Image.new("RGB", (64, 64))] * 3}
     with pytest.raises(ValueError, match="Too many video frames"):
         media.encode(make_chat_messages(clip, clip))
+
+
+def test_offline_pil_16bit_pixels_match_encoded_images_and_frames(media):
+    from nanosgl.media import _decode_image
+
+    image = Image.new("I;16", (64, 64), 40000)
+    rgb = Image.new("RGB", image.size, (156,) * 3)
+    assert _decode_image(image, 4096)[0].tobytes() == rgb.tobytes()
+    video = make_chat_messages({"type": "video", "video": [image, image]})
+    frames = media._decode_attachments(video)[2][0]
+    assert all(frame.tobytes() == rgb.tobytes() for frame in frames)
+    assert image.getpixel((0, 0)) == 40000
+
+
+def test_mp4_decode_budget_counts_skipped_frames_across_clips(media, monkeypatch):
+    pixels = 64 * 64
+    data = encode_mp4([Image.new("RGB", (64, 64))] * 8, frame_rate=8)
+    clip = make_inline_attachment("video/mp4", data)
+    # Two sampled frames cost seven decoded frames. The eighth is never requested.
+    monkeypatch.setattr(
+        media.processor.video_processor, "sample_frames", lambda metadata: torch.tensor([0, 6])
+    )
+    monkeypatch.setattr("nanosgl.media.MAX_DECODE_PIXELS", 14 * pixels)
+    media._decode_attachments(make_chat_messages(clip, clip))
+    monkeypatch.setattr("nanosgl.media.MAX_DECODE_PIXELS", 14 * pixels - 1)
+    with pytest.raises(ValueError, match="decoding pixel limit"):
+        media._decode_attachments(make_chat_messages(clip, clip))

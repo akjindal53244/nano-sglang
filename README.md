@@ -145,7 +145,10 @@ JPEG, WebP or a short MP4 with fixed dimensions, a frame count and a frame
 rate. The decoder applies the MP4 display rotation before patch extraction.
 Each request can include up to eight items, 32 MiB per file,
 3,600 source video frames in total and 64 Mi pixels across decoded images and sampled
-frames. The checkpoint processor chooses the resolution for each input.
+frames. MP4 decoding also has a separate budget of 1,073,741,824 pixels per
+request. Count every frame through the last sampled frame, including skipped
+frames. For example, a 1920 × 1080 clip can use up to 517 decoded frames.
+The checkpoint processor chooses the resolution for each input.
 Transformers 5.19 reads encoded images in file order. PIL inputs honor EXIF
 rotation. Each group of four patches becomes a visual token.
 nanosgl counts those tokens alongside timestamps, template tokens and text.
@@ -389,8 +392,7 @@ the body is too large or the prompt exceeds the usable mount even when
 empty. Reduce the input or increase the mount for shared memory errors. HTTP 503 means space is temporarily busy. Retry after
 `Retry-After`. Text bypasses this check.
 
-Video input is limited to 3,600 source frames per request, including frames
-skipped during sampling. Encoded images follow the checkpoint loader's file
+The same [video budgets](#qwen38-27b-with-text-images-and-video) apply to HTTP. Encoded images follow the checkpoint loader's file
 orientation. Offline PIL images honor EXIF orientation.
 
 ```python

@@ -20,6 +20,7 @@ from PIL import Image, ImageOps
 
 MAX_ITEMS = 8
 MAX_VIDEO_FRAMES = 3600  # Total frames the decoder might visit, including unsampled ones.
+MAX_DECODE_PIXELS = 1 << 30  # MP4 decoding work across clips, including skipped frames.
 MAX_BYTES = 32 << 20
 MAX_PIXELS = 64 << 20  # Sampled pixels before the processor resizes them.
 MEDIA_TOKENS = (
@@ -163,6 +164,14 @@ def _read_media_source(part, media_type):
     return BytesIO(media_bytes)
 
 
+def _pil_rgb(image):
+    # PIL clips values above 255 on a direct I;16 -> RGB conversion.
+    # Keep the high byte of each sample, as torchvision does for PNG files.
+    if image.mode.startswith("I;16"):
+        image = image.convert("I").point(lambda value: value / 256)
+    return image if image.mode == "RGB" else image.convert("RGB")
+
+
 def _decode_image(source, pixels_left):
     """Read the header and check the decoded pixel count before allocating RGB."""
     from torchvision.io import decode_image
@@ -173,7 +182,7 @@ def _decode_image(source, pixels_left):
     if pixels_left < 0:
         raise ValueError("Too many image pixels")
     if is_pil_image:
-        return ImageOps.exif_transpose(image).convert("RGB"), pixels_left
+        return _pil_rgb(ImageOps.exif_transpose(image)), pixels_left
 
     # View the compressed file as [bytes] without copying. The checkpoint's
     # loader decodes [3, height, width] in file order, ignoring EXIF rotation.
@@ -190,7 +199,7 @@ def _decode_image(source, pixels_left):
         raise ValueError("Unreadable image") from error
 
 
-def _decode_video(source, video_processor, pixels_left, frames_left=MAX_VIDEO_FRAMES):
+def _decode_video(source, video_processor, pixels_left, frames_left, decode_pixels_left):
     """Use Qwen's frame sampler, preserving original timestamps for the template."""
     import av
     from transformers.video_utils import VideoMetadata
@@ -208,8 +217,9 @@ def _decode_video(source, video_processor, pixels_left, frames_left=MAX_VIDEO_FR
             raise ValueError("All sampled video frames must have the same dimensions")
         if frame_count * source[0].width * source[0].height > pixels_left:
             raise ValueError("Too many video pixels")
-        frames = [frame if frame.mode == "RGB" else frame.convert("RGB") for frame in source]
-        return frames, VideoMetadata(frame_count, fps=24, frames_indices=list(range(frame_count)))
+        frames = [_pil_rgb(frame) for frame in source]
+        metadata = VideoMetadata(frame_count, fps=24, frames_indices=list(range(frame_count)))
+        return frames, metadata, 0  # Already decoded.
 
     # Inspect the stream before allocating RGB frames. Opening an in-memory
     # MP4 explicitly prevents a playlist from resolving arbitrary URLs.
@@ -232,7 +242,13 @@ def _decode_video(source, video_processor, pixels_left, frames_left=MAX_VIDEO_FR
         # PyAV updates the stream's dimensions as it decodes. Every frame
         # must match the dimensions used to reserve this clip's pixel budget.
         initial_width, initial_height = stream.codec_context.width, stream.codec_context.height
-        if sample_count * initial_height * initial_width > pixels_left:
+        # Sampling sparsely reduces RGB memory, but the decoder still visits
+        # every frame up to the last requested index, including frame zero.
+        frame_pixels = initial_width * initial_height
+        decoded_pixels = (sampled_indices[-1] + 1) * frame_pixels
+        if decoded_pixels > decode_pixels_left:
+            raise ValueError("Video decoding pixel limit exceeded. Use a shorter or smaller clip.")
+        if sample_count * frame_pixels > pixels_left:
             raise ValueError("Too many video pixels. Use a shorter or smaller clip.")
         frames = []
         for frame_index, frame in enumerate(container.decode(stream)):
@@ -255,7 +271,7 @@ def _decode_video(source, video_processor, pixels_left, frames_left=MAX_VIDEO_FR
         if len(frames) != sample_count:
             raise ValueError("Incomplete video")
         metadata.frames_indices = sampled_indices
-        return frames, metadata
+        return frames, metadata, decoded_pixels
 
 
 class PromptEncoder:
@@ -406,6 +422,7 @@ class PromptEncoder:
         conversation, video_metadata = [], []
         images, videos = [], []
         pixels_left, frames_left = MAX_PIXELS, MAX_VIDEO_FRAMES
+        decode_pixels_left = MAX_DECODE_PIXELS
         for message in messages:
             template_parts = []
             content = message.get("content") if isinstance(message, dict) else None
@@ -432,9 +449,10 @@ class PromptEncoder:
                     images.append(image)
                 else:
                     video_processor = self.processor.video_processor
-                    frames, clip_metadata = _decode_video(
-                        source, video_processor, pixels_left, frames_left
+                    frames, clip_metadata, decoded_pixels = _decode_video(
+                        source, video_processor, pixels_left, frames_left, decode_pixels_left
                     )
+                    decode_pixels_left -= decoded_pixels
                     frames_left -= clip_metadata.total_num_frames
                     pixels_left -= sum(frame.width * frame.height for frame in frames)
                     videos.append(frames)

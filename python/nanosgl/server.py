@@ -48,6 +48,10 @@ logger = init_logger(__name__)
 _shared_memory_lock = threading.Lock()
 
 
+class MediaTooLarge(ValueError):
+    """The prompt can never fit in the shared-memory queue on this host."""
+
+
 def _prepare_prompt(encoder: PromptEncoder, prompt, **template_options) -> list[int] | MediaPrompt:
     """Reserve shared storage before the queue's background thread sees the tensors."""
     prepared_prompt = encoder.encode(prompt, **template_options)
@@ -74,7 +78,7 @@ def _prepare_prompt(encoder: PromptEncoder, prompt, **template_options) -> list[
         available_bytes = (mount_stats.f_bavail - mount_stats.f_blocks // 8) * mount_stats.f_frsize
         capacity = (mount_stats.f_blocks - mount_stats.f_blocks // 8) * mount_stats.f_frsize
         if required_bytes > capacity:
-            raise OverflowError("Media exceeds shared memory capacity. Reduce the input size.")
+            raise MediaTooLarge("Media exceeds shared memory capacity. Reduce the input size.")
         if required_bytes > available_bytes:
             # The media queue is bounded by bytes in shared memory.
             raise queue.Full(
@@ -120,12 +124,10 @@ class Frontend:
 
     def __init__(self, config: Config, request_queue, reply_pipe, workers: list):
         """Keep the queue to the schedulers and the pipe from them, and load the tokenizer."""
-        self.config, self.request_queue, self.reply_pipe, self.workers = (
-            config,
-            request_queue,
-            reply_pipe,
-            workers,
-        )
+        self.config = config
+        self.request_queue = request_queue
+        self.reply_pipe = reply_pipe
+        self.workers = workers
         self.encoder = PromptEncoder(config.model_path)
         self.streams: dict[int, asyncio.Queue[Output]] = {}  # uid -> its client's outputs
         self._request_ids = itertools.count()
@@ -399,7 +401,7 @@ def create_app(frontend: Frontend) -> FastAPI:
                 reasoning_effort=request.reasoning_effort,
                 preserve_thinking=request.preserve_thinking,
             )
-        except OverflowError as error:
+        except MediaTooLarge as error:
             raise HTTPException(413, str(error)) from error
         except queue.Full as error:
             raise HTTPException(503, str(error), headers={"Retry-After": "1"}) from error
@@ -490,7 +492,7 @@ def run_shell(config: Config, request_queue, reply_pipe, workers: list) -> None:
                 reasoning_effort=config.reasoning_effort,
                 preserve_thinking=config.preserve_thinking,
             )
-        except (queue.Full, OverflowError, OSError, ValueError, TemplateError) as error:
+        except (queue.Full, OSError, ValueError, TemplateError) as error:
             print(f"Error: {error}")
             history.pop()
             continue

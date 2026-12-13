@@ -324,11 +324,11 @@ def test_processor_failures_reach_the_server_error_handler(monkeypatch, stream):
     """FastAPI sends 500 and reraises unexpected failures before any stream starts."""
     frontend = make_frontend(monkeypatch, (5, "length"))
     encode_media = frontend.encoder._encode_media = Mock()
-    encode_media.side_effect = RuntimeError("processor bug")
+    encode_media.side_effect = OverflowError("processor bug")
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
     messages = [{"role": "user", "content": [image]}]
     app = create_app(frontend)
-    with pytest.raises(RuntimeError, match="processor bug"):
+    with pytest.raises(OverflowError, match="processor bug"):
         post(app, messages=messages, stream=stream)
     assert not frontend.request_queue.sent
     assert post(app, prompt="hi")[0] == 200

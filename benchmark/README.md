@@ -1,9 +1,14 @@
 # Benchmarks
 
-These scripts are experiments, separate from the default CPU test suite. Install
-optional clients/readers with `uv pip install -e '.[benchmark]' -c constraints.txt`.
-Validate outputs before comparing speed; use `tests/smoke.py` to record a workload
-and its environment.
+Run these scripts from the repository root in the same `.venv` as nanosgl.
+The [installation steps](../README.md#run-it) include the benchmark dependencies.
+Check the outputs before comparing speed. The [test guide](../tests/README.md)
+covers scheduler checks and [Qwen3.8 parity](../README.md#qwen38-27b-parity).
+Record the small model’s workload and environment before measuring throughput.
+
+```bash
+python tests/smoke.py --report /tmp/nanosgl-reference.json
+```
 
 ## Offline workloads
 
@@ -20,20 +25,31 @@ the timed region; the WildChat run can reuse its warmup prompt's prefix.
 
 ## Online workloads
 
-Launch the server first, then run a client:
+In the first terminal, start a server on port 1919. The Qwen trace client
+uses synthetic shared prefixes, so this example disables prefix reuse.
 
 ```bash
-python -m nanosgl --model Qwen/Qwen3-0.6B
-python benchmark/online/bench_simple.py
+python -m nanosgl --model Qwen/Qwen3-0.6B --cache naive
 ```
 
-Both clients import their HTTP timing helpers from `client.py` beside them.
-`bench_simple.py` sends a concurrent synthetic batch. `bench_qwen.py` downloads
-Qwen's anonymous usage trace and replays arrival times and requested lengths.
+In a second terminal, activate the same environment. Run the synthetic batch
+or the longer trace replay after the server is ready.
+
+```bash
+source .venv/bin/activate
+python benchmark/online/bench_simple.py
+python benchmark/online/bench_qwen.py
+```
+
+Both clients use [client.py](online/client.py). Start with `benchmark_request`
+to see where timing begins and how the first text is detected. The synthetic
+benchmark uses `benchmark_batch` to send all requests at once. `bench_qwen.py`
+downloads Qwen's anonymous usage trace and calls `replay_requests` to reproduce
+the arrival times and requested lengths.
 It creates synthetic text, so chat-template overhead and tokenization can change
-actual input lengths. Its shared-prefix option creates artificial cache locality:
-use `--cache naive` on the server for that workload, or disable `shared_prefix`
-when studying radix caching. Do not interpret it as the original private prompts.
+actual input lengths. To study radix caching, restart the server with
+`--cache radix` and set `shared_prefix=False` in [bench_qwen.py](online/bench_qwen.py)
+to avoid artificial cache hits.
 
 The client clock starts **before** awaiting response headers. Results report
 time to first nonempty text, full request latency, requests/s, and requested

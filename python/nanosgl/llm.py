@@ -5,8 +5,9 @@ from __future__ import annotations
 import torch
 from nanosgl.config import Config
 from nanosgl.core import SamplingParams
+from nanosgl.media import MediaPrompt, PromptEncoder
 from nanosgl.scheduler import Scheduler
-from nanosgl.utils import load_tokenizer
+from nanosgl.utils import resolve_model_path
 
 
 class LLM:
@@ -17,41 +18,80 @@ class LLM:
 
     def __init__(self, model_path: str, dtype: torch.dtype = torch.bfloat16, **kwargs):
         """Load the tokenizer and the engine. Other keyword arguments are Config fields."""
-        self.tokenizer = load_tokenizer(model_path)
-        self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs))
+        model_path = resolve_model_path(model_path)
+        self.encoder = PromptEncoder(model_path)
+        self.tokenizer = self.encoder.tokenizer
+        self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs), self.tokenizer)
+
+    def chat(
+        self,
+        conversations: list[list[dict]],
+        sampling_params: list[SamplingParams] | SamplingParams,
+        **template_options,
+    ) -> list[dict]:
+        """Render chats with optional image and video blocks, then generate in a batch."""
+        if self.scheduler is None:
+            raise RuntimeError("LLM is closed")
+        prepared_prompts = [
+            self.encoder.encode(conversation, **template_options) for conversation in conversations
+        ]
+        return self._generate_batch(prepared_prompts, sampling_params)
 
     def generate(
         self,
-        prompts: list[str] | list[list[int]],
+        prompts: list[str | list[int] | MediaPrompt],
         sampling_params: list[SamplingParams] | SamplingParams,
     ) -> list[dict]:
-        """Generate for every prompt at once: one {"text", "token_ids"} dict per prompt.
+        """Return one {"text", "token_ids"} dict per prompt in input order.
 
         A string is a raw prompt. Pass chat-template token IDs for a chat. One
         SamplingParams serves every prompt; a list gives each prompt its own.
         """
         if self.scheduler is None:
             raise RuntimeError("LLM is closed")
+        # chat() already validated the processor output. Here the caller
+        # can also supply a MediaPrompt built or modified by hand.
+        prepared_prompts = []
+        for prompt in prompts:
+            if isinstance(prompt, MediaPrompt):
+                prompt.validate(self.scheduler.config.hf_config)
+            elif isinstance(prompt, str):
+                prompt = self.tokenizer.encode(prompt)
+            else:
+                prompt = list(prompt)
+            prepared_prompts.append(prompt)
+        return self._generate_batch(prepared_prompts, sampling_params)
+
+    def _generate_batch(self, prepared_prompts, sampling_params):
+        """Submit only after every prompt has been prepared successfully."""
         if not self.scheduler.idle:  # An interrupted call left requests numbered like ours.
             raise RuntimeError("An earlier generate() did not finish; create a new LLM")
         if isinstance(sampling_params, SamplingParams):
-            sampling_params = [sampling_params] * len(prompts)
-        if len(sampling_params) != len(prompts):
+            sampling_params = [sampling_params] * len(prepared_prompts)
+        if len(sampling_params) != len(prepared_prompts) or not all(
+            isinstance(params, SamplingParams) for params in sampling_params
+        ):
             raise ValueError("Provide exactly one SamplingParams per prompt")
-        # Tokenize every prompt first: one that fails must not leave the others queued.
-        prompts = [self.tokenizer.encode(p) if isinstance(p, str) else list(p) for p in prompts]
-        for uid, (ids, params) in enumerate(zip(prompts, sampling_params)):
-            self.scheduler.submit(uid, ids, params)
-        outputs, errors = [[] for _ in prompts], []
+        for request_id, request_params in enumerate(sampling_params):
+            self.scheduler.submit(request_id, prepared_prompts[request_id], request_params)
+        # This list belongs to chat() or generate(). Only the scheduler needs
+        # the expanded images now, and it can release each one after prefill.
+        prepared_prompts.clear()
+        # Requests can finish out of order. Each ID is the original prompt index.
+        generated_ids_by_request = [[] for _ in sampling_params]
+        first_error = None
         while not self.scheduler.idle:
             for output in self.scheduler.step():
                 if output.error:
-                    errors.append(output.error)
+                    first_error = first_error or output.error
                 elif output.finish_reason != "stop":  # A stopping EOS is not output.
-                    outputs[output.uid].append(output.token_id)
-        if errors:  # Raised after the valid prompts finish, so this LLM stays usable.
-            raise ValueError(errors[0])
-        return [{"text": self.tokenizer.decode(ids), "token_ids": ids} for ids in outputs]
+                    generated_ids_by_request[output.uid].append(output.token_id)
+        if first_error:  # Raised after the valid prompts finish, so this LLM stays usable.
+            raise ValueError(first_error)
+        return [
+            {"text": self.tokenizer.decode(token_ids), "token_ids": token_ids}
+            for token_ids in generated_ids_by_request
+        ]
 
     def shutdown(self) -> None:
         """Release the model, the KV pool, and the CUDA graphs. A second call does nothing."""

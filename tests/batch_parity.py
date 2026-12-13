@@ -41,6 +41,7 @@ from tests.replay.scores import (
     score_prompt_tokens,
     summarize_scores,
 )
+from tests.run_parity import write_dashboard
 
 EOS_IDS = MODELS[MODEL]["eos_ids"]
 
@@ -290,7 +291,8 @@ def run_nanosgl(checkpoint, jobs, scratch, max_prefill_length):
                     batch_layout=result["batch_layout"],
                     max_prefill_length=llm.scheduler.config.max_extend_tokens,
                     index=index,
-                    passed=exact_parity(row),
+                    pair="Transformers / nanosgl",
+                    status="Pass" if exact_parity(row) else "Fail",
                     transformers_reasoning=reference["reasoning_tokens"],
                     nanosgl_reasoning=result["reasoning_tokens"],
                 )
@@ -299,7 +301,7 @@ def run_nanosgl(checkpoint, jobs, scratch, max_prefill_length):
                     path.unlink()
                 print(
                     index,
-                    "PASS" if row["passed"] else "FAIL",
+                    row["status"].upper(),
                     row.get("error", ""),
                     "max full KL",
                     row.get("full_kl_max"),
@@ -346,7 +348,8 @@ def main(argv=None):
 
     args = parse_arguments(argv)
     seeds = args.seeds if args.temperature else [None]
-    directory = args.output_root / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%fZ")
+    started = datetime.now(timezone.utc)
+    directory = args.output_root / started.strftime("%Y%m%d-%H%M%S-%fZ")
     print("Saving", directory.resolve(), flush=True)
     jobs = []
     batches = (
@@ -375,19 +378,27 @@ def main(argv=None):
         if worker.exitcode:
             raise SystemExit(f"Transformers exited with code {worker.exitcode}")
         rows = run_nanosgl(checkpoint, jobs, Path(temp), args.max_prefill_length)
-    report = directory / "results.json"
-    report.write_text(
-        json.dumps(
-            {
-                "environment": execution_environment(),
-                "rows": rows,
-            },
-            indent=2,
-            allow_nan=False,
-        )
+    failures = sum(row["status"] == "Fail" for row in rows)
+    job = {
+        "model": MODEL,
+        "temperature": args.temperature,
+        "rows": rows,
+        "skipped": [],
+        "status": "Fail" if failures else "Pass",
+    }
+    write_dashboard(
+        directory,
+        {
+            "started": started.isoformat(),
+            "finished": datetime.now(timezone.utc).isoformat(),
+            "environment": execution_environment(),
+            "libraries": ["transformers", "nanosgl"],
+            "reused": [],
+            "seeds": args.seeds if args.temperature else [],
+            "jobs": [job],
+        },
     )
-    failures = sum(not row["passed"] for row in rows)
-    print(f"{len(rows)} rows, {failures} failed. Saved {report}")
+    print(f"{len(rows)} rows, {failures} failed. Saved {directory / 'report.html'}")
     return int(failures > 0)
 
 

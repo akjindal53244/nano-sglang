@@ -102,7 +102,8 @@ function renderRow(row){
     return `<p><b>${name}</b> · ${row[prefix+"tokens"]} tokens · ${escapeHTML(row[prefix+"stop"])}<br>${escapeHTML(row[prefix+"answer"]||"No answer")}</p>`;
   }).join("");
   const detail = row.error || row.unavailable || (row.replayed ? "Scored on a separate replay" : "");
-  return `<tr><td>${badge(row.status)}</td><td><details><summary>${row.example_name}</summary>${answers}
+  const batch = row.batch_size ? ` · row ${row.index+1}/${row.batch_size} · ${row.batch_layout}` : "";
+  return `<tr><td>${badge(row.status)}</td><td><details><summary>${row.example_name}${batch}</summary>${answers}
     <p>${escapeHTML(detail)}</p></details></td><td>${row.seed ?? "—"}</td><td>${row.pair}</td>
     <td>${row.same_ids==null?"—":row.same_ids?"Yes":"No"}</td>
     <td>${ratio(row.exact_logprobs,row.positions)}</td><td>${ratio(row.top5_exact,row.distribution_positions ?? row.positions)}</td>
@@ -115,7 +116,7 @@ function render(){
     const visible=job.rows.filter(row=>(!pair || pair===row.pair) && (!status || row.status===status));
     if(job.rows.length && !visible.length)return "";
     return `<section><div class="row"><h2>${job.model} &nbsp; <small>${job.temperature?"Temperature 1":"Greedy"}</small></h2>
-      <div>${job.status!=="Skipped" ? `<a href="${job.log}">Run log ↗</a> &nbsp;`:""}${badge(job.status)}</div></div>
+      <div>${job.log && job.status!=="Skipped" ? `<a href="${job.log}">Run log ↗</a> &nbsp;`:""}${badge(job.status)}</div></div>
       ${job.skipped.length?`<p>Text model · skipped media inputs &nbsp; ${job.skipped.join(", ")}</p>`:""}
       ${job.error?`<p class="Error">${escapeHTML(job.error)}</p>`:""}
       ${visible.length?`<div class="scroll"><table><thead><tr><th>Result</th><th>Input</th><th>Seed</th><th>Engines</th>

@@ -97,12 +97,16 @@ python tests/batch_parity.py --examples france kv-cache --mixed
 python tests/batch_parity.py --temperature 1 --seeds 42 --batch-sizes 2
 ```
 
-Open `.parity/batches/<timestamp>/results.json` for per-request verdicts, layout,
+Open `.parity/batches/<timestamp>/report.html` or its companion `results.json`
+for per-request verdicts, layout,
 reasoning counts, final answers, log-probability errors, top five and full KL.
 The subdirectories hold each engine's token traces. Greedy runs score prompts
 and replies. Sampling scores replies only. Padding never counts. If replies
 diverge, KL stops at the first differing choice because later histories differ.
-Any changed token, score or incomplete answer fails the run.
+Any changed token, score or incomplete answer fails the run. A `uniform` layout
+runs the offline group as one matrix. `continuous` means the scheduler kept
+individual projection shapes. This includes a single request, a group that
+exceeded available capacity, or unequal prompt lengths requiring multiple chunks.
 
 The default is 8,192 new tokens per request. `--max-prefill-length` sets the
 nanosgl prefill budget for a chunking experiment. Allow roughly 1 MB per scored

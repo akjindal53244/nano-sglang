@@ -380,3 +380,26 @@ def test_tensor_parallel_prefill_matches_all_48_heads():
         )
         assert torch.equal(local_output, resumed.chunk(2, 2)[rank])
         assert torch.equal(local_state, final_state.chunk(2, 1)[rank])
+
+
+@CUDA
+@torch.inference_mode()
+def test_contiguous_decode_updates_only_the_selected_state_rows():
+    """The same FLA recurrence can write a fresh state or update its input in place."""
+    from nanosgl.gdn import apply_delta_rule
+
+    # The Q, K and V slices share a wider tensor. A wrong stride can read the
+    # next request's channels, even though the first request looks correct.
+    packed = torch.randn(3, 1, 10, 128, device="cuda", dtype=torch.bfloat16)
+    q, k, v = packed.split([2, 2, 6], dim=2)
+    log_decay = -torch.rand(3, 1, 6, device="cuda")
+    beta = torch.rand(3, 1, 6, device="cuda", dtype=torch.bfloat16)
+    pool = torch.randn(5, 6, 128, 128, device="cuda")
+    before = pool.clone()
+    view = pool[1:4]
+    expected, next_state = apply_delta_rule(q, k, v, log_decay, beta, view)
+    actual, updated = apply_delta_rule(q, k, v, log_decay, beta, view, inplace=True)
+    assert updated is view
+    assert torch.equal(actual, expected)
+    assert torch.equal(view, next_state)
+    assert torch.equal(pool[[0, 4]], before[[0, 4]])

@@ -178,6 +178,10 @@ def prepare_batch(engine: Engine, batch: Batch, device: torch.device, vocab_size
         chain(*([request.table_row] * request.num_new_tokens for request in requests))
     )
     batch.positions = make_device_tensor(positions, torch.int32, device)
+    if batch.uniform and batch.is_decode:
+        start = requests[0].table_row
+        if all(r.table_row == start + i for i, r in enumerate(requests)):
+            batch.state_slice = slice(start, start + batch.size)
     if batch.uniform and any(r.left_padding for r in requests):
         # [B, 1, L, S]: query i sees only real keys up to its own position.
         left = make_device_tensor([r.left_padding for r in requests], torch.int32, device)

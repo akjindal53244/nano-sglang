@@ -165,7 +165,9 @@ class GatedDeltaNet(nn.Module):
         return (self.norm.weight * normalized.to(x.dtype) * F.silu(z.float())).to(x.dtype)
 
 
-def apply_delta_rule(q, k, v, log_decay, beta, state, is_prefill=False, tp_size=1):
+def apply_delta_rule(
+    q, k, v, log_decay, beta, state, is_prefill=False, tp_size=1, *, inplace=False
+):
     """Use FLA for BF16 on CUDA and the explicit recurrence for FP32 or CPU.
 
     For B sequences of length L, q and k are [B, L, Hk, Dk]. The values v and
@@ -179,6 +181,24 @@ def apply_delta_rule(q, k, v, log_decay, beta, state, is_prefill=False, tp_size=
         )
 
         decoding = not is_prefill and q.size(1) == 1 and state is not None
+        if decoding and inplace:
+            # FLA 0.6.1 exposes in-place state updates on the inference entry
+            # point. Its kernel expects tightly packed heads, not QKV views.
+            from fla.ops.gated_delta_rule.fused_recurrent import (
+                fused_recurrent_gated_delta_rule_fwd,
+            )
+
+            return fused_recurrent_gated_delta_rule_fwd(
+                q.contiguous(),
+                k.contiguous(),
+                v.contiguous(),
+                g=log_decay.contiguous(),
+                beta=beta.contiguous(),
+                scale=q.size(-1) ** -0.5,
+                initial_state=state,
+                inplace_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+            )
         rule = fused_recurrent_gated_delta_rule if decoding else chunk_gated_delta_rule
         # FLA tunes the prefill reduction using the number of heads. Preserve
         # that count even with TP. Heads never interact, so the extra heads
@@ -264,6 +284,7 @@ def run_conv_and_delta_rule(
             previous_state,
             batch.is_prefill,
             tp_size,
+            inplace=batch.state_slice is not None,
         )
         return output, window[:, :, -3:], next_state
 
@@ -294,13 +315,23 @@ def run_conv_and_delta_rule(
     resume = batch.is_decode or batch.requests[0].cached_len > 0
     active = len(packed_qkv) - batch.prefill_padding
     shape = (len(rows), -1)
+    # For B=32 the full model has 4.5 GiB of matrix state. A view avoids
+    # gathering and scattering all of it on every generated token.
+    state = None
+    if batch.state_slice is not None:
+        state = recurrent_states[batch.state_slice]
+    elif resume:
+        state = recurrent_states.index_select(0, rows)
     output, next_history, next_state = advance(
         packed_qkv[:active].unflatten(0, shape),
         log_decay[:active].unflatten(0, shape),
         beta[:active].unflatten(0, shape),
         conv_states.index_select(0, rows) if resume else None,
-        recurrent_states.index_select(0, rows) if resume else None,
+        state,
     )
     conv_states.index_copy_(0, rows, next_history)
-    recurrent_states.index_copy_(0, rows, next_state)
+    if batch.state_slice is None:
+        recurrent_states.index_copy_(0, rows, next_state)
+    elif next_state is not state:  # The PyTorch reference returns a new tensor.
+        state.copy_(next_state)
     return output.flatten(0, 1)

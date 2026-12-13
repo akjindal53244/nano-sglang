@@ -188,6 +188,8 @@ class Scheduler:
                 request.prompt_len = request.scheduled_len = width
                 request.max_total_len += padding
                 request.rope_delta -= padding
+        # Allocate consecutive rows so FLA can update the pool directly.
+        self.free_rows.sort(reverse=True)
         self.stopped_ids = set()
 
     def abort(self, uid: int) -> None:

@@ -166,6 +166,8 @@ class Batch:
     emits_token: list[bool] = field(init=False)
     # Uniform requests form one [B, L, ...] tensor in SDPA and Gated DeltaNet.
     uniform: bool = field(init=False, default=False)
+    # Consecutive decode rows can update their large recurrent matrices in place.
+    state_slice: slice | None = field(init=False, default=None)
     # Present only when an offline batch contains leading padding.
     attention_mask: torch.Tensor | None = field(init=False, default=None)  # [B, 1, L, S]
     # Filled by the selected attention backend.

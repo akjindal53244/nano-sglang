@@ -15,6 +15,7 @@ from nanosgl.engine import (
     assign_warmup_slots,
     compute_page_table_width,
     plan_warmup_lengths,
+    prepare_batch,
     prepare_sampling_args,
     resolve_engine_config,
     sample,
@@ -500,6 +501,7 @@ def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage(precise, tp)
         tp_info=DistributedInfo(0, tp),
         memory_ratio=1.0,
         max_extend_tokens=512,
+        max_running_req=4,
         fp32_decoder=precise,
         reference=not precise,
     )
@@ -521,7 +523,10 @@ def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage(precise, tp)
     element_bytes = 4 if precise else 2
     attention_bytes = (2 * 24 + 4) // tp * 256 * element_bytes + 512 * (1 + element_bytes)
     gate_bytes = (5120 + 48 // tp) * 2
-    scratch_bytes = 2048 * max(attention_bytes, gate_bytes)
+    # In reference mode all four rows can grow to the context limit during
+    # decode. SDPA gathers their KV together, even when the prompts were short.
+    histories = config.max_running_req if config.reference else 1
+    scratch_bytes = histories * 2048 * max(attention_bytes, gate_bytes)
     pages = engine._compute_kv_page_count(2 << 30, 0, config)
     page_bytes = 2 * 2 * (4 // tp) * 256 * element_bytes
     assert pages + 1 == ((1 << 30) - scratch_bytes) // page_bytes
@@ -583,6 +588,30 @@ def test_resumed_sdpa_reads_physical_slots_and_masks_future_tokens(monkeypatch, 
     table.fill_(-1)
     result = backend.forward(q[:1], k[:1], v[1:2], 0, decode)
     torch.testing.assert_close(result, torch.full_like(result, 2.5))
+
+
+def test_tensor_parallel_sdpa_keeps_left_padding_mask_per_request(monkeypatch):
+    """A short TP shard must keep the same batch dimension as its explicit mask."""
+    from nanosgl.attention import SDPABackend
+
+    monkeypatch.setattr("nanosgl.attention.get_tp_info", lambda: DistributedInfo(0, 2))
+    shape = SimpleNamespace(reference=True, head_dim=2, num_qo_heads=4, num_kv_heads=2)
+    table = torch.arange(4).view(2, 2)
+    backend = SDPABackend(shape, SimpleNamespace(store_kv=Mock()), table)
+    backend.min_flash_blocks = 300  # Exercise the small-shard branch on CPU.
+    engine = SimpleNamespace(page_table=table, attention={"prefill": backend}, config=shape)
+    first = Request(0, [2, 6], SamplingParams(), table_row=0)
+    second = Request(1, [0, 8], SamplingParams(), table_row=1, left_padding=1)
+    batch = Batch([first, second], "prefill")
+    batch.uniform, batch.padded_requests = True, batch.requests
+    prepare_batch(engine, batch, table.device, vocab_size=16)
+
+    # Equal scores give a running mean. The second prompt must never read 100.
+    query = torch.zeros(4, 2, 2, dtype=torch.bfloat16)
+    values = torch.tensor([2, 6, 100, 8], dtype=query.dtype)[:, None].expand(4, 2)
+    output = backend.forward(query, torch.zeros_like(values), values, 0, batch)
+    expected = torch.tensor([2, 4, 0, 8], dtype=query.dtype)
+    torch.testing.assert_close(output, expected[:, None, None].expand_as(output))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

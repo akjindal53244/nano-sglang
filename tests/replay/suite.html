@@ -99,7 +99,9 @@ function renderRow(row){
   const engines = row.pair.split(" / ");
   const answers = engines.map((name,index)=>{
     const prefix = engines.length===1 ? "" : (row.reference && !index ? "reference" : name.toLowerCase()) + "_";
-    return `<p><b>${name}</b> · ${row[prefix+"tokens"]} tokens · ${escapeHTML(row[prefix+"stop"])}<br>${escapeHTML(row[prefix+"answer"]||"No answer")}</p>`;
+    const reasoning = row[prefix+"reasoning"];
+    const length = reasoning == null ? "" : ` (${reasoning} reasoning)`;
+    return `<p><b>${name}</b> · ${row[prefix+"tokens"]} tokens${length} · ${escapeHTML(row[prefix+"stop"])}<br>${escapeHTML(row[prefix+"answer"]||"No answer")}</p>`;
   }).join("");
   const incomplete = row.complete === false ? "A reply ended without EOS or a final answer." : "";
   const detail = row.error || row.unavailable || incomplete || (row.replayed ? "Scored on a separate replay" : "");

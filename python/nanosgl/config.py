@@ -229,6 +229,7 @@ class Config:
     max_running_req: int | None = None
     max_extend_tokens: int | None = None  # Prompt tokens per prefill batch.
     cache_type: str | None = None  # "naive" shares no prefixes.
+    offline_batching: bool = False  # LLM.generate can gather multiple SDPA histories at once.
     overlap: bool = True  # Schedule the next batch while the GPU runs this one.
     cuda_graph_bs: list[int] | None = None  # Decode batch sizes to capture; [] disables.
     max_seq_len_override: int | None = None

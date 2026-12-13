@@ -693,10 +693,12 @@ class Engine:
                     scratch_bytes_per_token = max(
                         scratch_bytes_per_token, gate_width * config.decoder_dtype.itemsize
                     )
-                # A fixed offline group gathers all B prefixes together. Even
-                # short prompts can grow to B * max_seq_len during decode.
-                histories = config.max_running_req if config.reference else 1
-                max_history_tokens = histories * config.max_seq_len
+                # SDPA gathers at most the smaller of the KV pool and the
+                # histories in one call. HTTP gathers one prefix at a time.
+                # Offline groups can reach B * max_seq_len during decode.
+                max_history_tokens = config.max_seq_len
+                if config.offline_batching and config.reference:
+                    max_history_tokens *= config.max_running_req
                 num_pages = max(
                     available_bytes
                     // (bytes_per_page + config.page_size * scratch_bytes_per_token),

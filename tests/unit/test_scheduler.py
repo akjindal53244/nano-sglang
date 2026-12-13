@@ -26,7 +26,9 @@ EOS = 99
 def scheduler():
     """Eight request rows over four pages of four tokens, and a 16-token context."""
     scheduler = object.__new__(Scheduler)
-    scheduler.config = Config("unused", page_size=4, max_running_req=8, max_extend_tokens=16)
+    scheduler.config = Config(
+        "unused", page_size=4, max_running_req=8, max_extend_tokens=16, offline_batching=True
+    )
     object.__setattr__(scheduler.config, "model_config", SimpleNamespace(vocab_size=100))
     table = torch.zeros((9, 32), dtype=torch.int32)  # The last row feeds graph padding.
     scheduler.device = torch.device("cpu")
@@ -296,6 +298,19 @@ def test_offline_left_padding_masks_keys_and_preserves_visual_coordinates(schedu
     assert decode.positions.tolist() == [6, 6]
     assert decode.rotary_positions.tolist() == [2, 6]
     assert decode.attention_mask[:, 0, 0].tolist() == [[False] * 2 + [True] * 5, [True] * 7]
+
+
+def test_context_clipping_keeps_different_output_budgets(scheduler, monkeypatch):
+    """A short prompt can generate longer than one which nearly fills the context."""
+    object.__setattr__(scheduler.config, "reference", True)
+    debug = Mock()
+    monkeypatch.setattr("nanosgl.scheduler.logger.debug", debug)
+    for uid, length in enumerate([2, 14]):
+        scheduler.submit(uid, [1] * length, SamplingParams(max_tokens=4))
+    scheduler.plan_offline_batch()
+    assert scheduler.stopped_ids is None
+    assert [r.sampling_params.max_tokens for r in scheduler.pending] == [4, 2]
+    assert "context limit" in debug.call_args.args[0]
 
 
 def test_offline_batch_reserves_whole_pages_after_padding(scheduler):

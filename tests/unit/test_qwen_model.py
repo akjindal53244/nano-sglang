@@ -341,7 +341,10 @@ def test_batched_images_match_separate_transformers_forwards(
 ):
     """Split each prompt inside its second image, or left-pad the shorter prompt."""
     checkpoint = replace(
-        checkpoint, reference=True, max_extend_tokens=256 if mixed_lengths else 128
+        checkpoint,
+        reference=True,
+        offline_batching=True,
+        max_extend_tokens=256 if mixed_lengths else 128,
     )
     model, hf = load_tiny_models(checkpoint, monkeypatch)
     encoder = PromptEncoder(checkpoint.model_path)

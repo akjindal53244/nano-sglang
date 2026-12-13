@@ -492,8 +492,9 @@ def test_graph_page_table_keeps_a_partial_final_page():
     assert batch.attn_metadata["block_tables"].shape == (1, 1)
 
 
+@pytest.mark.parametrize("offline", [False, True])
 @pytest.mark.parametrize("precise,tp", [(False, 1), (True, 1), (False, 4)])
-def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage(precise, tp):
+def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage(precise, tp, offline):
     """Budget for the larger of resumed attention and the full-height GDN gate input."""
     config = Config(
         "unused",
@@ -504,6 +505,7 @@ def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage(precise, tp)
         max_running_req=4,
         fp32_decoder=precise,
         reference=not precise,
+        offline_batching=offline,
     )
     layers = ("linear_attention",) * 4 + ("full_attention",) * 2
     model = SimpleNamespace(
@@ -523,9 +525,8 @@ def test_hybrid_memory_budget_uses_the_busiest_full_attention_stage(precise, tp)
     element_bytes = 4 if precise else 2
     attention_bytes = (2 * 24 + 4) // tp * 256 * element_bytes + 512 * (1 + element_bytes)
     gate_bytes = (5120 + 48 // tp) * 2
-    # In reference mode all four rows can grow to the context limit during
-    # decode. SDPA gathers their KV together, even when the prompts were short.
-    histories = config.max_running_req if config.reference else 1
+    # Only offline BF16 groups need all four histories in one SDPA call.
+    histories = 4 if offline and not precise else 1
     scratch_bytes = histories * 2048 * max(attention_bytes, gate_bytes)
     pages = engine._compute_kv_page_count(2 << 30, 0, config)
     page_bytes = 2 * 2 * (4 // tp) * 256 * element_bytes

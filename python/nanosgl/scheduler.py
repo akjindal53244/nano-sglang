@@ -13,13 +13,12 @@ from dataclasses import replace
 import torch
 from nanosgl.config import Config
 from nanosgl.core import Batch, Output, Request, SamplingParams
-from nanosgl.engine import (
-    Engine,
-    prepare_batch,
-)
+from nanosgl.engine import Engine, prepare_batch
 from nanosgl.kvcache import KVCacheManager
 from nanosgl.media import MediaPrompt
-from nanosgl.utils import align_ceil, load_eos_token_ids, load_tokenizer
+from nanosgl.utils import align_ceil, init_logger, load_eos_token_ids, load_tokenizer
+
+logger = init_logger(__name__)
 
 
 def get_excluded_token_ids(hf_config, tokenizer) -> set[int]:
@@ -156,10 +155,18 @@ class Scheduler:
     def plan_offline_batch(self) -> None:
         """Use [B, L] execution when every row fits together. Otherwise keep continuous batching."""
         size = len(self.pending)
-        if not self.config.reference or not 1 < size <= len(self.free_rows):
+        if not (
+            self.config.offline_batching
+            and self.config.reference
+            and 1 < size <= len(self.free_rows)
+        ):
             return
         longest = max(self.pending, key=lambda request: request.prompt_len)
         if any(r.sampling_params != longest.sampling_params for r in self.pending):
+            logger.debug(
+                "Using continuous scheduling because sampling parameters or output "
+                "budgets differ after clipping to the context limit"
+            )
             return
         # Keep split chunks aligned to FLA's 64-token blocks. Only pad
         # different lengths if the whole group fits in a single prefill.
@@ -202,7 +209,8 @@ class Scheduler:
     def _release_aborted_request(self, uid: int) -> None:
         """Release a request's row and KV, wherever it is. A finished or unknown uid is ignored."""
         if self.stopped_ids is not None:
-            # Like EOS, an abort silences this row without shifting its neighbours.
+            # LLM.generate never cancels, but a direct scheduler caller can.
+            # Silence the row until the group finishes so neighbours keep their state.
             self.stopped_ids.add(uid)
             return
         for index, pending_request in enumerate(self.pending):

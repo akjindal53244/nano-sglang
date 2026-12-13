@@ -87,10 +87,9 @@ expected values. The one-sentence KV explanation has no fixed answer.
 
 ```bash
 examples="france kv-cache alice mallard border-collie candy"
-python tests/batch_parity.py --examples $examples --batch-sizes 2
-python tests/batch_parity.py --examples $examples --batch-sizes 2 --temperature 1
-python tests/batch_parity.py --mixed
-python tests/batch_parity.py --examples kv-cache --batch-sizes 1 8 32
+python tests/run_parity.py --examples $examples --batch-sizes 2 --temperatures 0 1
+python tests/run_parity.py --mixed
+python tests/run_parity.py --examples kv-cache --batch-sizes 1 8 32
 ```
 
 Open each printed `report.html`. Every run keeps a timestamped JSON summary

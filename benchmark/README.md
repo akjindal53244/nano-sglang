@@ -23,7 +23,7 @@ python benchmark/offline/bench_qwen.py \
   --batch-sizes 1 --max-new-tokens 1024 --repeats 3
 
 # Check the same prompts through EOS. The exact gate rejects truncated replies.
-python tests/batch_parity.py --examples kv-cache --batch-sizes 1 8 32
+python tests/run_parity.py --examples kv-cache --batch-sizes 1 8 32
 ```
 
 [The benchmark](offline/bench_qwen.py) loads the same pinned checkpoint in

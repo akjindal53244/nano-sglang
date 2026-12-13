@@ -9,7 +9,7 @@ them with a new server.
 
 | File | Contents |
 |---|---|
-| `batch-scores.json` | Per-request comparisons for the six pairs, five seeds, a mixed-length batch and the batch-size sweep. Each named run holds its own `tests/batch_parity.py` results. |
+| `batch-scores.json` | Per-request comparisons for the six pairs, five seeds, a mixed-length batch and the batch-size sweep. Reproduce them with [the batch commands](batches.md#exactness). |
 | `batch-speed.json` | Raw timing pairs and delivered IDs from `benchmark/offline/bench_qwen.py` for the scale sweep and the six complete chats. |
 | [greedy.md](greedy.md) · [JSON](greedy.json) | Six greedy generations against Transformers, including prompt targets and generated tokens through EOS |
 | [sampling.md](sampling.md) · [JSON](sampling.json) | Five seeds per input, with free replies and full vocabulary comparisons |

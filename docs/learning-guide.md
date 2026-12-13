@@ -280,11 +280,13 @@ projection while keeping requests independent.
    computation is a cost of keeping the group together.
 
 The HTTP scheduler and offline groups that cannot fit use continuous
-scheduling. This includes unequal prompts that need multiple chunks. In
-reference mode [`apply_per_request`](../python/nanosgl/model.py) splits
+scheduling. This includes unequal prompts that need multiple chunks. Even
+two short prompts can need different output budgets if one reaches the
+context limit first. Set `LOG_LEVEL=DEBUG` to see why that pair is split.
+In reference mode [`apply_per_request`](../python/nanosgl/model.py) splits
 these projections and norms by request. The experimental `sdpa,fi` path
 batches projections even for ragged requests and uses paged decode.
-Try `python tests/batch_parity.py --mixed` for the 79- and 60-token chats
+Try `python tests/run_parity.py --mixed` for the 79- and 60-token chats
 and `python -m pytest -q tests/unit/test_qwen_model.py -k bf16_reductions`
 on CUDA for the effect of changing the projection shape.
 

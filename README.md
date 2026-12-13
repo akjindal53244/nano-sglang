@@ -302,26 +302,32 @@ preprocessing, prefill, decoding and detokenization.
 Across all six two-request batches through EOS, the engines produced the same
 1,194 tokens. Transformers took 46.75 s and nanosgl took 46.94 s in one timed
 run. See the [per-input timings and exactness checks](docs/parity/qwen3.8-27b/batches.md).
-These are offline batches. The HTTP server uses continuous scheduling.
 A prompt can produce different tokens alone and in a group even in Transformers.
 The tests compare the engines using the same batch shape and order.
+
+**These timings cover offline batches.** By default, HTTP runs eager attention on one
+request at a time and only reserves scratch space for one KV history. Offline
+requests also fall back to continuous scheduling if the prompts need different
+output budgets near the context limit. Set `LOG_LEVEL=DEBUG` to see when
+clipping prevents a group from forming.
 
 Time the default engines without score collection. Then check every score on
 the same chat through EOS. Each engine generates its own replies.
 
 ```bash
 python benchmark/offline/bench_qwen.py
-python tests/batch_parity.py --examples kv-cache --batch-sizes 1 8 32
-python tests/batch_parity.py --examples france kv-cache --mixed
+python tests/run_parity.py --examples kv-cache --batch-sizes 1 8 32
+python tests/run_parity.py --examples france kv-cache --mixed
 ```
 
-For all six inputs at batch size two, run the following on a GPU with room
-for both rows. Allow about 110 GiB of temporary disk for greedy scores.
+To run all six inputs in pairs, use both temperatures in one command.
+The runner prints a live `.parity/batches/<UTC timestamp>/report.html` path.
+Allow about 110 GiB of temporary disk for greedy scores. The separate speed
+benchmark keeps score collection outside the timing measurements.
 
 ```bash
 examples="france kv-cache alice mallard border-collie candy"
-python tests/batch_parity.py --examples $examples --batch-sizes 2
-python tests/batch_parity.py --examples $examples --batch-sizes 2 --temperature 1
+python tests/run_parity.py --examples $examples --batch-sizes 2 --temperatures 0 1
 python benchmark/offline/bench_qwen.py --examples $examples --batch-sizes 2 --max-new-tokens 8192 --repeats 1
 ```
 

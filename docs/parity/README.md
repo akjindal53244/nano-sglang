@@ -3,6 +3,7 @@
 [Run a single example](#run-the-candy-example) · [Reproduce the full table](../../README.md#reproduce-the-full-table-and-html-report)
 · [Run only nanosgl again](../../tests/README.md#resume-or-compare-all-three-libraries)
 · [Trace a score](../../tests/replay/README.md)
+· [Compare native batches](qwen3.8-27b/batches.md#exactness)
 
 ## Interactive report
 
@@ -145,8 +146,9 @@ The [scorer](../../tests/replay/scores.py) calculates log-softmax in FP32 over
 the full vocabulary before filtering. The saved comparisons use unrounded values,
 without an error allowance. To avoid holding a prompt-by-vocabulary matrix in
 memory, the runner projects the final prompt hidden states through each model's
-own output head in 64-row blocks. Generated logits come from the original
-generation calls. The JSON includes mean, median and maximum absolute errors
+own output head in 64-row blocks. A read-only hook on the final decoder
+norm saves the prompt rows without retaining every layer’s output. Generated
+logits come from the original generation calls. The JSON includes mean, median and maximum absolute errors
 in nats, top-1 agreement, exact top-five rows and a lower bound on KL divergence
 from the recorded top-five probabilities.
 

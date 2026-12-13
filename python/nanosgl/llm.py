@@ -19,8 +19,6 @@ class LLM:
     Use it as a context manager, or call shutdown(), to release the GPU memory.
     """
 
-    inkling = None
-
     def __init__(self, model_path: str, dtype: torch.dtype = torch.bfloat16, **kwargs):
         """Load the tokenizer and the engine. Other keyword arguments are Config fields."""
         # Check dependencies before downloading weights. The Transformers release
@@ -33,15 +31,17 @@ class LLM:
                 raise ImportError("Install nanosgl[inkling] for Inkling-2-Mini")
             from nanosgl.inkling import Inkling
 
-            self.scheduler = None
+            # A single Inkling instance handles both encoding and decoding.
+            # The scheduled path keeps its CPU prompt encoder separate.
             self.inkling = Inkling.from_pretrained(model_path)
+            self.scheduler = None
             self.tokenizer = self.inkling.tokenizer
-            return
-
-        model_path = resolve_model_path(model_path)
-        self.encoder = PromptEncoder(model_path)
-        self.tokenizer = self.encoder.tokenizer
-        self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs), self.tokenizer)
+        else:
+            model_path = resolve_model_path(model_path)
+            self.inkling = None
+            self.encoder = PromptEncoder(model_path)
+            self.tokenizer = self.encoder.tokenizer
+            self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs), self.tokenizer)
 
     def chat(
         self,
@@ -52,7 +52,7 @@ class LLM:
         """Render chats with optional image and video blocks, then generate in a batch."""
         if self.scheduler is None and self.inkling is None:
             raise RuntimeError("LLM is closed")
-        encoder = self.inkling or self.encoder
+        encoder = self.inkling if self.scheduler is None else self.encoder
         prepared_prompts = [encoder.encode(chat, **template_options) for chat in conversations]
         return self._generate_batch(prepared_prompts, sampling_params)
 
@@ -73,7 +73,7 @@ class LLM:
         prepared_prompts = []
         for prompt in prompts:
             if isinstance(prompt, MediaPrompt):
-                if self.inkling is not None:
+                if self.scheduler is None:
                     raise ValueError("Use chat() for Inkling image inputs")
                 prompt.validate(self.scheduler.config.hf_config)
             elif isinstance(prompt, str):
@@ -91,7 +91,7 @@ class LLM:
             isinstance(params, SamplingParams) for params in sampling_params
         ):
             raise ValueError("Provide exactly one SamplingParams per prompt")
-        if self.inkling is not None:
+        if self.scheduler is None:
             token_lists = [
                 self.inkling.generate(prompt, params)
                 for prompt, params in zip(prepared_prompts, sampling_params)
@@ -126,13 +126,11 @@ class LLM:
 
     def shutdown(self) -> None:
         """Release the model, the KV pool, and the CUDA graphs. A second call does nothing."""
-        if self.inkling is not None:
-            self.inkling = None
-            torch.cuda.empty_cache()
         if self.scheduler is not None:
             self.scheduler.shutdown()
-            self.scheduler = None  # Release model, KV pool, and graph buffers together.
-            torch.cuda.empty_cache()
+            self.scheduler = None
+        self.inkling = None
+        torch.cuda.empty_cache()
 
     def __enter__(self):
         """Return this LLM. Leaving the with block shuts it down."""

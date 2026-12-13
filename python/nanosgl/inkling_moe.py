@@ -21,12 +21,16 @@ class InklingMoE(nn.Module):
         scores = F.linear(tokens.float(), self.router_weight.float()).sigmoid()
         # Bias balances expert traffic. Only the original scores determine how much
         # each selected expert contributes. The weights sum to route_scale (8).
+        # [tokens, 128] -> [tokens, 8] IDs. gather then retrieves each token's
+        # own eight unbiased scores using that row's selected expert columns.
         selected = (scores + self.selection_bias).topk(self.top_k, sorted=False).indices
         weights = scores.gather(1, selected)
         weights = weights / (weights.sum(dim=1, keepdim=True) + 1e-20)
         return selected, weights * self.route_scale
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Route each token independently, flattening [batch, time, hidden_size]
+        # to the matrix [batch * time, hidden_size] expected by the experts.
         tokens = hidden_states.reshape(-1, hidden_states.shape[-1])
         selected, weights = self.route_tokens(tokens)
 

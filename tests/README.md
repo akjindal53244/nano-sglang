@@ -8,7 +8,8 @@ The Transformers video processor needs FFmpeg shared libraries.
 |---|---|
 | A layer, scheduler change or media conversion | [Unit tests](unit/README.md) |
 | Request batching, cache reuse or cancellation on a GPU | [Scheduler smoke tests](#scheduler-smoke-tests) |
-| Matching a Transformers or SGLang generation | [Parity runs](#parity-runs) |
+| Checking Inkling generated logits against Transformers | [Inkling comparison](#inkling-checkpoint-comparison) |
+| Matching a Qwen generation from Transformers or SGLang | [Parity runs](#parity-runs) |
 | The saved measurements without downloading weights | [Offline report](../docs/parity/README.md#interactive-report) |
 
 ## Unit tests
@@ -21,6 +22,32 @@ CUDA_VISIBLE_DEVICES="" python -m pytest -q
 The second command runs the CPU subset. Pytest skips GPU checks and any
 checks that need an unavailable local processor. Neither command launches
 the full 27B generation suite.
+
+## Inkling checkpoint comparison
+
+Use the [Inkling installation](../README.md#install-inkling-support).
+The small CPU test builds eight layers locally. The opt-in GPU test below
+downloads the pinned [official checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
+without the draft head. Allow Hub access on the first run for the convolution
+kernels. Both engines use the same PyTorch allocator setting. Expandable
+segments prevented fragmentation on the 10K-token financial report.
+
+```bash
+python -m pytest -q tests/unit/test_inkling*.py -k 'not official'
+export NANOSGL_INKLING_PATH="$(hf download thinkingmachines/Inkling-2-Mini \
+    --revision 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c --exclude mtp.safetensors --quiet)"
+PYTORCH_ALLOC_CONF=expandable_segments:True python -m pytest -q -s tests/unit/test_inkling.py -k official
+unset NANOSGL_INKLING_PATH
+```
+
+Use `-k 'official and default'` or `-k 'official and none'` for a single effort.
+[The test](unit/test_inkling.py) calls stock Transformers `generate` with greedy
+decoding, saves the output logits on CPU and unloads the model. It then loads
+nanosgl from the same files and runs `LLM.chat` independently. The five
+[inputs](replay/inputs.py) cover system messages, text, a long report and two
+photos. Both sides must reach EOS within 1,024 generated tokens. Every prompt
+ID, generated ID and raw logit at every generated step must agree. The test
+does not score interior prompt positions or run SGLang.
 
 ## Scheduler smoke tests
 

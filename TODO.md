@@ -38,4 +38,7 @@
   the engine.
 - [ ] Publish the chapters alongside the code with a chatbot that can cite the
   source and look up supporting material.
-- [ ] Study Inkling-2-mini's mixture of experts, vision inputs and looped architecture.
+- [ ] Extend [Inkling-2-Mini](README.md#inkling-2-mini) to continuous batching.
+  Track each request's KV and convolution history separately for all 48
+  visits. Check cancellation, slot reuse and sliding-window boundaries
+  against the offline decoder before adding graphs or quantized kernels.

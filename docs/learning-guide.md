@@ -32,6 +32,7 @@ named `Output` tuples with a token, finish reason or error.
 | 13 | [gdn.py](../python/nanosgl/gdn.py) | Gated DeltaNet, recurrent matrices, convolution history and slot ownership |
 | 14 | [media.py](../python/nanosgl/media.py) | Text and visual chats, frame sampling, placeholder expansion and position IDs |
 | 15 | [__main__.py](../python/nanosgl/__main__.py) | CLI entry point |
+| 16 | [inkling.py](../python/nanosgl/inkling.py), [inkling_moe.py](../python/nanosgl/inkling_moe.py) | [Repeated decoder layers and expert routing](#inkling-visits-24-layers-48-times) |
 
 There is no native code. GPU collectives are `torch.distributed` calls on NCCL,
 embedding lookup is `F.embedding`, prefix comparison is numpy, and the KV write
@@ -69,8 +70,9 @@ before normalization. Qwen3-MoE fuses both operations in place.
 |---|---|---|---|
 | Qwen3.8-27B (`Qwen3_5ForConditionalGeneration`) | Gated DeltaNet and gated full attention with partial M-RoPE | One dense MLP per layer | Private KV pages and recurrent state |
 | [Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/config.json) (`Qwen3MoeForCausalLM`) | Full attention with whole-head RoPE | Each token uses 8 of 128 experts in each layer | KV pages shared through a radix tree by default |
+| [Inkling-2-Mini](#inkling-visits-24-layers-48-times) (`Inkling2LoopForConditionalGeneration`) | Sliding and full attention with relative position bias | 8 of 128 experts per token, with repeated layers | Private per-visit KV and convolution histories |
 
-Checkpoint keys follow ordinary module attribute names. Qwen3.8 uses
+Qwen checkpoint keys follow ordinary module attribute names. Qwen3.8 uses
 `q_proj`, `k_proj` and `v_proj` directly. Qwen3-MoE packs them into
 `qkv_proj` to compute all three with one matrix multiplication. Each parameter's
 `weight_loader` copies its own part of a checkpoint tensor into place. Q, K and V
@@ -637,6 +639,53 @@ renormalization sets route weights, and expert projections shard the intermediat
 features across TP ranks. `moe.py` sorts/blocks token-expert assignments,
 launches two grouped matmuls, and sums each token's weighted expert outputs. Read
 its tensor shapes before the Triton kernel at the end of the file.
+
+## Inkling visits 24 layers 48 times
+
+Try a different way to spend compute on each token. [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/config.json)
+stores 24 decoder layers. It reuses the middle 12 three times before predicting
+the next token. Start in [Inkling.forward](../python/nanosgl/inkling.py) and
+follow one row. The processor has already placed a placeholder for each image
+feature. Replacing these rows in the token embeddings gives one tensor with
+shape `[1, tokens, 2304]`.
+
+| Execution order | Layer weights | Cache indices | Input |
+|---|---|---|---|
+| Prefix | 0–5 | 0–5 | Text and image embeddings |
+| First pass | 6–17 | 6–17 | Prefix output |
+| Second pass | 6–17 | 24–35 | Prefix output and messages from pass one |
+| Third pass | 6–17 | 36–47 | Prefix output and messages from pass two |
+| Suffix | 18–23 | 18–23 | Third pass output |
+
+**Why give layer 6 three cache indices?** At the first token, the second visit
+can already see a message from the first pass. Its keys, values and convolution
+inputs may therefore differ. At the second token, visit two must read what
+visit two wrote for token one. Reusing slot 6 would mix two different histories.
+`new_cache()` creates separate histories before any layer sees its first token.
+The five sliding layers in each six-layer block attend to the latest 1,024
+positions. The sixth attends to the full prefix. Each visit also tracks four
+short convolution histories.
+
+**What crosses passes?** Each group of six layers builds a residual block.
+The next pass restarts at the prefix. A learned query reads the previous pass’s
+blocks for each of four destinations, query, key, value and feed-forward input.
+In `run_layers`, `message_input` returns those four vectors per token. Meanwhile
+`cache_offset` changes where attention and convolution read and write. No model
+weights are copied.
+
+**Where do experts enter?** In [InklingMoE.route_tokens](../python/nanosgl/inkling_moe.py),
+each token gets 128 sigmoid scores. A learned bias affects which eight experts
+win. Mixing uses their original scores, normalized to sum to eight. For example,
+a score of 0.6 and a score of 0.3 still give a 2-to-1 contribution ratio even if
+the bias put the second expert first.
+
+The [Transformers implementation](https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py)
+supplies the checkpoint conversion, processor, vision tower, individual decoder
+blocks and expert matrix multiplications. nanosgl runs the loop, routes tokens,
+owns the request’s cache, and samples the next token. Separate BF16 linear calls
+per expert changed the France reply at generated token 12 even though the
+router agreed. The [checkpoint test](../tests/README.md#inkling-checkpoint-comparison)
+checks every output logit so a matching final answer cannot hide that drift.
 
 ## Bugs worth reproducing
 

@@ -28,10 +28,17 @@ to trace a radix cache hit and the route from one token to eight experts.
 | [gdn.py](gdn.py) | How a recurrent matrix and convolution history summarize the prefix |
 | [attention.py](attention.py) | Attention kernels over paged KV |
 | [kvcache.py](kvcache.py) | KV storage, page allocation, the radix prefix cache |
+| [inkling.py](inkling.py) | [Inkling's repeated layers](../../docs/learning-guide.md#inkling-visits-24-layers-48-times), image features, per-pass caches and generation |
+| [inkling_moe.py](inkling_moe.py) | FP32 router scores, top-eight selection and mixing weights |
 | [moe.py](moe.py) | Routed experts (Qwen3-MoE) |
 | [media.py](media.py) | Chat templates, image patches, video frames and visual positions |
 | [server.py](server.py) | HTTP and shell, streaming text, one scheduler process per rank |
 | [core.py](core.py), [config.py](config.py), [distributed.py](distributed.py), [utils.py](utils.py) | Request and batch state, settings, ranks, helpers |
+
+For the first Inkling run, follow [the install and image example](../../README.md#inkling-2-mini)
+and [compare to stock Transformers](../../tests/README.md#inkling-checkpoint-comparison).
+`LLM` selects this path from the checkpoint's `model_type`. It bypasses the
+Qwen scheduler and reuses the [sampler](engine.py) on one logit row.
 
 ## What Qwen3.8 reuses
 

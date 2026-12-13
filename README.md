@@ -9,11 +9,11 @@ readability goals of [nanoGPT](https://github.com/karpathy/nanoGPT) and
 New to the code? [Follow a photo through Qwen3.8-27B](#inside-qwen38-27b)
 before reading the Python. The [parity results](#qwen38-27b-parity) compare
 nanosgl with Hugging Face Transformers and SGLang on six conversations and
-include commands to reproduce the measurements.
+include commands to reproduce the measurements. For a looped mixture of
+experts, try [Inkling-2-Mini](#inkling-2-mini).
 
 The package is Python with no native extensions of its own. The
-transformer is an ordinary PyTorch `nn.Module`. One scheduler handles both offline
-and online inference. The optimizations remain visible: continuous batching,
+transformer is an ordinary PyTorch `nn.Module`. One scheduler handles offline and online Qwen inference. The optimizations remain visible: continuous batching,
 chunked prefill, paged KV storage, radix prefix reuse, CUDA graphs, CPU/GPU
 overlap, tensor and pipeline parallelism, and routed experts.
 
@@ -168,6 +168,80 @@ when thinking is disabled. Raw prompts bypass the template.
 
 Assistant history accepts `reasoning_content` and the template option
 `preserve_thinking`. Replies include the model's generated reasoning markers.
+
+## Inkling-2-Mini
+
+[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
+accepts text and images. Start with the [loop walkthrough](docs/learning-guide.md#inkling-visits-24-layers-48-times)
+to see why reusing a layer’s weights still requires a fresh cache for each pass.
+
+This first implementation runs offline on one GPU. `LLM.chat` and `LLM.generate`
+process requests one at a time. Transformers expands the compressed weights for
+BF16 inference. Allow about 50 GiB for weights and additional room for attention.
+The eager attention matrices grow quadratically with prompt length. The long
+financial report came close to filling a 96 GB RTX PRO 6000.
+
+### Install Inkling support
+
+Use the same root `.venv` and CUDA setup as [above](#run-it). Choose one
+Transformers version at a time. SGLang 1.0.0 requires 5.19.0. Inkling uses
+5.27.1. If SGLang is installed, remove it with `uv pip uninstall sglang`
+before switching. The install command under [Run it](#run-it) restores the
+SGLang environment for the published Qwen comparison.
+
+```bash
+uv pip install -e '.[dev,benchmark,inkling]' -c constraints-common.txt
+uv pip check
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+```
+
+Keep Hub access enabled for the first run so Transformers can fetch its
+convolution kernels. Run this example from the repository root.
+
+```python
+from nanosgl.llm import LLM, SamplingParams
+
+messages = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "image", "image": "docs/parity/inputs/media/mallard.jpg"},
+            {"type": "text", "text": "What color is the duck's bill? Answer in one word."},
+        ],
+    }
+]
+
+with LLM("thinkingmachines/Inkling-2-Mini") as llm:
+    reply = llm.chat([messages], SamplingParams(max_tokens=512))[0]
+    print(reply["text"])
+```
+
+The chat template controls reasoning. Omit `reasoning_effort` for the checkpoint
+default. Passing `reasoning_effort="none"` can still yield reasoning tokens.
+The reply includes the model's message delimiters and excludes the stopping EOS.
+
+### Inkling parity
+
+[Run the checkpoint comparison](tests/README.md#inkling-checkpoint-comparison)
+to check the exact prompt IDs, generated IDs and raw vocabulary logits at
+every generation step through EOS. The test uses the same five text and photo
+inputs as the Qwen suite. Inkling has no video input.
+
+On one RTX PRO 6000, nanosgl matched stock Transformers 5.27.1 on all
+ten greedy runs. Each cell counts **identical generated token IDs through
+EOS**. At every step all 200,058 raw vocabulary logits matched exactly.
+
+| Input | Default effort | `reasoning_effort="none"` |
+|---|---:|---:|
+| france | 58/58 | 40/40 |
+| mallard | 57/57 | 53/53 |
+| kv-cache | 182/182 | 109/109 |
+| candy | 430/430 | 107/107 |
+| financial-report | 153/153 | 109/109 |
+
+The two columns are separate requests. Compare engines within a column.
+The test checks prompt token IDs and generated scores. Interior prompt
+logits, stochastic sampling and SGLang remain untested for Inkling.
 
 ## Qwen3.8-27B parity
 
@@ -369,11 +443,13 @@ Run `python -m nanosgl --help` for the CLI. Useful switches are `--attn`,
 `--page-size`, `--cache naive`, `--disable-overlap`, `--cuda-graph-max-bs 0`,
 `--max-prefill-length`, `--tp`, and `--pp`.
 
+The CLI serves the two Qwen architectures.
 Use **Qwen3.8-27B** to study dense feed-forward layers, recurrent state
 and visual inputs. Use **Qwen3-30B-A3B** for text with routed experts,
 radix prefix reuse and CUDA graphs. See the
 [architecture table](docs/learning-guide.md#start-with-the-transformer).
-Active short sliding windows, quantization and speculative decoding remain unsupported.
+Inkling uses a separate offline path for sliding attention. Native quantized
+execution and speculative decoding remain unsupported.
 
 `--tp N` splits each layer across N ranks; `--pp N` splits the decoder into N stages
 of layers. They are alternatives, not a grid. With fewer GPUs than ranks, ranks

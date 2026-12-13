@@ -35,8 +35,8 @@ to trace a radix cache hit and the route from one token to eight experts.
 | [server.py](server.py) | HTTP and shell, streaming text, one scheduler process per rank |
 | [core.py](core.py), [config.py](config.py), [distributed.py](distributed.py), [utils.py](utils.py) | Request and batch state, settings, ranks, helpers |
 
-For the first Inkling run, follow [the install and image example](../../README.md#inkling-2-mini)
-and [compare to stock Transformers](../../tests/README.md#inkling-checkpoint-comparison).
+[Trace one mallard image through Inkling](../../docs/inkling-2-mini.html), then follow [the install and image example](../../README.md#inkling-2-mini)
+and [compare to Transformers and SGLang](../../tests/README.md#inkling-checkpoint-comparison).
 `LLM` selects this path from the checkpoint's `model_type`. It bypasses the
 Qwen scheduler and reuses the [sampler](engine.py) on one logit row.
 

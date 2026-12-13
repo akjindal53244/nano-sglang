@@ -642,6 +642,8 @@ its tensor shapes before the Triton kernel at the end of the file.
 
 ## Inkling visits 24 layers 48 times
 
+[Explore the loop and image patches](inkling-2-mini.html) · [Inspect the measured scores](parity/inkling.html)
+
 Try a different way to spend compute on each token. [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/config.json)
 stores 24 decoder layers. It reuses the middle 12 three times before predicting
 the next token. Start in [Inkling.forward](../python/nanosgl/inkling.py) and

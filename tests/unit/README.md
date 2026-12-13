@@ -7,7 +7,7 @@ weights are needed for these commands.
 | Change | Command |
 |---|---|
 | Checkpoint layout and tensor sharding | `python -m pytest -q tests/unit/test_model.py tests/unit/test_qwen_config.py` |
-| [Inkling](../../README.md#install-inkling-support) routing, loop caches and image tokens | `python -m pytest -q tests/unit/test_inkling*.py -k "not official"` |
+| [Inkling](../../README.md#install-inkling-support) routing, loop caches and image tokens | `python -m pytest -q tests/unit/test_inkling*.py` |
 | Hybrid decoder logits across prompt chunks and decode | `python -m pytest -q tests/unit/test_qwen_model.py` |
 | Delta rule, convolution history and padded graph slots | `python -m pytest -q tests/unit/test_gdn.py` |
 | Cache eviction, overlap and cancellation | `python -m pytest -q tests/unit/test_kvcache.py tests/unit/test_scheduler.py tests/unit/test_traffic.py` |

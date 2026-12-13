@@ -1,14 +1,14 @@
 # Testing nanosgl
 
 Run commands from the repository root in the [shared environment](../README.md#run-it).
-Use the `dev` extra for tests and the `sglang` extra for the third engine.
+Use the `dev` extra for tests. The SGLang version depends on the model.
 The Transformers video processor needs FFmpeg shared libraries.
 
 | What you want to check | Where to start |
 |---|---|
 | A layer, scheduler change or media conversion | [Unit tests](unit/README.md) |
 | Request batching, cache reuse or cancellation on a GPU | [Scheduler smoke tests](#scheduler-smoke-tests) |
-| Checking Inkling generated logits against Transformers | [Inkling comparison](#inkling-checkpoint-comparison) |
+| Inkling logits, replies and KL against Transformers and SGLang | [Inkling comparison](#inkling-checkpoint-comparison) |
 | Matching a Qwen generation from Transformers or SGLang | [Parity runs](#parity-runs) |
 | The saved measurements without downloading weights | [Offline report](../docs/parity/README.md#interactive-report) |
 
@@ -25,29 +25,61 @@ the full 27B generation suite.
 
 ## Inkling checkpoint comparison
 
-Use the [Inkling installation](../README.md#install-inkling-support).
-The small CPU test builds eight layers locally. The opt-in GPU test below
-downloads the pinned [official checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
-without the draft head. Allow Hub access on the first run for the convolution
-kernels. Both engines use the same PyTorch allocator setting. Expandable
-segments prevented fragmentation on the 10K-token financial report.
+Start with the [Inkling installation](../README.md#install-inkling-support).
+The small test builds eight layers locally. The full suite loads the
+[official checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c)
+once per engine. Keep Hub access enabled for convolution kernels. Expandable
+segments help the long report fit on the 96 GB GPU.
 
 ```bash
-python -m pytest -q tests/unit/test_inkling*.py -k 'not official'
+python -m pytest -q tests/unit/test_inkling*.py
+export PYTORCH_ALLOC_CONF=expandable_segments:True
 export NANOSGL_INKLING_PATH="$(hf download thinkingmachines/Inkling-2-Mini \
-    --revision 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c --exclude mtp.safetensors --quiet)"
-PYTORCH_ALLOC_CONF=expandable_segments:True python -m pytest -q -s tests/unit/test_inkling.py -k official
-unset NANOSGL_INKLING_PATH
+    --revision 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c --exclude mtp.safetensors --format quiet)"
+python tests/parity.py --model inkling-2-mini
+python tests/parity.py --model inkling-2-mini --temperature 1
+python tests/build_parity_report.py --model inkling-2-mini
 ```
 
-Use `-k 'official and default'` or `-k 'official and none'` for a single effort.
-[The test](unit/test_inkling.py) calls stock Transformers `generate` with greedy
-decoding, saves the output logits on CPU and unloads the model. It then loads
-nanosgl from the same files and runs `LLM.chat` independently. The five
-[inputs](replay/inputs.py) cover system messages, text, a long report and two
-photos. Both sides must reach EOS within 1,024 generated tokens. Every prompt
-ID, generated ID and raw logit at every generated step must agree. The test
-does not score interior prompt positions or run SGLang.
+Open `.parity/inkling/report.html`. To start with one input, insert
+`example candy` after `tests/parity.py` and pass
+`--output-dir .parity/inkling/candy` to the report builder. Add
+`--libraries nanosgl --reuse transformers` to rerun just nanosgl.
+The two models use separate output directories.
+
+The same [six conversations](replay/inputs.py) run with xhigh reasoning,
+including a sequence of eight stills for the video question. See
+[how the scores are aligned](replay/README.md). The raw FP32 logits take
+about 0.8 MB per scored token **per engine**. Keep the `.f32` files alongside
+the traces while comparing. The published HTML contains per-position KL,
+target scores and top-five predictions, so reading it needs no GPU or raw files.
+
+### Compare Inkling with SGLang
+
+The released SGLang 1.0.0 package lacks the Inkling model. Use the
+[Inkling implementation](https://github.com/sgl-project/sglang/pull/51926)
+at the measured commit and its two changed dependencies. These commands use
+the same project `.venv`. The first command restores the SGLang dependency
+versions, including Transformers 5.19.0. The source build stays in an ignored
+folder on the import path of the SGLang commands only. Keep the checkpoint
+variable and the saved traces from the previous section.
+
+```bash
+uv pip install -e '.[dev,benchmark,sglang]' -c constraints.txt
+SGLANG_BUILD_RUST_EXTS=none uv pip install --target .parity/inkling-sglang/site --no-deps \
+  'sglang @ git+https://github.com/sgl-project/sglang.git@ffc106df9d1c59cc5e950f26fb728d363344e635#subdirectory=python' \
+  sgl-deep-ep==0.1.3 tml-renderers==0.4.2
+for temperature in 0 1; do
+  PYTHONPATH="$PWD/.parity/inkling-sglang/site:$PWD/python:$PWD" python tests/parity.py \
+    --model inkling-2-mini --libraries sglang --reuse transformers nanosgl --temperature "$temperature"
+done
+python tests/build_parity_report.py --model inkling-2-mini
+```
+
+SGLang seeds a whole engine. Run all six inputs in the saved order for each
+seed. It generates the free replies before any extra calls to score a reference
+continuation. Return to the [Inkling installation](../README.md#install-inkling-support)
+for new Transformers or nanosgl runs.
 
 ## Scheduler smoke tests
 

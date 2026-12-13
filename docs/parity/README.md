@@ -73,9 +73,17 @@ libraries. Run the commands below from the repository root.
 
 ## Serving and reference mode
 
-For Qwen3.8 the CLI calls `LLM(checkpoint)`. The default eager mode
-evaluates projections separately per request and gathers paged KV for SDPA.
-Matching the BF16 reduction shapes costs time, especially at large batch sizes.
+The single-request suite uses `LLM(checkpoint)`. The [batch suite](../../tests/README.md#batch-parity)
+uses the same default engine and submits a whole list at once. Transformers
+runs its standard `generate` call on that list with left padding. The suites
+use the same scoring code. The greedy test compares every prompt target
+after the first and all generated tokens including EOS. The five sampled
+runs score generated tokens and check free generation, with no forced replay.
+
+Offline batches can share a matrix across rows. Continuously scheduled
+requests still run projections individually in reference mode. Both gather
+paged KV for SDPA. [Measure latency and throughput](../../benchmark/README.md#qwen38-27b-vs-transformers)
+separately so recording full-vocabulary distributions stays outside the timer.
 The experimental `--attn sdpa,fi` option batches projections, distributes TP
 compute and decodes directly from pages. To measure it separately, run
 
@@ -384,6 +392,7 @@ python tests/parity.py --reuse transformers nanosgl sglang
 python tests/parity.py --temperature 1 --reuse transformers nanosgl sglang
 ```
 
-The saved results cover six single-request inputs. They do not establish
-batch, multi-GPU or serving-mode parity. Earlier tests are
+The interactive report covers six single-request inputs. See the
+[separate batch results](../../README.md#batch-speed-and-exactness).
+Multi-GPU and paged serving remain outside the passing results. Earlier tests are
 [archived in Git](https://github.com/akjindal53244/nano-sglang/tree/a59d2ea/docs/parity).

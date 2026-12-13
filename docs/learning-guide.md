@@ -248,16 +248,41 @@ On the GPU, the shape can select a different reduction order. The same
 thing can happen inside RMSNorm, even though it normalizes each row
 independently.
 
-With `--reference`, [apply_per_request](../python/nanosgl/model.py) splits
-the rows for projections and normalization and concatenates the results in
-the original order. During decode the split is one row per request.
-The scheduler still advances the requests together, and GDN still updates
-all active state slots in one call. This costs extra kernel launches and
-weight reads. The experimental backend batches projections for both phases and replays CUDA
-graphs for eligible decode sizes. To see the difference in isolation, run
-`python -m pytest -q tests/unit/test_qwen_model.py -k bf16_reductions` on CUDA.
-The test moves the same request from first to last and checks every feature
-of its normalized rows and gate projections.
+For a single request, the right comparison is a single Transformers call.
+For an offline group, compare the same rows in the same order in **one**
+Transformers batch. Changing the batch can change BF16 rounding and which
+random draws belong to each row.
+
+Follow [`Scheduler.plan_offline_batch`](../python/nanosgl/scheduler.py) from
+[`LLM.generate`](../python/nanosgl/llm.py). The default Qwen path checks
+that the rows share generation settings and fit together in KV, recurrent
+and vision memory. Then three details let the decoder use one matrix per
+projection while keeping requests independent.
+
+1. **Unequal short prompts.** For lengths 60 and 79, row one gets 19 leading
+   slots. Its first real key lives at KV offset 19 but has rotary position zero.
+   A Boolean mask hides the leading keys from attention. GDN zeros the padded
+   inputs before convolution. Neither request sees the other row.
+2. **Long prompts of equal length.** With two rows and 2,048 tokens per
+   step, each request advances 1,024 tokens. Keeping cuts at multiples of 64
+   preserves FLA block boundaries. Projections see `[2048, hidden]`. Attention
+   and the convolution recover `[2, 1024, ...]`. Each row gathers its own
+   KV prefix, convolution history and recurrent state. The vision encoder
+   processes each modality together and splits the features by placeholder count.
+3. **Early EOS.** Suppose row one stops at step 50 and row two at step 70.
+   Only row two returns tokens after step 50. Both rows still participate
+   in the matrix products and the batched random draw through step 70. This
+   keeps the same shapes and random sequence that `generate` uses. The extra
+   computation is a cost of keeping the group together.
+
+The HTTP scheduler and offline groups that cannot fit use continuous
+scheduling. This includes unequal prompts that need multiple chunks. In
+reference mode [`apply_per_request`](../python/nanosgl/model.py) splits
+these projections and norms by request. The experimental `sdpa,fi` path
+batches projections even for ragged requests and uses paged decode.
+Try `python tests/batch_parity.py --mixed` for the 79- and 60-token chats
+and `python -m pytest -q tests/unit/test_qwen_model.py -k bf16_reductions`
+on CUDA for the effect of changing the projection shape.
 
 ## How an image becomes six tokens
 

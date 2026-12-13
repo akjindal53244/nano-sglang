@@ -21,12 +21,13 @@ in the source. The older decoders also illustrate radix reuse and routed experts
 [Source map](python/nanosgl/README.md) · [Walk through a request](docs/learning-guide.md)
 · [Test commands](tests/README.md) · [Benchmark commands](benchmark/README.md)
 
-**Qwen3.8 prioritizes reproducibility.** Its default BF16 path uses eager PyTorch
-attention and runs projections one request at a time, even when the scheduler
-batches requests. This costs throughput. The experimental `--attn sdpa,fi` path
-batches projections and uses paged FlashInfer decode with CUDA graphs. It changes
-scores and some greedy replies. Both use private recurrent state and disable
-radix prefix reuse.
+**Qwen3.8 defaults to BF16 with eager PyTorch attention.** Offline `LLM.chat`
+and `LLM.generate` can [run a whole batch together](#batch-speed-and-exactness).
+The HTTP scheduler accepts requests as they arrive and still runs reference
+projections individually. The experimental `--attn sdpa,fi` path batches
+continuous traffic and uses paged FlashInfer decode with CUDA graphs. It changes
+scores and some greedy replies. Both modes keep recurrent state private and
+disable radix prefix reuse.
 
 ## Inside Qwen3.8-27B
 
@@ -170,7 +171,7 @@ For each chunk it pads the two small GDN gate projections to the prompt length
 to preserve BF16 rounding. At a fixed chunk size the work for those gates
 [grows quadratically with prompt length](docs/learning-guide.md#why-does-a-chunk-need-to-know-the-prompt-length).
 Selecting `--attn sdpa,fi` or requesting a positive CUDA graph size opts into
-batched execution and paged decode. In Python, use `LLM(path, attention_backend="sdpa,fi")`.
+sharded TP compute and paged decode. In Python, use `LLM(path, attention_backend="sdpa,fi")`.
 
 **Qwen3.8 chat defaults to thinking enabled with medium effort in nanosgl.**
 The [published template](https://huggingface.co/Qwen/Qwen3.8-27B#instruct-or-non-thinking-mode)
@@ -202,7 +203,7 @@ The [six inputs](docs/parity/inputs/) cover two short prompts, five chapters of
 *Alice’s Adventures in Wonderland*, two photos and a video of a border collie.
 Three have system messages. All use `xhigh` thinking and the same BF16 checkpoint.
 
-**The default nanosgl path matched Transformers 5.19.0 on all 36 runs.**
+**For single requests, the default nanosgl path matched Transformers 5.19.0 on all 36 runs.**
 Both generated their own replies on one RTX PRO 6000 Blackwell using PyTorch
 2.14.1 and CUDA 13.2. All reasoning and answer tokens, lengths and EOS stops
 matched. Every one of the 248,320 log probabilities at every scored position
@@ -280,9 +281,34 @@ python tests/run_parity.py --models Qwen/Qwen3.8-27B --temperatures 0 \
 See [test commands](tests/README.md) for resuming partial runs and
 [how to interpret parity](docs/parity/README.md) for score definitions.
 
+### Batch speed and exactness
+
+Time the default engines without score collection. Then check every score on
+the same chat through EOS. Each engine generates its own replies.
+
+```bash
+python benchmark/offline/bench_qwen.py
+python tests/batch_parity.py --examples kv-cache --batch-sizes 1 8 32
+python tests/batch_parity.py --examples france kv-cache --mixed
+```
+
+For all six inputs at batch size two, run the following on a GPU with room
+for both rows. Allow about 110 GiB of temporary disk for greedy scores.
+
+```bash
+examples="france kv-cache alice mallard border-collie candy"
+python tests/batch_parity.py --examples $examples --batch-sizes 2
+python tests/batch_parity.py --examples $examples --batch-sizes 2 --temperature 1
+python benchmark/offline/bench_qwen.py --examples $examples --batch-sizes 2 --max-new-tokens 8192 --repeats 1
+```
+
+See [how batches work](docs/learning-guide.md#why-can-a-neighbor-change-my-answer),
+[the batch test](tests/README.md#batch-parity) and
+[how to read the timings](benchmark/README.md#qwen38-27b-vs-transformers).
+
 ### Check experimental paged decode
 
-`--serving` tests batched projections and FlashInfer decode on the same six
+`--serving` tests FlashInfer decode on the same six
 inputs. It writes a separate timestamped report and uses the same exact verdict. The [greedy comparison](docs/parity/qwen3.8-27b/serving-greedy.json) **fails**. All five
 fixed answers agreed but only three of six replies matched token for token.
 Each request runs alone. Use the smoke test for concurrent requests.

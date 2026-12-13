@@ -1,0 +1,557 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Trace a real photo through Inkling-2-Mini in nanosgl. Explore repeated layers, attention caches, mixture-of-experts routing and next-token scores.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23102f2a'/%3E%3Cpath fill='%23a7e6cf' d='M3 27V10l6-4v17zm10 0V6l6 4v17zm10-4V6l6 4v17z'/%3E%3C/svg%3E">
+<title>Inside Inkling-2-Mini · nanosgl</title>
+<style>
+:root {
+  --paper:#fafaf6; --ink:#112d28; --muted:#526861; --rule:#c8d4cb;
+  --green:#00644d; --mint:#a7e6cf; --gold:#ffda68;
+  --mono:ui-monospace,"Liberation Mono",monospace;
+  --serif:Georgia,"Times New Roman",serif;
+  --space:clamp(16px,4.2vw,64px);
+  color:var(--ink); background:var(--paper);
+  font:17px/1.58 system-ui,sans-serif; scroll-padding-top:90px; accent-color:var(--green)
+}
+* { box-sizing:border-box }
+body,figure,h1,h2,h3,p,blockquote,pre { margin:0 }
+main,nav,footer { width:min(1140px,100% - 2 * var(--space)); margin:auto }
+a { color:var(--green); text-underline-offset:.22em; text-decoration-thickness:1px }
+a:hover { text-decoration-thickness:2px }
+button { background:none; color:inherit; border:none; cursor:pointer; font:inherit; padding:0 }
+button:disabled { opacity:.4; cursor:default }
+input { margin:0; width:100%; min-width:0; cursor:pointer; height:32px }
+:focus-visible { outline:3px solid #ef842a; outline-offset:3px }
+code,pre,output { font: .9em/1.5 var(--mono); font-variant-numeric:tabular-nums }
+code { overflow-wrap:anywhere }
+header { background:var(--paper); border-bottom:1px solid var(--rule); position:sticky; top:0; z-index:3 }
+nav,.chapters,.brand,.legend,.legend span,.between,footer { display:flex; align-items:center }
+nav,footer,.between { justify-content:space-between; gap:16px }
+nav { height:67px; font-size:14px; font-weight:550 }
+nav a { text-decoration:none; color:var(--muted); white-space:nowrap }
+nav a:hover,nav [aria-current] { color:var(--ink); text-decoration:underline; text-underline-offset:7px }
+.chapters { gap:clamp(18px,2.45vw,36px) }
+.brand { color:var(--ink); font:bold 21px/1 system-ui; letter-spacing:-.06em; gap:7px }
+.brand svg { fill:var(--green); width:27px }
+nav .report { color:var(--green); font-weight:650 }
+h1,h2 { font:400 clamp(38px,4.3vw,60px)/1.04 var(--serif); letter-spacing:-.049em; text-wrap:balance }
+h1 { font-size:clamp(40px,6.6vw,88px); margin-bottom:14px }
+h2 { font-size:clamp(36px,3.8vw,50px); margin-bottom:22px }
+h3 { font-size:1rem; line-height:1.4; letter-spacing:-.015em }
+.intro { padding-top:clamp(30px,4.3vw,65px) }
+.intro>p:first-of-type { font-size:clamp(17px,1.5vw,21px); color:#38534b; max-width:74ch; line-height:1.48 }
+p+p,article p+h3 { margin-top:1em }
+section+section { padding:clamp(44px,6vw,78px) 0; border-top:1px solid var(--rule) }
+section.intro { padding-bottom:clamp(38px,5vw,64px) }
+.split { display:grid; grid-template-columns:minmax(0, .91fr) minmax(0,1.09fr); gap:clamp(32px,6.9vw,96px); align-items:start }
+.split>* { min-width:0 }
+.source,figcaption,.note,footer { font-size:14px; color:var(--muted); line-height:1.6 }
+.source { margin-top:22px; display:flex; flex-wrap:wrap; gap:8px 20px }
+.source a { font:14px/1.6 var(--mono) }
+figcaption,.worksheet+.note { margin-top:13px }
+.dark { color:#f5fff8; background:#102f2a; border-radius:12px }
+.diagram { margin:32px 0 18px; padding:24px clamp(18px,3vw,42px) 28px; --row:clamp(38px,4vw,54px); --gap:clamp(37px,4vw,55px) }
+.diagram h3 { font:400 clamp(23px,2.1vw,30px)/1.25 var(--serif); letter-spacing:-.022em }
+.legend { flex-wrap:wrap; gap:8px 22px; font-size:13px; color:#dbede5 }
+.legend span { gap:7px }
+.legend span:before { content:""; width:13px; height:13px; border-radius:3px; background:#356358 }
+.legend span:nth-child(2):before { background:var(--mint) }
+.legend span:nth-child(3):before { background:var(--gold) }
+.legend span:nth-child(4):before { background:none; box-shadow:inset 0 0 0 1.5px var(--gold) }
+#visits {
+  display:grid; grid-template-columns:6fr 1.3fr 12fr 1.3fr 6fr;
+  grid-template-rows:repeat(3,var(--row)); row-gap:var(--gap);
+  margin:56px 0 28px; font:14px/1.3 var(--mono)
+}
+.lane { display:grid; gap:clamp(3px,.35vw,5px); grid-auto-flow:column; grid-auto-columns:1fr; position:relative }
+.lane b { position:absolute; bottom:calc(100% + 7px); font:500 14px/1.2 system-ui; color:#d8ebe4 }
+.lane button { border-radius:4px; background:#356358; font-size:clamp(12px,1.1vw,15px); position:relative }
+.lane button.full { color:var(--ink); background:var(--mint) }
+.lane button.shared { box-shadow:inset 0 0 0 2px var(--gold) }
+.lane button:hover { outline:1px solid white; outline-offset:1px }
+.lane button[aria-pressed=true] { background:var(--gold); color:#0e2a24; font-weight:bold }
+.lane button[aria-pressed=true]:after { content:""; position:absolute; bottom:4px; left:calc(50% - 2px); background:currentColor; border-radius:50%; width:4px; height:4px }
+.prefix { grid-area:1/1 }
+.pass1 { grid-area:1/3 }
+.pass2 { grid-area:2/3 }
+.pass3 { grid-area:3/3 }
+.suffix { grid-area:3/5 }
+.pass2:before,.pass3:before {
+  content:"↓  messages  ↓"; position:absolute; right:0; bottom:calc(100% + 6px); color:var(--mint); font:13px/1.3 var(--mono)
+}
+#visits svg { width:100%; height:100%; grid-area:1/2/4/3; overflow:visible }
+.suffix:before { content:""; position:absolute; width:21.667%; right:100%; top:50%; border-top:1px solid var(--mint) }
+.control { display:grid; grid-template-columns:auto 1fr auto; gap:16px; align-items:center; border-top:1px solid #3b5750; padding-top:17px }
+.control button { border:1px solid #65857b; border-radius:50%; width:36px; height:36px; font-size:20px; line-height:1 }
+.control button:enabled:hover { background:#31544a }
+.control input { accent-color:var(--gold) }
+#visitInfo { margin-top:12px; text-align:center; font-size:16px; color:#d8ebe4; font-variant-numeric:tabular-nums }
+#visitInfo strong { color:var(--gold); font-weight:600 }
+.diagram+.note { max-width:93ch }
+blockquote { color:var(--green); font:24px/1.29 var(--serif); letter-spacing:-.02em; margin-bottom:22px }
+#photo { display:block; width:100%; position:relative; aspect-ratio:1040/800; background:#132923; cursor:crosshair; border-radius:6px; overflow:hidden }
+#photo img { position:absolute; top:0; left:0; width:98.461538%; pointer-events:none }
+#photo:after { content:""; position:absolute; inset:0; background-size:calc(100% / 26) 5%; background-image:linear-gradient(to right,#fff3 1px,transparent 1px),linear-gradient(to bottom,#fff3 1px,transparent 1px) }
+#tile { position:absolute; z-index:1; width:calc(100% / 26); height:5%; box-shadow:inset 0 0 0 2px var(--gold),0 0 0 1px var(--ink),0 0 0 1000px #051e1626 }
+.photoInfo { display:flex; align-items:center; gap:18px; margin:18px 0; font-size:15px }
+#zoom { flex:none; width:84px; height:84px; background:#132923 url(parity/inputs/media/mallard.jpg) no-repeat; background-size:2560% auto; image-rendering:pixelated; position:relative }
+#zoom:after,#zoom:before { content:""; position:absolute; inset:50% 0 auto; border-top:1px solid white }
+#zoom:before { inset:0 auto 0 50%; border-left:1px solid white }
+#photoInfo { display:block; color:var(--green); margin-bottom:3px; font-size:15px }
+.formula,.worksheet { background:#ebf1e9; border-radius:9px; padding:clamp(18px,2.4vw,32px) }
+.formula h3 { margin-bottom:20px }
+.formula>code { display:block; margin:8px 0; white-space:pre-wrap; font-size:clamp(13px,1.12vw,16px) }
+.formula .note { margin:16px 0 0 }
+details { margin-top:20px; border-top:1px solid var(--rule); padding:14px 0; font-size:15px }
+summary { font-weight:620; cursor:pointer; color:var(--green) }
+details p { margin-top:14px }
+.worksheet .between { font-size:15px; font-weight:600; margin-bottom:6px }
+.worksheet output { font-size:15px; color:var(--green) }
+.keyRow { margin-top:22px; font-size:14px }
+.keys { width:100%; height:28px; background:#d8e2d7; margin:8px 0; display:flex; justify-content:flex-end; border-radius:4px; overflow:hidden }
+.keys.full { background:var(--green) }
+.keys span { display:block; height:100%; background:var(--mint); border-left:1px solid #467668 }
+.keyRow p { font-size:14px; color:#405c53 }
+#kvBytes { font-size:15px; display:block; margin-top:24px; border-top:1px solid var(--rule); padding-top:16px }
+.worksheet .legend { color:#314c42; margin-top:20px }
+.worksheet .legend span:first-child:before { background:#d8e2d7 }
+.worksheet .legend span:nth-child(2):before { background:var(--green) }
+.worksheet .legend span:nth-child(3):before { background:var(--mint) }
+table { width:100%; border-collapse:collapse; font:15px/1.45 var(--mono); text-align:right; margin:12px 0 14px }
+th,td { padding:6px; font-weight:normal; border-bottom:1px solid var(--rule) }
+th:first-child { text-align:left }
+thead th { font:500 13px/1.4 system-ui; vertical-align:bottom }
+tr.omitted { color:#63716a }
+tr.adjust { background:#ffeaac; color:var(--ink) }
+#routes td:last-child { background:linear-gradient(to right,#b5e6cb var(--bar),transparent var(--bar)) }
+pre { font-size:14px; white-space:pre-wrap; overflow-wrap:anywhere; padding:clamp(16px,2.4vw,32px); margin:16px 0 }
+pre span { color:var(--mint) }
+footer { padding:28px 0 56px; border-top:1px solid var(--rule); flex-wrap:wrap }
+@media(max-width:920px) {
+  .chapters { gap:15px }
+  nav { font-size:13px }
+  .split { grid-template-columns:minmax(0,1fr) }
+  .split>* { width:min(100%,690px); margin-inline:auto }
+  #visits { grid-template-columns:6fr 1fr 12fr 1fr 6fr }
+  .suffix:before { width:16.667% }
+  .diagram .between { align-items:start; flex-direction:column; gap:10px }
+}
+@media(max-width:760px) {
+  :root { scroll-padding-top:110px; font-size:16px }
+  nav { flex-wrap:wrap; height:auto; padding:14px 0 8px; gap:10px }
+  .chapters { order:3; width:100%; overflow:auto; justify-content:space-between; gap:8px; padding:0 0 8px }
+  .diagram { margin-top:22px; padding:16px 12px; --row:32px; --gap:32px }
+  #visits { display:flex; flex-direction:column; gap:var(--gap); margin:38px 0 16px }
+  .lane { height:var(--row); gap:2px }
+  .lane button { font-size:clamp(11px,3.15vw,14px) }
+  .lane b,.pass2:before,.pass3:before { font-size:12px }
+  #visits svg,.suffix:before { display:none }
+  .diagram .legend { font-size:12px; gap:6px 14px }
+  #visitInfo { font-size:14px; min-height:3.2em }
+  .control { gap:9px; padding-top:12px }
+  #zoom { width:60px; height:60px }
+  .photoInfo { gap:12px; font-size:14px }
+  #photoInfo { font-size:13px }
+  td,th { font-size:13px; padding:5px 3px }
+  .worksheet output { font-size:14px }
+}
+@media(max-width:410px) {
+  h1 { font-size:10.8vw }
+  .chapters { font-size:clamp(11px,3.5vw,13px); gap:6px }
+  .chapters span { display:none }
+  .chapters a:first-child { text-transform:capitalize }
+  .worksheet { padding:15px }
+}
+@media print {
+  header,.control,input,footer { display:none }
+  body { print-color-adjust:exact; -webkit-print-color-adjust:exact }
+  figure,pre { break-inside:avoid }
+  section+section { padding:20px 0 }
+}
+</style>
+</head>
+<body>
+<header>
+<nav aria-label="Guide">
+  <a class="brand" href="../README.md"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 27V10l6-4v17zm10 0V6l6 4v17zm10-4V6l6 4v17z"/></svg>nanosgl</a>
+  <div class="chapters">
+    <a href="#overview"><span>Layer </span>map</a><a href="#image">Image</a><a href="#loop">Loop</a>
+    <a href="#attention">Attention</a><a href="#experts">Experts</a><a href="#decode">Output</a>
+  </div>
+  <a class="report" href="parity/inkling.html">Parity report</a>
+</nav>
+</header>
+<main>
+<section class="intro" id="overview">
+  <h1>Inside Inkling-2-Mini</h1>
+  <p>Each token visits 24 decoder layers, with three passes through the middle 12. That makes 48 visits in all. The passes share weights and keep separate caches.</p>
+  <noscript><p>Enable JavaScript to explore the figures. The decoder runs layers 0–5 once, 6–17 three times, then 18–23 once.</p></noscript>
+
+  <figure class="diagram dark" aria-label="Select a layer to trace the decoder">
+    <div class="between">
+      <h3>Follow one token</h3>
+      <div class="legend"><span>Sliding attention</span><span>Full attention</span><span>Selected visit</span><span>Same weights</span></div>
+    </div>
+    <div id="visits">
+      <div class="lane prefix"><b>Prefix</b></div>
+      <svg viewBox="0 0 40 200" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M0 20H40 M12 20Q20 20 20 30V170Q20 180 28 180H40 M20 90Q20 100 28 100H40" fill="none" stroke="#a7e6cf" vector-effect="non-scaling-stroke"/>
+      </svg>
+      <div class="lane pass1"><b>Pass 1</b></div>
+      <div class="lane pass2"><b>Pass 2</b></div>
+      <div class="lane pass3"><b>Pass 3</b></div>
+      <div class="lane suffix"><b>Suffix</b></div>
+    </div>
+    <div class="control">
+      <button aria-label="Previous visit" id="back">←</button>
+      <input type="range" min="1" max="48" value="19" id="visit" aria-label="Decoder visit">
+      <button aria-label="Next visit" id="next">→</button>
+    </div>
+    <p id="visitInfo" aria-live="polite"></p>
+  </figure>
+  <p class="note">Choose a layer or step through the visits with the arrows. Layer and cache indices start at zero.
+    Use the up and down keys on a repeated layer to compare its three passes.</p>
+  <div class="source"><a href="../python/nanosgl/inkling.py">Inkling.forward</a>
+    <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/config.json">Checkpoint config ↗</a></div>
+</section>
+
+<section id="image" class="split">
+  <article>
+    <h2>A photo becomes 520 positions</h2>
+    <blockquote>“What is the predominant color of the duck's bill? Answer with one word.”</blockquote>
+    <p>Inkling accepts text and images. In our <a href="../tests/replay/inputs.py">mallard example</a>, the system message asks for visible evidence. The
+      <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/chat_template.jinja">chat template</a>
+      adds the requested thinking effort (<code>xhigh</code> maps to <code>0.99</code>), followed by the user’s photo and question.</p>
+    <p>The processor pads the 1,024 × 767 photo to 1,040 × 800. It cuts 40 × 40 tiles from left to right, then top to bottom. That gives 20 rows of 26. The pixel tensor has shape <code>[520, 40, 40, 3]</code>. The template’s single image marker expands into 520 copies of token ID <code>200054</code>.</p>
+    <p>Each tile produces one vector with 2,304 numbers. In <code>Inkling.forward</code>, <code>masked_scatter</code> replaces the 520 placeholder embeddings in order. The 35 positions before the image and 23 after it keep their text and control embeddings.</p>
+    <p>Now the decoder sees one tensor of shape <code>[1, 578, 2304]</code>. A text-only prompt skips the vision step.</p>
+    <div class="source"><a href="../python/nanosgl/llm.py">LLM.chat</a><a href="../python/nanosgl/inkling.py">Inkling.encode</a></div>
+  </article>
+  <figure>
+    <button id="photo" aria-label="Mallard photo. Use arrow keys to move, Home for the first tile, End for the last, Enter for the bill.">
+      <img alt="A mallard facing the camera, with a yellow bill" src="parity/inputs/media/mallard.jpg" draggable="false">
+      <span id="tile"></span>
+    </button>
+    <div class="photoInfo">
+      <span id="zoom" aria-hidden="true"></span>
+      <div><output id="photoInfo" aria-live="polite"></output>
+        <span id="tileMath"></span></div>
+    </div>
+    <figcaption>Select a tile or use the arrow keys. Indices start at zero. The dark edges show padding. Photograph by <a href="parity/inputs/README.md">Jon Sullivan</a>.</figcaption>
+    <details>
+      <summary>Find this tile in the parity report</summary>
+      <p><a id="tileScore" href="parity/inkling.html"></a> The target at that position is the image placeholder. Its log probability measures how likely the marker was given earlier positions. It tells you nothing directly about the color of those pixels.</p>
+    </details>
+    <details>
+      <summary>How four patches make one image embedding</summary>
+      <p>The <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/inkling2/modeling_inkling2.py#L1533-L1607">Transformers vision encoder</a> splits each tile into four 20 × 20 patches. It projects each patch into 1,024 features and adds learned position embeddings.</p>
+      <p>One class token joins 2,080 patches for 23 layers of 16-head attention. Two-dimensional rotary embeddings encode row and column. The merger drops the class token, groups the four vectors per tile into 4,096 features, then projects them down to 2,304. Each vector now carries context from across the photo.</p>
+    </details>
+  </figure>
+</section>
+
+<section id="loop" class="split">
+  <article>
+    <h2>What crosses the loop?</h2>
+    <p>Layers 0–5 produce a starting state. Each pass through layers 6–17 starts from that same state. So how can the next pass give a different result?</p>
+    <p>Inkling keeps two results from the previous pass, one after layer 11 and one after layer 17. For each token, each repeated layer learns four ways to mix those two vectors. The resulting <strong>messages</strong> go to the query, key, value and expert inputs. Pass 1 has no previous messages.</p>
+    <p>The 12 layers each have four learned queries, stored in <code>message_input.query</code>. Applying them to the previous pass gives each layer a message tensor of shape <code>[1, tokens, 4, 2304]</code>.</p>
+    <p>Pass 3 hands its result to layers 18–23. A new token takes the same route. Its connection to earlier tokens comes from cached keys, values and short convolutions.</p>
+    <div class="source"><a href="../python/nanosgl/inkling.py">Inkling.forward</a>
+      <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L147-L176">message_input ↗</a></div>
+  </article>
+  <div>
+    <div class="formula">
+      <h3>One message gate, one token</h3>
+      <p class="note">Take the current input <code>h</code> and one message <code>m</code>. Normalize each 2,304-wide vector by its root mean square, join them, then compress 4,608 numbers to 64.</p>
+      <code>u = down(concat(rms(h), rms(m)))</code>
+      <p class="note">Two learned projections expand those 64 numbers back to 2,304. Each channel gets its own pair of gates.</p>
+      <code>forget = tanh(forget_proj(u))
+write  = tanh(message_proj(u))</code>
+      <code>mixed  = (1 − forget) × h + write × m</code>
+      <p class="note">Both gates can be negative. A negative forget gate can amplify part of the input.
+        <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L81-L98">Read the gate in Transformers</a>.</p>
+    </div>
+    <details>
+      <summary>Why does the code slice out earlier blocks?</summary>
+      <p>Inside a pass, the model learns how much of each completed six-layer block and the current partial block to use. It compares states at the <em>same token position</em> across depth. The saved tensor has shape <code>[1, tokens, blocks, 2304]</code>.</p>
+      <p>At layer 12 the incoming state holds the result of layers 6–11. At the end of layer 17 the second result is still in <code>hidden</code>. To send just these two results forward, nanosgl skips the earlier blocks and the saved input to layer 6, then supplies the remaining block and <code>hidden</code> to <code>message_input</code>.</p>
+    </details>
+    <details>
+      <summary>Trace layer 7 on pass 2</summary>
+      <p>This is visit 20. A learned mixture of earlier blocks and the current state feeds three gates for queries, keys and values. After normalization, sliding attention reads and updates cache 25. A short convolution mixes its output with recent outputs. The layer adds the result to its input, forming a residual.</p>
+      <p>Another block mixture, the fourth gate and a normalization feed the experts. A second short convolution follows the expert mixture. Adding that result to the residual gives the input to layer 8. At a block boundary like layer 6, the layer saves the incoming residual as a completed block and starts a fresh sum.</p>
+      <p><a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L1057-L1097">Follow the operations in the decoder layer</a>.</p>
+    </details>
+  </div>
+</section>
+
+<section id="attention" class="split">
+  <article>
+    <h2>Which tokens can a layer read?</h2>
+    <p>Every sixth layer uses full causal attention. The others read at most 1,024 positions, counting the current token. Across the complete loop that gives <strong>8 full and 40 sliding visits</strong>.</p>
+    <p>At the end of the mallard prompt, both kinds can see all 578 positions. Try a longer sequence. A full layer keeps access to distant tokens even after their learned position bias drops to zero.</p>
+    <p>Before the first layer advances its cache, nanosgl builds both causal masks and both distance tables. Once the window fills, its first key moves forward. The distance to that key must use its actual position in the sequence.</p>
+    <p>Messages can change the keys and values on each pass. Layer 6 writes to <a href="#overview">slots 6, 24 and 36</a> on successive passes. The next token on pass 2 must read what pass 2 wrote earlier. Sharing one slot would mix three histories.</p>
+    <div class="source"><a href="../python/nanosgl/inkling.py">Inkling.new_cache</a>
+      <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L646-L828">Attention code ↗</a></div>
+  </article>
+  <div>
+    <figure class="worksheet">
+      <div class="between"><label for="length">Sequence length</label><output id="lengthLabel" for="length"></output></div>
+      <input type="range" min="1" max="4096" value="2048" id="length">
+      <div class="keyRow">
+        <h3>Sliding attention</h3><div class="keys"><span></span></div>
+        <p id="slidingRange"></p>
+      </div>
+      <div class="keyRow">
+        <h3>Full attention</h3><div class="keys full"><span></span></div>
+        <p id="fullRange"></p>
+      </div>
+      <div class="legend"><span>Hidden</span><span>Visible</span><span>Visible with bias</span></div>
+      <output id="kvBytes" for="length"></output>
+    </figure>
+    <p class="note">Each bar runs from oldest to newest. A visible position needs 8 key heads and 8 value heads of width 128, or 2 × 8 × 128 × 2 bytes in BF16 per visit. The total counts the data the last query can read. Actual GPU memory use also depends on cache allocation, convolution histories and temporary tensors.</p>
+    <details>
+      <summary>Inside a single attention call</summary>
+      <p>For <code>T</code> new tokens, queries have shape <code>[1, 24, T, 128]</code>. New keys and values each have shape <code>[1, 8, T, 128]</code>. Three query heads share one key/value head. The layer clips long query and key vectors and RMS-normalizes values.</p>
+      <p>Each query head mixes 16 learned distance curves to bias scores at distances 0–1,023. In full layers, query and relative vectors also scale logarithmically beyond 8,192 positions. A learned extra score, called a sink, can absorb softmax probability while contributing zero value. A sigmoid gate controls the output before the projection from 3,072 to 2,304 features.</p>
+      <p>Four causal convolutions of width four mix neighboring tokens. Two act on keys and values, one follows attention and one follows the expert mixture. Each visit has four private histories to carry those computations into the next decoding step.</p>
+    </details>
+  </div>
+</section>
+
+<section id="experts" class="split">
+  <article>
+    <h2>Eight experts per token</h2>
+    <p>Inkling is a <strong>mixture of experts</strong> model. After attention, a router chooses which of 128 feed-forward networks will process each token. For <code>T</code> tokens, a linear projection and sigmoid produce <code>[T, 128]</code> scores in FP32.</p>
+    <p><strong>Choose eight.</strong> Add the learned selection bias, then take the eight largest adjusted scores. This gives an expert index tensor of shape <code>[T, 8]</code>.</p>
+    <p><strong>Mix their outputs.</strong> Use those indices to gather the original scores. Divide by their sum and multiply by eight. These weights sum to eight for each token.</p>
+    <p>In the example, increase the bias until expert 8 overtakes expert 7. Keep going. Once the chosen set stops changing, the mixture stays fixed even as the adjusted score rises.</p>
+    <div class="source"><a href="../python/nanosgl/inkling_moe.py">InklingMoE.route_tokens</a>
+      <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L859-L925">Expert math ↗</a></div>
+  </article>
+  <div>
+    <figure class="worksheet">
+      <div class="between"><label for="bias">Selection bias for expert 8</label><output for="bias" id="biasLabel"></output></div>
+      <input type="range" id="bias" min="0" max="30" value="0" aria-describedby="routeNote">
+      <table aria-label="Illustrative expert routing for one token">
+        <thead><tr><th>Expert</th><th>Score</th><th>Adjusted</th><th>Mix weight</th></tr></thead>
+        <tbody id="routes"></tbody>
+      </table>
+      <p class="note" id="routeNote" aria-live="polite"></p>
+    </figure>
+    <p class="note">Illustrative scores for one token. The remaining 119 experts score below every row shown. Only expert 8 has a nonzero bias when you move the slider.</p>
+    <details>
+      <summary>What does a selected expert compute?</summary>
+      <p>Two projections turn 2,304 features into a gate <code>g</code> and an up vector <code>u</code>, each of width 1,152. Their elementwise product uses smooth limits on both branches.</p>
+      <p><code>4 tanh(g / 4) × sigmoid(g) × 25 tanh(u / 25)</code></p>
+      <p>The sigmoid sees the original gate. A down projection returns 2,304 features. nanosgl passes its indices and weights to the Transformers expert module for the grouped computation. Splitting that work into independent matrix multiplies can change BF16 rounding and a later layer’s expert choices.</p>
+    </details>
+    <details>
+      <summary>Which weights are compressed?</summary>
+      <p>The <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/hf_quant_config.json">checkpoint precision map</a> puts the expert matrices for layers 0–19 in NVFP4 and layers 20–23 in MXFP8. In each layer, <code>w13_weight</code> holds gate and up projections. <code>w2_weight</code> holds the down projection.</p>
+      <p>Transformers 5.27.1 expands these weights for BF16 inference. An engine that quantizes activations for native low-precision operations can round values differently even when both engines start from the same checkpoint.</p>
+    </details>
+  </div>
+</section>
+
+<section id="decode" class="split">
+  <article>
+    <h2>From the last row to the next token</h2>
+    <p>After layer 23, the decoder mixes block results and normalizes the hidden states. The language head reads the last row and produces <strong>200,058</strong> logits. The input embedding table includes another 966 padding rows.</p>
+    <p>The model smoothly limits each logit <code>z</code> with <code>30 × tanh(z / 30)</code> in FP32. At temperature zero, <code>sample_token</code> picks the highest logit. For sampling, it applies the temperature and any top-k and top-p filters, then draws from the resulting probabilities.</p>
+    <p>The first call processes all 578 positions and the photo. Each later call takes just the previous sampled ID in a <code>[1, 1]</code> tensor, with the same 48 caches. Generation stops at token <code>200006</code> or the output limit. By default nanosgl leaves that stop token out of the returned text.</p>
+    <div class="source"><a href="../python/nanosgl/inkling.py">Inkling.generate</a>
+      <a href="../python/nanosgl/inkling.py">sample_token</a><a href="../tests/replay/runner.py">Parity replay</a></div>
+  </article>
+  <div>
+    <h3>Run the mallard prompt</h3>
+    <p class="note">After <a href="../README.md#install-inkling-support">installing Inkling support</a>, run this Python from the repository root on one GPU. The test fixture supplies the same system message, photo and question.</p>
+    <pre class="dark"><span>from</span> nanosgl.llm <span>import</span> LLM, SamplingParams
+<span>from</span> tests.replay.inputs <span>import</span> prepare_input_messages
+
+messages = prepare_input_messages("mallard")
+params = SamplingParams(temperature=0, max_tokens=8192)
+
+<span>with</span> LLM("thinkingmachines/Inkling-2-Mini") <span>as</span> llm:
+    reply = llm.chat(
+        [messages], params, reasoning_effort="xhigh"
+    )[0]
+    print(reply["text"])</pre>
+    <details>
+      <summary>Which code comes from Transformers?</summary>
+      <p><code>Inkling.from_pretrained</code> loads <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">the official checkpoint</a>. Transformers <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/conversion_mapping.py#L2890-L2944">unpacks NVFP4 and MXFP8 expert weights</a> for BF16 inference. It supplies the processor, vision encoder, decoder layer operations, cache primitives and expert matrix multiplies.</p>
+      <p>nanosgl assembles the prompt embeddings, manages the loop and per-visit caches, routes experts and drives sampling. Inkling runs one unpadded request at a time. Long prompts can require substantial memory because eager attention materializes query-by-key matrices. Inkling accepts text and still images. The parity test represents the video as eight ordered frames.</p>
+    </details>
+  </div>
+</section>
+<section id="trace" class="split">
+  <article>
+    <h2>Where is “Yellow” in the report?</h2>
+    <p>In the saved greedy Transformers run, the answer comes at generation step 59. Why is it at score 635? Each score predicts the next token. The first 577 scores predict the rest of the 578-token prompt. Score 577 predicts the first reply token.</p>
+    <p>Follow the score links to compare the two engines. Target log probability measures confidence in one token. KL divergence compares the full distribution across all 200,058 possibilities.</p>
+  </article>
+  <figure>
+    <table aria-label="Selected generation steps in the greedy mallard run with Transformers">
+      <thead><tr><th>Output</th><th>Step</th><th>Token ID</th><th>Score index</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Role marker</th><td>1</td><td>200001</td><td><a href="parity/inkling.html#tokens?mode=greedy&amp;input=mallard&amp;score=577">577</a></td></tr>
+        <tr class="adjust"><th scope="row">Yellow</th><td>59</td><td>35671</td><td><a href="parity/inkling.html#tokens?mode=greedy&amp;input=mallard&amp;score=635">635</a></td></tr>
+        <tr><th scope="row">End message</th><td>60</td><td>200010</td><td><a href="parity/inkling.html#tokens?mode=greedy&amp;input=mallard&amp;score=636">636</a></td></tr>
+        <tr><th scope="row">Stop</th><td>61</td><td>200006</td><td><a href="parity/inkling.html#tokens?mode=greedy&amp;input=mallard&amp;score=637">637</a></td></tr>
+      </tbody>
+    </table>
+    <figcaption>Steps start at one. Score indices start at zero. The <a href="parity/inkling.html#method">parity runner</a> records the stop token even though the chat API omits it.</figcaption>
+  </figure>
+</section>
+</main>
+<footer>
+  <a href="#overview">Back to the layer map ↑</a>
+  <a href="qwen3.8-27b.html">Inside Qwen3.8-27B</a>
+  <a href="https://huggingface.co/docs/transformers/model_doc/inkling2_loop">Transformers documentation ↗</a>
+  <a href="../tests/README.md">Run the comparisons</a>
+</footer>
+<script>
+const byId = id => document.getElementById(id);
+const number = value => value.toLocaleString("en-US");
+const chapters = document.querySelectorAll(".chapters a");
+function markChapter() {
+  let current = chapters[0];
+  for (const link of chapters) {
+    if (document.querySelector(link.hash).getBoundingClientRect().top <= 150) current = link;
+  }
+  if (window.innerHeight + scrollY >= document.body.offsetHeight - 2) current = chapters[chapters.length - 1];
+  if (current.hasAttribute("aria-current")) return;
+  for (const link of chapters) link.removeAttribute("aria-current");
+  current.setAttribute("aria-current", "location");
+}
+window.addEventListener("scroll", markChapter, {passive:true});
+markChapter();
+
+// Only passes 2 and 3 need extra cache slots. The suffix keeps its original indices.
+const visit = byId("visit");
+const layers = [];
+for (const [lane, first, end, firstCache] of [
+  ["prefix", 0, 6, 0], ["pass1", 6, 18, 6], ["pass2", 6, 18, 24],
+  ["pass3", 6, 18, 36], ["suffix", 18, 24, 18]
+]) {
+  const row = document.querySelector("." + lane);
+  for (let layer = first; layer < end; layer++) {
+    const button = document.createElement("button");
+    const position = layers.length + 1;
+    const attention = layer % 6 === 5 ? "Full" : "Sliding";
+    const cache = firstCache + layer - first;
+    if (attention === "Full") button.className = "full";
+    button.textContent = layer;
+    button.title = `Visit ${position} · Layer ${layer} · Cache ${cache} · ${attention} attention`;
+    button.setAttribute("aria-label", button.title);
+    button.addEventListener("click", () => showVisit(position));
+    row.append(button);
+    layers.push({button, layer, attention, cache});
+  }
+}
+function showVisit(position) {
+  visit.value = position;
+  const selected = layers[visit.value - 1];
+  for (const {button, layer} of layers) {
+    const active = button === selected.button;
+    button.classList.toggle("shared", !active && layer === selected.layer);
+    button.setAttribute("aria-pressed", active);
+    button.tabIndex = active ? 0 : -1;
+  }
+  byId("back").disabled = visit.value === visit.min;
+  byId("next").disabled = visit.value === visit.max;
+  byId("visitInfo").innerHTML = `<strong>Visit ${visit.value} of 48.</strong> Layer ${selected.layer} uses ${selected.attention.toLowerCase()} attention and writes to cache ${selected.cache}.`;
+  visit.setAttribute("aria-valuetext", selected.button.title);
+}
+byId("visits").addEventListener("keydown", event => {
+  const step = {ArrowLeft:-1, ArrowRight:1, ArrowUp:-12, ArrowDown:12}[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const target = +visit.value + step;
+  if (Math.abs(step) === 12 && layers[target - 1]?.layer !== layers[visit.value - 1].layer) return;
+  showVisit(target);
+  layers[visit.value - 1].button.focus();
+});
+visit.oninput = () => showVisit(visit.value);
+byId("back").onclick = () => showVisit(+visit.value - 1);
+byId("next").onclick = () => showVisit(+visit.value + 1);
+showVisit(visit.value);
+
+// The processor pads at right and bottom, then flattens the 20 × 26 grid in row order.
+const photo = byId("photo");
+let row, column;
+function showTile(y, x) {
+  row = Math.max(0, Math.min(19, y));
+  column = Math.max(0, Math.min(25, x));
+  const index = 26 * row + column;
+  const tile = byId("tile");
+  tile.style.top = 100 * row / 20 + "%";
+  tile.style.left = 100 * column / 26 + "%";
+  const side = byId("zoom").clientWidth;
+  byId("zoom").style.backgroundPosition = `-${column * side}px -${row * side}px`;
+  byId("photoInfo").textContent = `Tile ${index} → prompt position ${35 + index}`;
+  byId("tileMath").textContent = `Row ${row} × 26 + column ${column} + 35 earlier tokens`;
+  // Each score predicts the following position, so this marker uses the preceding row.
+  byId("tileScore").href = `parity/inkling.html#tokens?mode=greedy&input=mallard&score=${34 + index}`;
+  byId("tileScore").textContent = `Open score ${34 + index} for prompt position ${35 + index}.`;
+}
+photo.addEventListener("click", event => {
+  if (event.detail === 0) return showTile(7, 12);
+  const bounds = photo.getBoundingClientRect();
+  showTile(Math.floor((event.clientY - bounds.top) * 20 / bounds.height),
+           Math.floor((event.clientX - bounds.left) * 26 / bounds.width));
+});
+photo.addEventListener("keydown", event => {
+  const moves = {ArrowLeft:[row,column-1], ArrowRight:[row,column+1],
+                 ArrowUp:[row-1,column], ArrowDown:[row+1,column], Home:[0,0], End:[19,25]};
+  if (!moves[event.key]) return;
+  event.preventDefault();
+  showTile(...moves[event.key]);
+});
+showTile(7, 12);
+window.addEventListener("resize", () => showTile(row, column));
+
+// The final query sees its own key. Full attention reaches beyond the bias table.
+const sequenceLength = byId("length");
+function showWindow() {
+  const total = +sequenceLength.value;
+  const recent = Math.min(total, 1024);
+  byId("lengthLabel").textContent = number(total) + (total === 1 ? " token" : " tokens");
+  for (const bar of document.querySelectorAll(".keys span")) bar.style.width = 100 * recent / total + "%";
+  byId("slidingRange").textContent = `Positions ${number(total - recent)}–${number(total - 1)}`;
+  byId("fullRange").textContent = `Positions 0–${number(total - 1)}`;
+  const bytes = (8 * total + 40 * recent) * 4096;
+  byId("kvBytes").textContent = `${(bytes / 2**20).toFixed(2)} MiB of visible keys and values across 48 visits`;
+}
+sequenceLength.oninput = showWindow;
+showWindow();
+
+// Half-step scores keep the example away from ties for every slider setting.
+const scores = [.83, .75, .67, .62, .54, .49, .43, .38, .295];
+const bias = byId("bias");
+function showRoutes() {
+  const adjustment = +bias.value / 100;
+  byId("biasLabel").textContent = "+" + adjustment.toFixed(2);
+  bias.setAttribute("aria-valuetext", byId("biasLabel").textContent);
+  const adjusted = scores.map((score, id) => score + (id === 8 ? adjustment : 0));
+  const omitted = adjusted.indexOf(Math.min(...adjusted));
+  const selectedSum = scores.reduce((sum, score) => sum + score) - scores[omitted];
+  byId("routes").innerHTML = scores.map((score, id) => {
+    const weight = id === omitted ? 0 : 8 * score / selectedSum;
+    return `<tr class="${id === 8 ? "adjust" : id === omitted ? "omitted" : ""}">
+      <th scope="row">${id}</th><td>${score.toFixed(3)}</td><td>${adjusted[id].toFixed(3)}</td>
+      <td style="--bar:${weight * 60}%">${weight ? weight.toFixed(3) : "—"}</td></tr>`;
+  }).join("");
+  byId("routeNote").textContent = omitted === 8 ? "Expert 8 sits outside the top eight. Try a bias of +0.09." :
+    "Expert 8 replaces expert 7. Its weight still uses the original score of 0.295.";
+}
+bias.oninput = showRoutes;
+showRoutes();
+</script>
+</body>
+</html>

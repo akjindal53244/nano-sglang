@@ -7,11 +7,11 @@
 ## Interactive report
 
 Open [report.html](report.html) in a current browser from a local checkout.
-GitHub shows the source. The report works offline and includes all 108
-independent generations, 30 score replays and the original media.
+GitHub shows the source. The offline report includes 108 free generations, six per
+input per library. Transformers and nanosgl needed no forced replays.
 
 - **Overview** compares generated IDs and token scores separately. Select
-  **Inspect peak at 1,562** to see how different scores led to the same answer.
+  **Inspect peak at 5,448** to compare the engines on the Alice prompt.
 - **Inputs & replies** shows the full conversation, model outputs, reasoning
   lengths, stop reasons and the first token where the selected pair differs.
 - **Token explorer** highlights individual tokens. Use the arrow keys to move
@@ -20,7 +20,7 @@ independent generations, 30 score replays and the original media.
   single library to inspect an unpaired trace.
 - **Export** saves comparisons as CSV or JSON. The complete JSON includes
   the unrounded traces and token labels. It contains only the recorded targets
-  and top five predictions for each position.
+  and top five predictions for each position, plus summaries of the full vocabulary check.
 
 To share a single file, run this from the checkout root with Python 3.11+.
 It embeds the checked-in results, photos and video in `.parity/published/report.html`.
@@ -49,9 +49,16 @@ writes local files. The compressed evidence bundle stores repeated blocks once.
 
 The [six inputs](inputs/README.md) are defined once in [inputs.py](../../tests/replay/inputs.py).
 Three use a system instruction. All enable thinking with `reasoning_effort="xhigh"`.
-The published runs used the eager BF16 path now selected by `--reference`, one request at a time on one RTX PRO 6000 Blackwell with the
+We ran nanosgl with its default eager BF16 path, one request at a time on
+one RTX PRO 6000 Blackwell with the
 [official BF16 checkpoint](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0).
 The default `--max-new-tokens 8192` leaves room for reasoning. EOS stays enabled.
+
+The [CPU input check](#check-the-inputs-without-loading-model-weights) covers
+all six conversations. Alice spans 15,162 prompt tokens. The border collie
+clip yields 8,800 visual tokens in an 8,955-token prompt. Run the full suite
+afresh after changing the input order. SGLang seeds
+each engine once, so later sample draws can change when an earlier input changes.
 
 Use the [root environment](../../README.md#run-it), including the dev dependencies.
 The CUDA build matters for exact scores. On this GPU, PyTorch 2.14.1 with
@@ -66,26 +73,26 @@ libraries. Run the commands below from the repository root.
 
 ## Serving and reference mode
 
-The parity CLI selects `LLM(..., reference=True)` by default to reproduce the
-published experiment. Normal inference batches projections, splits compute over
-TP ranks and uses paged FA2 decode. **The saved measurements do not cover this
-new default.** Collect a separate serving run with the same Transformers calls.
+For Qwen3.8 the CLI calls `LLM(checkpoint)`. The default eager mode
+evaluates projections separately per request and gathers paged KV for SDPA.
+Matching the BF16 reduction shapes costs time, especially at large batch sizes.
+The experimental `--attn sdpa,fi` option batches projections, distributes TP
+compute and decodes directly from pages. To measure it separately, run
 
 ```bash
 python tests/parity.py --serving
 python tests/parity.py --serving --temperature 1
 ```
 
-These commands use `.parity/qwen38-serving`. Both modes report exact scores and
-the [historical score bounds](#sglang). Reference mode requires exact equality.
-Serving mode checks those bounds. Both require complete answers, and greedy
-runs additionally require identical free generated IDs, stop and final answer.
-Diverging replies trigger an extra replay of the Transformers IDs for scoring.
-That replay cannot turn a different greedy answer into a match. SGLang results
-are reported separately. A successful exit does not imply SGLang parity.
+These commands write to `.parity/qwen38-serving`. All six
+[experimental greedy comparisons](qwen3.8-27b/serving-greedy.json) failed exact
+score parity. Three free replies were identical. Both modes require exact
+matches, including generated IDs. The [historical bounds](#sglang) are diagnostic.
+If a reply changes, a separate replay isolates scoring differences on a shared
+history. The original generation still fails.
 
-New traces include the execution environment and selected resolved SGLang
-settings. Older raw traces predate this metadata. To diagnose activation
+The traces record the software versions, GPU, source revision and selected
+SGLang settings. To diagnose activation
 precision separately, run `python -m nanosgl --model Qwen/Qwen3.8-27B --shell --fp32-decoder`.
 This diagnostic expands one decoder block at a time from the same BF16 weights.
 It uses FP32 activations, KV and convolution history, keeps the original vision
@@ -94,26 +101,24 @@ tower, and does not change the baseline or recover checkpoint precision.
 ## Greedy generation
 
 ```bash
-python tests/parity.py
+python tests/parity.py --full-kl
 ```
 
-[The six replies](qwen3.8-27b/greedy.md) matched on every generated token,
-length, stop reason and answer. Both engines gave all five fixed answers
-correctly. [The unrounded comparison](qwen3.8-27b/greedy.json) found zero
-absolute log-probability error and identical top-five IDs and scores across
-32,465 prefill and 1,526 cached decode predictions. All three media inputs
-also matched on processed tensors and positions.
+[All six replies](qwen3.8-27b/greedy.md) matched on every generated ID, length,
+stop reason and answer. Each engine got all five fixed answers right.
+[All 37,024 prefill and 584 cached decode rows](qwen3.8-27b/greedy.json) matched
+exactly, across the entire vocabulary.
 
 [Transformers 5.19.0](../../tests/replay/runner.py) uses the checkpoint's
 `AutoProcessor.apply_chat_template`, `AutoModelForMultimodalLM.from_pretrained`
-with `device_map="auto"`, and `generate(do_sample=False)`. The saved nanosgl run uses the eager reference path with a 2,048-token prefill
-budget. Both generate freely. The 33,991 targets split into 10,631 text and
-control prompt tokens, 21,828 visual placeholders and 1,532 generated IDs.
-The first generated token belongs to prefill, so the phase breakdown above
-puts six generated tokens there.
+with `device_map="auto"` and `generate(do_sample=False)`. The nanosgl prefill
+budget was 2,048 tokens. Of the 37,608 targets, 15,606 were prompt text and
+control tokens, 21,412 were image or video placeholders and 590 were generated.
+The first generated token of each reply belongs to prefill. Placeholder
+scores help compare hidden states and carry no answer-quality meaning.
 
 Transformers and nanosgl share the template, processor, vision encoder,
-`get_rope_index`, FLA delta kernels, eager SDPA and prompt scorer. The
+`get_rope_index`, FLA delta kernels, eager SDPA, multinomial sampling and prompt scorer. The
 comparison tests how nanosgl implements the decoder and carries state across
 chunks. A shared implementation error could agree on both sides.
 
@@ -137,6 +142,14 @@ generation calls. The JSON includes mean, median and maximum absolute errors
 in nats, top-1 agreement, exact top-five rows and a lower bound on KL divergence
 from the recorded top-five probabilities.
 
+`--full-kl` also writes temporary FP32 log probabilities for every vocabulary
+column. We compare both matrices in tiles before deleting them. An identical
+row has KL zero by definition. Otherwise the scorer normalizes both rows in
+FP64 and sums `p × (log p − log q)` with Transformers as `p`. Every log
+probability must match even if the computed KL rounds to zero. The JSON stores
+the number of identical rows and mean and maximum full KL per conversation.
+Reproducing this check requires a fresh pair and about 55 GiB of free disk.
+
 ### Check the inputs without loading model weights
 
 Point the test at the same cached snapshot. The check builds an empty model
@@ -150,14 +163,13 @@ python -m pytest -q tests/unit/test_parity_runner.py -k prompt_ids_and_pixels
 ## Independent sampling
 
 ```bash
-python tests/parity.py --temperature 1
+python tests/parity.py --temperature 1 --full-kl
 ```
 
-[All 30 independent replies per library](qwen3.8-27b/sampling.md) reached EOS.
-Transformers and nanosgl each answered **25/25** fixed questions correctly.
-All 30 pairs differed in at least one generated token. On a separate replay of
-the 5,382 generated Transformers tokens, nanosgl matched every target
-log-probability and ordered top-five prediction. [See the full metrics](qwen3.8-27b/sampling.json).
+[All 30 pairs](qwen3.8-27b/sampling.md) independently generated identical
+replies through EOS. Both libraries answered 25/25 fixed questions correctly.
+[All 3,554 generated targets](qwen3.8-27b/sampling.json) had identical
+full distributions. No continuation needed replay.
 
 The default seeds are 42, 123, 456, 789 and 1024. Use `--seeds` to provide
 a different set. The runner records five independent replies per input and
@@ -167,11 +179,11 @@ opening tag comes from the prompt. A reply without a closing tag is marked
 incomplete and excluded from the mean. A small sample can reveal a large
 difference, but cannot establish that the distributions are the same.
 
-The video accounts for the largest difference. Transformers averaged
-505.8 reasoning tokens and nanosgl averaged 907.0, including one 1,670-token
-sample. On the financial report, the means were 177.2 and 177.4.
-Across all 30 replies, Transformers generated 5,382 tokens and nanosgl
-generated 7,347, including answers and EOS.
+Previously nanosgl consumed random draws on unfinished prompt chunks and used
+a different sampling kernel. The eager Qwen path now samples only when it
+needs a token, applies top-k and top-p in the same order and draws with PyTorch
+`multinomial`. Each library starts from the same seed. Neither reads the
+other's choice during generation.
 
 The [Qwen thinking settings](https://huggingface.co/Qwen/Qwen3.8-27B) are
 `temperature=1`, `top_p=0.95`, `top_k=20`, `min_p=0`, `presence_penalty=0`
@@ -188,74 +200,38 @@ of the score comparison.
 
 ## SGLang
 
-[SGLang 1.0.0](qwen3.8-27b/sglang-greedy-comparison.json) got all five
-fixed answers right. It worded the KV explanation differently. All three
-engines reached EOS on every input. Only the France and financial report
-replies matched token for token, including reasoning. Transformers and
-nanosgl match exactly, so the table applies to either comparison with SGLang.
+[SGLang 1.0.0](qwen3.8-27b/sglang-greedy-comparison.json) got all five fixed
+greedy answers right. The comparisons below are identical against Transformers
+and nanosgl. **All three text inputs fail exact parity.**
 
-| Input | Generated tokens, Transformers and nanosgl / SGLang | Identical generated IDs | Exact target log-probabilities | Median absolute error | Max prefill error | Max decode error |
+| Input | Generated IDs, nanosgl / SGLang | Same IDs | Exact log-probs | Median error | Max prefill error | Max decode error |
 |---|---:|---|---:|---:|---:|---:|
 | France | 33 / 33 | Yes | 16/111 | 0.0067 | 0.6247 | 0.1643 |
 | KV cache | 56 / 56 | No | 6/103 | 0.0025 | 0.3935 | 0.0695 |
-| Financial report | 189 / 189 | Yes | 161/10,140 | 0.0768 | 17.8140 | 0.0496 |
+| Alice | 203 / 203 | Yes | 84/15,364 | 0.1246 | 21.1557 | 0.0813 |
 | Mallard | 76 / 68 | No | Unverified | — | — | — |
-| PIA26811 | 1,059 / 2,119 | No | Unverified | — | — | — |
+| Border collie | 103 / 103 | Yes | Unverified | — | — | — |
 | Candy | 119 / 119 | No | Unverified | — | — | — |
 
-Errors are in nats. We compare only identical text histories and targets.
-For the KV explanation, the first 44 generated tokens match. This gives
-59 prompt targets and 44 reply targets before the histories diverge.
-Across the three text inputs, 10,270 of 10,354 predictions have the same
-most likely token. Only 34 match on all five ordered IDs and their scores.
+Errors are in nats. The KV explanation shares 59 prompt targets and 44
+generated targets before diverging. Across all three text prompts, 14,878 of
+15,578 predictions have the same top token. Nine agree on all five ordered
+tokens and scores. The mean KL lower bounds of 0.001412, 0.001138 and
+0.024981 all exceed the
+[earlier short-prompt diagnostic](https://github.com/akjindal53244/nano-sglang/blob/a59d2ea/tests/parity.py#L111-L124)
+of 0.001.
 
-**All three greedy text comparisons with SGLang fail at least one historical
-dense-model bound.** The [earlier harness](https://github.com/akjindal53244/nano-sglang/blob/a59d2ea/tests/parity.py#L111-L124)
-calibrated these on short prompts. They are a diagnostic for long contexts.
-Visual inputs and independent samples have no comparable SGLang score verdict.
+For Alice, score 5,448 has the largest target error, 21.1557 nats. Both
+engines prefer `<|im_end|>` there. At score 11,405 the KL lower bound peaks at
+10.5326 nats and the top tokens differ. The France investigation below does
+not establish the cause of either discrepancy.
 
-| Absolute error or distribution metric (nats) | Earlier limit | Financial report |
-|---|---:|---:|
-| Median target error | 0.06 | 0.0768 |
-| Maximum target error | 0.75 | 17.814 |
-| Maximum decode error | 0.20 | 0.0496 |
-| Largest margin on a top-1 change | 0.50 | 4.125 |
-| Mean KL lower bound | 0.001 | 0.00363 |
-| Maximum KL lower bound | 0.05 | 4.004 |
-
-France and the KV explanation both exceed the mean KL bound. In the financial
-report, 45 shared predictions have a KL lower bound above 0.1 and nine above
-1. The largest value is at score 2,688, followed by 9,309 and 1,088. At 2,688
-the probability of `<|im_end|>` shifts from about 0.44 to 0.9986. See the
-[raw comparison](qwen3.8-27b/sglang-greedy-comparison.json).
-
-The largest **target** difference occurs inside the financial report after
-`expected inflation over the`. At zero-based score index 1,562, the target
-is token 1727 (` next`). Transformers and nanosgl give it −7.8910 nats.
-SGLang gives it −25.7050. Both rank `<|im_end|>` first at that point.
-The next score differs by 0.2694 nats. All three generate the same 189
-tokens and finish with `108000`.
-
-To check the scorer, we also called `model(**inputs)` once on the entire
-financial prompt and computed log-softmax on all the logits at once.
-Every one of the 9,951 prompt scores matched Transformers generation and
-nanosgl exactly. SGLang returned its own identical prompt scores across
-all five sampling seeds. This rules out the runner's blockwise scoring as
-the cause of this gap. Which engine operation first diverges remains open.
-
-SGLang reports zeros for visual placeholders and does not expose processed
-pixels in the generation result. For the two photos, every other prompt ID
-matches. For candy, all three produce 119 tokens and answer `Turtle`, but
-only the first 104 generated IDs match. For the video, Transformers and
-nanosgl select 71 frames and repeat the last frame to form 36 pairs.
-SGLang uses 35 pairs, giving 9,341 prompt tokens instead of 9,606.
-Each library uses its own default processing.
-
-At temperature 1, SGLang also answered 25/25 fixed questions correctly.
-[Of its 30 samples](qwen3.8-27b/sglang-sampling-comparison.json), three matched
-nanosgl token for token and none matched Transformers. These are independent
-samples. We do not compare SGLang scores on different histories. Compare the
-[individual reasoning counts](qwen3.8-27b/reasoning.md) across all three.
+SGLang's visual placeholders carry cache identifiers and its API does not
+expose processed pixels. The dog video also produced a 5,915-token prompt
+versus 8,955 in Transformers. Matching the video answer cannot verify these
+inputs. [Temperature 1](qwen3.8-27b/sglang-sampling-comparison.json) produced
+0/30 identical replies. Each engine got 25/25 fixed answers right. Sample
+score parity is unverified.
 
 ### Why the France prompt has a larger error than the reply
 
@@ -328,14 +304,16 @@ uv pip check
 Collect fresh outputs for all three libraries in one command per mode.
 
 ```bash
-python tests/parity.py --libraries transformers nanosgl sglang
-python tests/parity.py --libraries transformers nanosgl sglang --temperature 1
+python tests/parity.py --libraries transformers nanosgl sglang --full-kl
+python tests/parity.py --libraries transformers nanosgl sglang --temperature 1 --full-kl
 ```
 
 The stock Engine controls preprocessing, kernels and generation. The runner
 sets the seed once per SGLang engine, so the order of sampled inputs matters.
 The SGLang reports describe differences. The exact equality check applies
-only to the Transformers and nanosgl comparisons.
+only to the Transformers and nanosgl comparisons in `tests/parity.py`.
+The [suite runner](../../tests/README.md#run-the-parity-suite) also fails
+on comparable SGLang mismatches.
 
 ## Run the candy example
 
@@ -394,6 +372,6 @@ python tests/parity.py --reuse transformers nanosgl sglang
 python tests/parity.py --temperature 1 --reuse transformers nanosgl sglang
 ```
 
-These results cover the six single-request inputs above. They do not establish
+The saved results cover six single-request inputs. They do not establish
 batch, multi-GPU or serving-mode parity. Earlier tests are
 [archived in Git](https://github.com/akjindal53244/nano-sglang/tree/a59d2ea/docs/parity).

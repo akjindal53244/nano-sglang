@@ -169,8 +169,8 @@ shared prompt. At BF16, the 16 full layers need 64 KiB per token. The other
 
 ### Where can the numbers diverge?
 
-The next three sections explain the **reference mode** used by the parity
-runner. Normal serving packs the projections across requests, uses TP shards
+The next three sections explain the **default Qwen execution mode** used by the parity
+runner. The experimental `--attn sdpa,fi` path packs the projections across requests, uses TP shards
 at their actual widths and skips the padding described here.
 
 Compare `RotaryAttention` and `GatedDeltaNet`. In full attention, each query
@@ -246,7 +246,7 @@ the rows for projections and normalization and concatenates the results in
 the original order. During decode the split is one row per request.
 The scheduler still advances the requests together, and GDN still updates
 all active state slots in one call. This costs extra kernel launches and
-weight reads. Serving batches projections for both phases and replays CUDA
+weight reads. The experimental backend batches projections for both phases and replays CUDA
 graphs for eligible decode sizes. To see the difference in isolation, run
 `python -m pytest -q tests/unit/test_qwen_model.py -k bf16_reductions` on CUDA.
 The test moves the same request from first to last and checks every feature
@@ -423,8 +423,9 @@ previous ID arrives on CPU. Only **delivered** tokens exhaust the output budget.
 
 Chunked prefill uses a fixed token budget per batch. A seven-token prompt with
 budget three runs chunks of 3, 3, and 1, all in one `Request` that keeps its row,
-prefix lock, and KV. A chunk's sampled ID is discarded; the next input is prompt
-text. With overlap, a batch is retired one step late, when its request may already
+prefix lock and KV. Before the last chunk, the next input is prompt text.
+The engine discards the intermediate prediction. On the default Qwen path it
+uses argmax for that unused prediction so it consumes no random draw. With overlap, a batch is retired one step late, when its request may already
 be on the next chunk. So `Batch.emits_token` records, at scheduling time, which
 rows produce output; reading the request's current state would emit chunk tokens.
 Prefill has priority over decode in this scheduler; it does not implement a more
@@ -548,13 +549,12 @@ Graphs reduce decode launch overhead. Capture uses fixed input, position, KV
 location, and logit addresses. Replay copies new values into those addresses.
 A batch of three can run a graph captured for four. A dummy row and page absorb
 the extra KV writes. The KV budget includes that private page, which the
-scheduler never hands to a real request. A negative slot ID skips recurrent
-updates. Prefill and sampling remain outside the captured model forward.
+scheduler never hands to a real request. Graph padding reads and writes a spare recurrent row that no live request owns. Prefill and sampling remain outside the captured model forward.
 
 | `--attn` | Implementation in this checkout |
 |---|---|
-| `sdpa` | Eager PyTorch attention for both phases. Also used by `--reference` |
-| `sdpa,fi` | Qwen3.8 default, SDPA prefill and paged FA2 decode |
+| `sdpa` | Qwen3.8 default. Eager PyTorch attention for both phases |
+| `sdpa,fi` | Experimental Qwen3.8 SDPA prefill and paged FA2 decode |
 | `fi` | FlashInfer FA2 for the original decoders, shorthand for `sdpa,fi` on Qwen3.8 |
 | `trtllm` | FlashInfer TRTLLM context and decode entry points |
 | `fi,trtllm` | FlashInfer prefill, TRTLLM decode |
@@ -576,12 +576,12 @@ kernel changes.
 ## Add tensor parallelism, pipeline parallelism, and experts
 
 Each tensor-parallel rank owns a group of heads and a slice of the MLP.
-By default, the output projections sum partial dot products across ranks.
+With row-parallel projections the engine sums partial dot products across ranks.
 In BF16 this can lose a small value. Split `1 + 1/256 - 1` after the second
 term. The first rank rounds `1 + 1/256` to `1`. Adding the other rank's
 `-1` gives zero. Completing the dot product first gives `1/256`.
 
-In Qwen reference mode, [GatheredLinear](../python/nanosgl/model.py) gathers the input features
+By default on Qwen3.8, [GatheredLinear](../python/nanosgl/model.py) gathers the input features
 so each rank computes whole dot products for its own weight rows. A second
 gather restores the hidden state for the residual. Both gathers turn
 `[rank, token, feature]` into `[token, rank, feature]` before flattening.
@@ -695,7 +695,7 @@ Run the [parity script](../tests/parity.py) on a GPU with room for the BF16
 checkpoint. The two libraries load one at a time.
 
 ```bash
-python tests/parity.py example candy --output-dir .parity/candy-run
+python tests/parity.py example candy --output-dir .parity/candy-run --full-kl
 python tests/parity.py example candy --output-dir .parity/candy-run --reuse transformers nanosgl
 ```
 
@@ -714,6 +714,8 @@ the answers and scores. Read the comparison in this order.
    for `R − 1`, including the stop token when the reply has multiple tokens.
    At every position, compare the target log-probability and the five most
    likely token IDs and their log-probabilities before sampling.
+   `--full-kl` also checks every other vocabulary column, then discards the
+   temporary scores and keeps the row counts and KL metrics.
 3. **Did the engines return the same reply?** Check all generated IDs,
    including reasoning and EOS, then the length, stop reason and final answer.
    A matching answer can hide a different sequence of predictions. Both
@@ -722,7 +724,7 @@ the answers and scores. Read the comparison in this order.
 ### What changes when sampling?
 
 ```bash
-python tests/parity.py --temperature 1
+python tests/parity.py --temperature 1 --full-kl
 ```
 
 The runner uses five seeds and reports the mean and range of reasoning
@@ -734,6 +736,13 @@ A seed controls a library's random draws. Different samplers can choose
 different tokens even from the same probabilities. After the first different
 token, the engines are answering different histories. Comparing their next
 log-probabilities directly would mix up two effects.
+
+For Qwen3.8, [sample_with_torch](../python/nanosgl/engine.py) keeps ties at
+the top-k cutoff. It sorts scores, excludes the low-probability tail for
+top-p, then moves the mask back to vocabulary order before calling
+`torch.multinomial`. Order matters because a random draw selects a position
+in that distribution. A different order can give the same token frequencies
+over many draws while changing which token a particular seed produces.
 
 The [runner](../tests/replay/runner.py) keeps both independent replies. If
 their IDs differ, it also runs nanosgl on the generated Transformers tokens

@@ -192,9 +192,9 @@ button:hover { border-color: var(--sea); color: var(--sea) }
 0 … 45             46 … 11,889          11,890 … 11,911</pre>
   <p>For text alone the tokenizer returns a list of IDs. A visual chat also carries pixels, a patch grid and position data in a <code>MediaPrompt</code>. Both go through the same scheduler.</p>
   <div class="sources">
-    <a href="../tests/replay/inputs.py#L47-L74">Candy messages</a>
+    <a href="../tests/replay/inputs.py#L65-L94">Candy messages</a>
     <a href="../python/nanosgl/llm.py#L28-L36">LLM.chat</a>
-    <a href="../tests/replay/runner.py#L240-L270">Parity entry point</a>
+    <a href="../tests/replay/runner.py#L279-L338">Parity entry point</a>
     <a href="../python/nanosgl/media.py#L291-L338">PromptEncoder.encode</a>
     <a href="../python/nanosgl/media.py#L357-L396">_encode_media</a>
   </div>
@@ -282,7 +282,7 @@ button:hover { border-color: var(--sea); color: var(--sea) }
     <a href="../python/nanosgl/scheduler.py#L179-L210">Scheduler.step</a>
     <a href="../python/nanosgl/scheduler.py#L220-L263">_build_prefill_batch</a>
     <a href="../python/nanosgl/scheduler.py#L292-L298">Scheduler._prepare_batch</a>
-    <a href="../python/nanosgl/engine.py#L662-L698">Engine.forward_batch</a>
+    <a href="../python/nanosgl/engine.py#L707-L743">Engine.forward_batch</a>
   </div>
 </section>
 
@@ -307,11 +307,6 @@ hidden = after_attention + update</pre>
   <p>This is the math. In <code>DecoderLayer.forward</code>, the MLP result and running sum leave as separate tensors. The next layer’s <code>add_and_normalize</code> performs the last addition. After layer 63, the final norm handles it.</p>
   <p>Root mean square normalization (RMSNorm) controls the size of a vector before a branch reads it. Qwen stores an offset from unit scale. The residual sum rounds to the 16-bit weight format (BF16) first. The norm computes the mean square and <code>1 + weight</code> in 32-bit floating point (FP32).</p>
   <pre>RMSNorm(x) = x × (1 + weight) / √(mean(x²) + 0.000001)</pre>
-  <details>
-    <summary>How does this work for a video?</summary>
-    <p>The <a href="parity/inputs/media/border_collie_running.mp4">border collie clip</a> lasts about ten seconds. The processor samples 20 of its 300 frames. Each pair yields an 80 × 44 patch grid. After the spatial merge, the ten grids contribute <strong>10 × 40 × 22 = 8,800</strong> visual tokens. Text timestamps between groups help the decoder place the action in time.</p>
-    <p>For an odd sample count, <a href="../python/nanosgl/media.py#L193-L254">_decode_video</a> and the processor use a repeated last frame to complete the pair. Both copies represent the same instant.</p>
-  </details>
   <div class="sources">
     <a href="../python/nanosgl/model.py#L568-L630">Assign cache indices</a>
     <a href="../python/nanosgl/model.py#L669-L720">DecoderForCausalLM.forward</a>
@@ -369,7 +364,7 @@ v_proj(x)  [T,  1,024] → value   [T,  4, 256]</pre>
   <pre>            keys    A  B  C  D  E
 query for D         ✓  ✓  ✓  ✓  ·
 query for E         ✓  ✓  ✓  ✓  ✓</pre>
-  <p>Prefill gathers scattered KV slots in sequence order for SDPA. For a prefix plus chunk of S tokens, the gathered keys and values each have shape <code>[1, 4, S, 256]</code>. Serving decode reads the pages directly with FlashInfer.</p>
+  <p>Prefill gathers scattered KV slots in sequence order for SDPA. For a prefix plus chunk of S tokens, the gathered keys and values each have shape <code>[1, 4, S, 256]</code>. By default, decode gathers the prefix too. The experimental <code>sdpa,fi</code> path reads pages directly with FlashInfer.</p>
   <p>Use the last two rows of the causal triangle. D can see itself and the prefix. One-token decode can see every available key. Finally, multiply the attention result by <code>sigmoid(gate)</code> and project 24 × 256 features back to 5,120.</p>
   <div class="sources">
     <a href="../python/nanosgl/model.py#L478-L524">RotaryAttention.forward</a>
@@ -425,17 +420,17 @@ query for E         ✓  ✓  ✓  ✓  ✓</pre>
   <p><code>prepare_batch</code> maps positions to physical KV slots. A request’s <code>table_row</code> selects its convolution and recurrent memories. A fresh prompt ignores previous contents. CUDA graph padding has a spare row, so the default 32 requests plus one spare use about <strong>4.73 GiB</strong>.</p>
   <p>The engine allocates recurrent state first. It measures prefill scratch space, estimates vision memory from a small encoder run and reserves room for retained visual features before sizing the KV pool.</p>
   <div class="sources">
-    <a href="../python/nanosgl/engine.py#L125-L180">prepare_batch</a>
-    <a href="../python/nanosgl/engine.py#L385-L407">State allocation</a>
-    <a href="../python/nanosgl/engine.py#L507-L558">Vision memory</a>
-    <a href="../python/nanosgl/engine.py#L572-L649">KV sizing</a>
+    <a href="../python/nanosgl/engine.py#L164-L220">prepare_batch</a>
+    <a href="../python/nanosgl/engine.py#L429-L452">State allocation</a>
+    <a href="../python/nanosgl/engine.py#L552-L603">Vision memory</a>
+    <a href="../python/nanosgl/engine.py#L617-L694">KV sizing</a>
   </div>
   <p>This explains the private cache policy. If a second request shares a prefix, its KV pages alone cannot restore the recurrent matrices and convolution inputs at that boundary. nanosgl recomputes the prefix for this model.</p>
   <div class="sources">
     <a href="../python/nanosgl/kvcache.py#L61-L106">PagedKVCache</a>
     <a href="../python/nanosgl/gdn.py#L41-L65">RecurrentStatePool</a>
-    <a href="../python/nanosgl/engine.py#L125-L179">Prepare table rows</a>
-    <a href="../python/nanosgl/config.py#L263-L315">Model defaults</a>
+    <a href="../python/nanosgl/engine.py#L164-L220">Prepare table rows</a>
+    <a href="../python/nanosgl/config.py#L263-L331">Model defaults</a>
   </div>
 </section>
 
@@ -445,7 +440,7 @@ query for E         ✓  ✓  ✓  ✓  ✓</pre>
   <p>For greedy generation the engine masks unsupported text IDs, then chooses the highest remaining score. At this instant the first reply token has been sampled. It has <strong>no key, value or recurrent update yet</strong>.</p>
   <details>
     <summary>Which tokens can the sampler choose?</summary>
-    <p>The mask excludes rows missing from the tokenizer and the five vision control IDs, 248053–248057. Nano-SGLang defaults to temperature zero. The checkpoint’s thinking recipe uses temperature 1, top-k 20 and top-p 0.95. Either <code>&lt;|im_end|&gt;</code> (248046) or <code>&lt;|endoftext|&gt;</code> (248044) stops generation.</p>
+    <p>The mask excludes rows missing from the tokenizer and the five vision control IDs, 248053–248057. Nano-SGLang defaults to temperature zero. The checkpoint’s thinking recipe uses temperature 1, top-k 20 and top-p 0.95. For this recipe, the default path keeps ties at the top-k cutoff, removes low-probability tokens in ascending order and draws with <code>torch.multinomial</code>. An unfinished prompt consumes no draw. Either <code>&lt;|im_end|&gt;</code> (248046) or <code>&lt;|endoftext|&gt;</code> (248044) stops generation.</p>
   </details>
   <h3>Feed that token back</h3>
   <p>Decode runs the same 64 layers on one new row. Its logical position is 11,912. The last image row ended at rotary coordinates <code>[46, 139, 171]</code>, and the 22 trailing tokens used positions 172 through 193. The next rotary position is therefore <strong>194</strong>.</p>
@@ -464,8 +459,8 @@ rotary position  = cached_len + rope_delta   = 194
   <p>The recorded reply has 119 tokens including reasoning and the end-of-sequence token (EOS). The final prefill predicts one. The next 118 predictions come from decode. The offline API omits the stopping token from the returned text.</p>
   <div class="sources">
     <a href="../python/nanosgl/model.py#L669-L720">DecoderForCausalLM.forward</a>
-    <a href="../python/nanosgl/engine.py#L125-L179">Decode positions</a>
-    <a href="../python/nanosgl/engine.py#L96-L122">sample</a>
+    <a href="../python/nanosgl/engine.py#L164-L220">Decode positions</a>
+    <a href="../python/nanosgl/engine.py#L108-L161">sample</a>
     <a href="../python/nanosgl/core.py#L105-L112">advance_after_forward</a>
     <a href="../python/nanosgl/scheduler.py#L300-L322">_finish_batch</a>
     <a href="../python/nanosgl/llm.py#L38-L89">Collect tokens</a>
@@ -474,7 +469,7 @@ rotary position  = cached_len + rope_delta   = 194
 
 <section id="parallel">
   <h2>What does one GPU own?</h2>
-  <p>Tensor parallelism (TP) divides the width of a layer across ranks. Pick a rank count to see the local shapes for ordinary serving. Each rank still processes the same tokens.</p>
+  <p>Tensor parallelism (TP) divides the width of a layer across ranks. Pick a rank count to see the local shapes for the batched <code>sdpa,fi</code> path. Each rank still processes the same tokens.</p>
   <figure>
     <strong>TP ranks</strong>
     <div id="ranks" role="group" aria-label="Tensor parallel ranks">
@@ -495,7 +490,7 @@ rotary position  = cached_len + rope_delta   = 194
   </figure>
   <p>GDN splits the Q, K and V spans separately so each key stays with its three value heads. Column-parallel projections compute a slice of the output features. Row-parallel projections like <code>down_proj</code> sum each rank’s partial result to restore the 5,120-wide residual stream.</p>
   <p>Embedding and vocabulary weights split by token ID. Ranks sum the lookup outputs and gather vocabulary logits. Each rank on the first stage holds a copy of the vision tower.</p>
-  <p><strong>Pipeline parallelism</strong> divides depth. Each stage owns a range of consecutive decoder layers and numbers its local KV and GDN caches from zero. Only the last stage produces logits. The table above assumes a single stage and shows calculated sizes.</p>
+  <p><strong>Pipeline parallelism</strong> divides depth. Each stage owns a range of consecutive decoder layers and numbers its local KV and GDN caches from zero. Only the last stage produces logits. The table assumes one stage and shows calculated sizes. In the default BF16 path each rank still owns these weight and cache slices, but selected projections and reductions run at full width to preserve their rounding.</p>
   <div class="sources">
     <a href="../python/nanosgl/distributed.py#L70">get_stage_layers</a>
     <a href="../python/nanosgl/model.py#L287-L338">Parallel projections and embedding</a>
@@ -511,8 +506,8 @@ rotary position  = cached_len + rope_delta   = 194
   <p>In this single-request BF16 reference run with eager SDPA, nanosgl and Transformers 5.19.0 matched on every target log probability and ordered top five. SGLang returned the same answer. Its visual prompt scores remain unverified.</p>
   <details>
     <summary>Why does reference mode pad the last chunk?</summary>
-    <p>Serving computes 1,672 real rows on this last chunk. In the reference run the shape matters for another reason. Changing the number of rows can change how the GPU sums products in BF16. To keep the same rounding, <a href="../python/nanosgl/model.py#L669-L720">the decoder pads projections</a> to 2,048 rows on the last chunk. Two small <a href="../python/nanosgl/gdn.py#L114-L152">gate projections</a> even use the full prompt length. Only 1,672 new rows update either cache.</p>
-    <p><code>--reference</code> also runs projections per request, uses eager SDPA throughout and restores selected full-width operations under tensor parallelism. This costs extra memory traffic. Ordinary serving batches the projections, computes local shards and uses paged FlashInfer decode.</p>
+    <p>The batched path computes 1,672 real rows on this last chunk. The default path also accounts for how the shape affects rounding. Changing the number of rows can change how the GPU sums products in BF16. To keep the same rounding, <a href="../python/nanosgl/model.py#L669-L720">the decoder pads projections</a> to 2,048 rows on the last chunk. Two small <a href="../python/nanosgl/gdn.py#L114-L152">gate projections</a> even use the full prompt length. Only 1,672 new rows update either cache.</p>
+    <p>The default <code>--reference</code> mode runs projections per request, uses eager SDPA throughout and restores selected full-width operations under tensor parallelism. This costs extra memory traffic. Opting into <code>--attn sdpa,fi</code> batches the projections, computes local shards and uses paged FlashInfer decode. This changes measured log probabilities and some replies.</p>
   </details>
   <h3>Three places to start reading</h3>
   <ol>
@@ -532,18 +527,18 @@ python -m pytest -q tests/unit/test_traffic.py
 # Real checkpoint, greedy generation
 python tests/parity.py example candy --output-dir .parity/candy-run</pre>
   <p>See the <a href="qwen3.8-27b-todo.md">Qwen checklist</a> for open experiments.</p>
-  <p>Source links point to the <a href="../python/nanosgl/README.md">nanosgl snapshot at f00c93b</a> so line numbers stay meaningful. The walkthrough and parity report work offline in a local checkout.</p>
+  <p>Source links point to the <a href="../python/nanosgl/README.md">nanosgl snapshot at 378e0e2</a> so line numbers stay meaningful. The walkthrough and parity report work offline in a local checkout.</p>
   <div class="sources">
     <a href="../docs/learning-guide.md#follow-five-tokens-through-qwen38">Five-token example</a>
     <a href="../docs/parity/inputs/README.md#sources">Photo credit</a>
-    <a href="../tests/replay/runner.py#L25-L81">Reference scoring</a>
+    <a href="../tests/replay/runner.py#L31-L94">Reference scoring</a>
     <a href="../docs/parity/README.md">Parity methodology</a>
   </div>
 </section>
 </article>
 </main>
 <script>
-const source = "https://github.com/akjindal53244/nano-sglang/blob/f00c93be5681f6b0aa1c49c8191d65ab20dd65ce/";
+const source = "https://github.com/akjindal53244/nano-sglang/blob/378e0e2b1f7d852e04ed5c1a684e3d28b4c8830b/";
 for (const link of document.querySelectorAll('a[href^="../"]')) {
   const path = link.getAttribute("href").slice(3);
   link.title = path;

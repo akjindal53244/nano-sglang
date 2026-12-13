@@ -21,11 +21,12 @@ in the source. The older decoders also illustrate radix reuse and routed experts
 [Source map](python/nanosgl/README.md) · [Walk through a request](docs/learning-guide.md)
 · [Test commands](tests/README.md) · [Benchmark commands](benchmark/README.md)
 
-**Qwen3.8 has two execution modes.** Serving batches the projections and uses
-paged FlashInfer decode with CUDA graphs. The saved parity measurements cover
-`--reference`, which uses eager SDPA and runs projections per request to match
-Transformers rounding. Serving results can differ. The new default still needs
-a 27B GPU comparison. Qwen3.8 uses private recurrent state and disables radix reuse.
+**Qwen3.8 prioritizes reproducibility.** Its default BF16 path uses eager PyTorch
+attention and runs projections one request at a time, even when the scheduler
+batches requests. This costs throughput. The experimental `--attn sdpa,fi` path
+batches projections and uses paged FlashInfer decode with CUDA graphs. It changes
+scores and some greedy replies. Both use private recurrent state and disable
+radix prefix reuse.
 
 ## Inside Qwen3.8-27B
 
@@ -127,7 +128,10 @@ from nanosgl.llm import LLM
 parts = [
     {"type": "image", "image": "docs/parity/inputs/media/mallard.jpg"},
     {"type": "video", "video": "docs/parity/inputs/media/border_collie_running.mp4"},
-    {"type": "text", "text": "What color is the duck's bill? Does the dog run toward or away from the camera?"},
+    {
+        "type": "text",
+        "text": "What color is the duck's bill? Does the dog run toward or away from the camera?",
+    },
 ]
 chat = [{"role": "user", "content": parts}]
 with LLM("Qwen/Qwen3.8-27B") as llm:
@@ -156,13 +160,11 @@ and [the parity measurements](docs/parity/README.md).
 
 Qwen3.8 defaults to 32 request rows, a 2,048-token prefill budget and the naive
 cache. The shell uses one row. Prefix reuse would need a matching snapshot of
-every recurrent layer. SDPA prefill gathers the KV prefix for each resumed
-chunk. FlashInfer reads paged KV directly during decode. A long prefill takes
-priority over running decodes and can pause their streams.
-
-Use `--reference` or `LLM(..., reference=True)` for the slow comparison path.
-It also reproduces full-width matrix shapes on each tensor-parallel rank.
-`--attn sdpa` alone selects eager attention and keeps batched projections.
+every recurrent layer. Eager SDPA gathers the prefix on a resumed prompt and
+on every decode step. Long prefills can pause active decodes. The default
+`--reference` mode also reproduces full-width matrix shapes on each TP rank.
+Selecting `--attn sdpa,fi` or requesting a positive CUDA graph size opts into
+batched execution and paged decode. In Python, use `LLM(path, attention_backend="sdpa,fi")`.
 
 **Qwen3.8 chat defaults to thinking enabled with medium effort in nanosgl.**
 The [published template](https://huggingface.co/Qwen/Qwen3.8-27B#instruct-or-non-thinking-mode)
@@ -182,7 +184,7 @@ uses the entire budget before the answer.
 ## Qwen3.8-27B parity
 
 **Inspect saved results without a GPU.** Open [report.html](docs/parity/report.html)
-from a local checkout. To share one file with 72 generations, 20 replays
+from a local checkout. To share one file with 108 generations
 and the media embedded, run the following from the repo root with Python 3.11+
 and open `.parity/published/report.html`.
 
@@ -190,39 +192,44 @@ and open `.parity/published/report.html`.
 python tests/build_parity_report.py --from-published --output-dir .parity/published
 ```
 
-The [six inputs](docs/parity/inputs/) cover two short text prompts, a financial
-report, two photos and a video. Three include a system message. Each runs alone
-with the same BF16 checkpoint, thinking enabled and `xhigh` effort.
-These are **single-request reference-mode results** from the earlier eager
-implementation. The new serving path has no entry in this table.
+The [six inputs](docs/parity/inputs/) cover two short prompts, five chapters of
+*Alice’s Adventures in Wonderland*, two photos and a video of a border collie.
+Three have system messages. All use `xhigh` thinking and the same BF16 checkpoint.
 
-| BF16 comparison | Target log-probabilities | Exact top-five predictions | Generated token IDs | Fixed answers correct |
-|---|---|---|---|---|
-| [nanosgl vs Transformers 5.19.0, greedy](docs/parity/qwen3.8-27b/greedy.md) | 33,991/33,991 exact | 33,991/33,991 | 6/6 replies identical | 5/5 each |
-| [nanosgl vs Transformers 5.19.0, temperature 1](docs/parity/qwen3.8-27b/sampling.md) | 5,382/5,382 exact on replay | 5,382/5,382 on replay | 0/30 replies identical | 25/25 each |
-| [nanosgl vs SGLang 1.0.0, greedy](docs/parity/README.md#sglang) | 183/10,354 exact on shared text targets | 34/10,354 | 2/6 replies identical | 5/5 each |
-| [nanosgl vs SGLang 1.0.0, temperature 1](docs/parity/qwen3.8-27b/sglang-sampling-comparison.json) | No replay | No replay | 3/30 replies identical | 25/25 each |
+**The default nanosgl path matched Transformers 5.19.0 on all 36 runs.**
+Both generated their own replies on one RTX PRO 6000 Blackwell using PyTorch
+2.14.1 and CUDA 13.2. All reasoning and answer tokens, lengths and EOS stops
+matched. Every one of the 248,320 log probabilities at every scored position
+was identical. Mean and maximum full-vocabulary KL divergence were zero.
 
-The 33,991 greedy targets include **10,631 prompt text and control tokens,
-21,828 visual placeholders and 1,532 generated IDs** including reasoning and EOS.
-Placeholder scores probe hidden states. They do not measure language quality.
-Transformers and nanosgl share the template, processor, M-RoPE position builder,
-vision tower, FLA kernels, SDPA in reference mode and prompt scorer. The
-comparison checks nanosgl’s decoder and state handling within that shared stack.
+| Comparison with nanosgl | Exact target log probabilities | Exact ordered top five | Identical replies including reasoning | Correct fixed answers |
+|---|---:|---:|---:|---:|
+| [Transformers, greedy](docs/parity/qwen3.8-27b/greedy.md) | 37,608/37,608 | 37,608/37,608 | 6/6 | 5/5 each |
+| [Transformers, temperature 1](docs/parity/qwen3.8-27b/sampling.md) | 3,554/3,554 | 3,554/3,554 | 30/30 | 25/25 each |
+| [SGLang 1.0.0, greedy](docs/parity/README.md#sglang) | 106/15,578 on shared text histories | 9/15,578 | 3/6 | 5/5 each |
+| [SGLang, temperature 1](docs/parity/qwen3.8-27b/sglang-sampling-comparison.json) | Unverified | Unverified | 0/30 | 25/25 each |
 
-All 1,532 generated IDs matched. At temperature 1, all three engines sampled independently across
-five seeds. They got all fixed answers right and used [different reasoning
-lengths](docs/parity/qwen3.8-27b/reasoning.md), particularly on the video.
-The KV explanation has no single correct wording. The sampled score comparison
-uses a separate nanosgl pass over the Transformers tokens. It tests the forward
-pass on sampled histories and cannot establish sampler equivalence.
+The greedy comparison covers 15,606 prompt text and control targets, 21,412
+visual placeholders and 590 generated tokens. Placeholders test hidden states.
+The five sampled runs per input score generated tokens only. [Reasoning
+lengths](docs/parity/qwen3.8-27b/reasoning.md) include the individual draws.
 
-SGLang uses its own kernels and media processing. Its visual log-probabilities
-are unverified. The largest text score difference was 17.814 nats inside
-the financial report, even though all three engines generated the same
-reply on that input. All three text comparisons with SGLang exceed at least
-one [historical dense score limit](docs/parity/README.md#sglang). The
-largest KL lower bound was 4.004 nats at a different prompt position.
+Transformers and nanosgl share the template, processor, vision encoder,
+M-RoPE position builder, FLA kernels, PyTorch SDPA, multinomial sampling and
+score calculation. This tests nanosgl's decoder, scheduling and state handling
+on single requests. **SGLang score parity fails on all three text inputs.**
+SGLang media and sampled scores are unverified. See the [method and limitations](docs/parity/README.md).
+
+### Run the complete Transformers check
+
+```bash
+python tests/run_parity.py --models Qwen/Qwen3.8-27B --libraries transformers nanosgl --full-kl
+```
+
+Open the printed `.parity/runs/<UTC timestamp>/report.html` as the suite runs.
+The same directory holds `results.json`, the logs and each engine's traces.
+Allow 55 GiB for temporary scores. The runner exits nonzero on a mismatch.
+[Choose models, examples, libraries, temperatures or seeds](tests/README.md#run-the-parity-suite).
 
 ### Run one input
 
@@ -233,6 +240,8 @@ answer is `Turtle`. These commands run greedy generation and one sampled draw.
 
 ```bash
 python tests/parity.py example list
+python tests/parity.py example alice --output-dir .parity/alice-run
+python tests/parity.py example border-collie --output-dir .parity/dog-run
 python tests/parity.py example candy --libraries transformers nanosgl sglang --output-dir .parity/candy-run
 python tests/parity.py example candy --libraries transformers nanosgl sglang --output-dir .parity/candy-run --temperature 1 --seeds 42
 ```
@@ -244,13 +253,20 @@ run `python tests/parity.py example candy --output-dir .parity/candy-run`.
 ### Reproduce the full table and HTML report
 
 Install the `sglang` extra and FFmpeg shared libraries for the video.
-Run both modes on all six inputs. The second command uses five seeds.
-The last command recomputes comparisons from the traces and builds
-`.parity/qwen38/report.html` using the cached tokenizer.
+This command runs both temperatures and writes a timestamped summary
+plus a detailed token explorer under `Qwen3.8-27B/report.html`. It exits
+nonzero for the SGLang text mismatches recorded above.
 
 ```bash
-python tests/parity.py --libraries transformers nanosgl sglang
-python tests/parity.py --libraries transformers nanosgl sglang --temperature 1
+python tests/run_parity.py --models Qwen/Qwen3.8-27B --full-kl
+```
+
+To run the stages separately and write to `.parity/qwen38`, use the following.
+Run all inputs in order because SGLang seeds its engine once per sampling run.
+
+```bash
+python tests/parity.py --libraries transformers nanosgl sglang --full-kl
+python tests/parity.py --libraries transformers nanosgl sglang --temperature 1 --full-kl
 python tests/build_parity_report.py
 ```
 
@@ -261,13 +277,13 @@ Add `--temperature 1` for the saved samples. See [test commands](tests/README.md
 for resuming partial runs and [how to interpret parity](docs/parity/README.md)
 for score definitions and known differences.
 
-### Check normal Qwen serving
+### Check experimental paged decode
 
-Run the same six inputs with the serving defaults. The runner writes
-`.parity/qwen38-serving/greedy.md` and JSON separately from reference mode.
-It reports exact scores and the older dense score bounds side by side.
-Greedy generation still has to match through EOS. Each input runs alone.
-Use the smoke tests below for concurrent requests.
+`--serving` tests batched projections and FlashInfer decode on the same six
+inputs. It writes separate reports in `.parity/qwen38-serving` and uses the
+same exact verdict. The [greedy comparison](docs/parity/qwen3.8-27b/serving-greedy.json) **fails**. All five
+fixed answers agreed but only three of six replies matched token for token.
+Each request runs alone. Use the smoke test for concurrent requests.
 
 ```bash
 python tests/parity.py --serving
@@ -276,8 +292,16 @@ python tests/parity.py --serving --temperature 1
 
 ### Older decoders
 
-Qwen2/2.5, Qwen3, Qwen3-MoE, Llama and Mistral remain implemented. Their
-**numerical parity is unverified after this rewrite**. The
+The suite also supports Qwen3-0.6B for text. Two greedy spot checks on France
+and the KV explanation **failed exact parity** against Transformers. nanosgl and Transformers
+both answered `Paris`, though the generated reasoning differed. Reproduce with
+
+```bash
+python tests/run_parity.py --models Qwen/Qwen3-0.6B --examples france kv-cache --temperatures 0
+```
+
+Qwen2/2.5, other Qwen3 checkpoints, Qwen3-MoE, Llama and Mistral remain
+implemented. Their numerical parity is unverified after this rewrite. The
 [old SGLang runs, tiny checkpoints and deliberate faults](https://github.com/akjindal53244/nano-sglang/tree/a59d2ea/docs/parity)
 describe the engine at `a59d2ea`. The following checks exercise loaders and
 compare two runs of Qwen3-0.6B within this checkout.
@@ -415,7 +439,7 @@ The GPU smoke test in reference mode also checks each prompt alone and batched.
 export NANOSGL_QWEN_PATH="$HOME/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots/37561816e66b5b9153b1b64c10968c18c1e6f4a0"
 python -m pytest -q -rs
 python tests/smoke.py --model Qwen/Qwen3.8-27B
-python tests/smoke.py --model Qwen/Qwen3.8-27B --reference
+python tests/smoke.py --model Qwen/Qwen3.8-27B --attn sdpa,fi
 ```
 
 See [tests/README.md](tests/README.md) for CPU-only checks, comparing CUDA
@@ -434,8 +458,7 @@ See the [architecture table](docs/learning-guide.md#start-with-the-transformer).
 conditional architecture. Active short sliding windows, quantization and
 speculative decoding remain unsupported.
 
-`--tp N` splits each layer across N ranks; `--pp N` splits the decoder into N stages
-of layers. They are alternatives, not a grid. With fewer GPUs than ranks, ranks
+`--tp N` distributes the weights of each layer across N ranks. `--pp N` splits the decoder into N stages. They are alternatives, not a grid. With fewer GPUs than ranks, ranks
 share a GPU and NCCL runs over loopback TCP: slow, but the real code path, so both
 can be studied on one GPU. A CPU test checks two Gloo ranks against
 Transformers. Multi-GPU behavior remains unverified.
@@ -446,4 +469,4 @@ The setup above includes the OpenAI client and Parquet reader. See
 See [follow-up work](TODO.md) for open parity questions, multi-GPU testing
 and teaching ideas.
 
-Nano-SGLang code uses the [MIT license](LICENSE). The [parity media](docs/parity/inputs/README.md#sources) have separate terms, including a noncommercial license for Candy.
+[Input sources](docs/parity/inputs/README.md#sources) · [License](LICENSE)

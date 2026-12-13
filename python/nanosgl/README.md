@@ -43,13 +43,13 @@ belong to the [parity runner](../../tests/replay/README.md).
 | Load weights | Hugging Face Hub, Transformers config and safetensors | [model.py](model.py) maps parameter names, checks shapes and splits weights across ranks. |
 | Encode a chat | Transformers tokenizer, chat template, processor and `get_rope_index`. Pillow and PyAV decode media. | [media.py](media.py) selects attachments, preserves frame timestamps and validates the expanded prompt. |
 | Encode images and video | Transformers builds and runs the Qwen vision encoder and patch merger. | [model.py](model.py) inserts the merged features at the right placeholder rows across chunks. |
-| Full attention | PyTorch SDPA prefill and FlashInfer FA2 decode | [model.py](model.py) computes projections, norms, rotary embeddings and gates. [attention.py](attention.py) selects the KV rows and causal mask. |
+| Full attention | PyTorch SDPA for prefill and decode by default, with optional FlashInfer FA2 decode | [model.py](model.py) computes projections, norms, rotary embeddings and gates. [attention.py](attention.py) selects the KV rows and causal mask. |
 | Gated DeltaNet | PyTorch depthwise convolution and Flash Linear Attention’s BF16 chunk and recurrent kernels | [gdn.py](gdn.py) computes decay and gates, owns state slots and shows the recurrence as a PyTorch loop for CPU and FP32. |
-| Generate tokens | PyTorch argmax for greedy batches and FlashInfer for stochastic sampling | [engine.py](engine.py) applies token exclusions and sampling settings. [scheduler.py](scheduler.py) manages batches, cache ownership and stopping. |
+| Generate tokens | PyTorch argmax for greedy batches, PyTorch multinomial for Qwen reference sampling and FlashInfer for batched sampling | [engine.py](engine.py) applies token exclusions and sampling settings. [scheduler.py](scheduler.py) manages batches, cache ownership and stopping. |
 
 The [KV write](kvcache.py) uses Triton. GDN gathers and scatters state with
 PyTorch indexing. The [published parity runs](../../docs/parity/README.md)
-use the eager reference path. The serving path batches GEMMs, uses sharded
+use the default eager Qwen path. The experimental `--attn sdpa,fi` path batches GEMMs, uses sharded
 compute and can replay CUDA graphs.
 
 ## Check a decoder change

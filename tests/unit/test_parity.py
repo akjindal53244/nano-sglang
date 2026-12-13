@@ -5,11 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from nanosgl import engine
+from nanosgl import engine, model
+from nanosgl.core import Batch, Request
 from nanosgl.media import MediaPrompt
 
 from tests import smoke
 from tests.replay import runner, scores
+from tests.replay.inputs import prepare_generation_request
 
 TOKEN_IDS = [1, 2, 3, 4, 5]
 LOGPROBS = [-1, -2, -3, -4, -5]
@@ -152,34 +154,28 @@ def test_nanosgl_scores_each_prediction_once(chunks, visual, mode, monkeypatch):
         logits[-1, 7] = 9  # The forced token must still be 5.
     sampling = engine.BatchSamplingArgs(None, excluded=torch.arange(8) == 0)
 
-    from nanosgl import model as decoder_module
+    decoder = SimpleNamespace(norm=torch.nn.Identity(), lm_head=torch.nn.Identity())
+    monkeypatch.setattr(model, "add_and_normalize", lambda norm, x: (norm(x), x))
 
-    monkeypatch.setattr(decoder_module, "add_and_normalize", lambda norm, x: (norm(x), x))
+    def forward_batch(batch):
+        # Graph decode replays logits without calling the Python model hook.
+        chunk = batch.requests[0]
+        rows = logits[chunk.cached_len : chunk.scheduled_len]
+        if batch.is_prefill:
+            rows, _ = model.add_and_normalize(decoder.norm, rows)
+        return engine.sample(rows[-1:], sampling).item()
 
-    class Decoder(torch.nn.Module):
-        def forward(self, batch):
-            return decoder_module.add_and_normalize(self.norm, batch.token_logits)[0]
-
-    decoder = Decoder()
-    decoder.norm = torch.nn.Identity()
-    decoder.lm_head = torch.nn.Identity()
-
-    def generate(_, params):
+    def generate(prompts, params):
+        assert list(prompts) == [prompt]
         emitted = []
+        chunk = Request(0, prompt_ids, params)
         start = 0
         for width in chunks + [1] * (len(targets) - 1):
-            end = start + width
-            request = SimpleNamespace(input_ids=prompt_ids, cached_len=start, scheduled_len=end)
-            batch = SimpleNamespace(
-                is_prefill=start < len(prompt),
-                requests=[request],
-                token_logits=logits[start:end],
-                emits_token=[end >= len(prompt)],
-            )
-            # Graph decode replays logits without calling the Python model hook.
-            rows = decoder(batch) if batch.is_prefill else batch.token_logits
-            token = engine.sample(rows[-1:], sampling).item()
-            start = end
+            chunk.cached_len, chunk.scheduled_len = start, start + width
+            batch = Batch([chunk], "prefill" if start < len(prompt_ids) else "decode")
+            batch.emits_token = [not chunk.is_intermediate_prefill]
+            token = scheduler.engine.forward_batch(batch)
+            start += width
             if not batch.emits_token[0]:
                 continue
             if not params.ignore_eos and token == 1:
@@ -189,13 +185,14 @@ def test_nanosgl_scores_each_prediction_once(chunks, visual, mode, monkeypatch):
             emitted.append(token)
         return [{"token_ids": emitted}]
 
-    model = decoder
-    scheduler = SimpleNamespace(engine=SimpleNamespace(model=model))
+    scheduler = SimpleNamespace(
+        engine=SimpleNamespace(model=decoder, forward_batch=forward_batch), eos_token_ids={1}
+    )
     tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda _: 248069)
     llm = SimpleNamespace(generate=generate, scheduler=scheduler, tokenizer=tokenizer)
-    request = {"seed": None, "sampling": {"temperature": 0}, "max_new_tokens": 3}
-    result = runner.generate_with_nanosgl(
-        llm, prompt, request, replay_ids=targets if mode == "replay" else None
+    request = prepare_generation_request("france", 3, None)
+    (result,) = runner.generate_with_nanosgl(
+        llm, [request], [prompt], [None], replay_ids=targets if mode == "replay" else None
     )
     assert result["generated_ids"] == targets
     if mode == "replay":

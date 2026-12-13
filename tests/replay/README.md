@@ -1,7 +1,8 @@
 # Follow one parity score
 
-Use [tests/parity.py](../parity.py) from the repository root in the
-[shared environment](../../README.md#run-it). Try the short France conversation.
+Use [tests/run_parity.py](../run_parity.py) for a [live suite or native batch](../README.md#run-the-parity-suite).
+To inspect an individual trace, run the short France conversation from
+the repository root in the [shared environment](../../README.md#run-it).
 
 ```bash
 python tests/parity.py example france --output-dir .parity/prompt-check
@@ -34,10 +35,16 @@ top-five comparison provides only a lower bound.
 New traces record runtime versions, the GPU, CUDA and the repository revision. A `-dirty` suffix flags uncommitted changes to tracked files.
 The SGLang trace also includes selected resolved server settings.
 
-At either temperature each library generates freely. If the replies differ, nanosgl
-then scores the Transformers tokens on a separate pass. Those scores live in
-`replay`. Sampled score index zero predicts the first generated token.
-`reasoning.md` counts only the independent replies.
+At either temperature each library generates freely. For individual requests,
+if replies differ, nanosgl scores the Transformers tokens on a separate pass.
+Those scores live in `replay`. Sampled score index zero predicts the first
+generated token. `reasoning.md` counts only the independent replies.
+
+Native batches share both generation functions in [runner.py](runner.py).
+For a mixed-length batch, ignore left padding when scoring the prompt and
+stop each row at its own EOS. [batch_parity.py](../batch_parity.py) compares
+distributions through the first differing choice. It never forces the rest
+of a batched reply.
 
 ## Investigate a prompt difference
 
@@ -52,5 +59,5 @@ python -m tests.replay.diagnose_prompt --output-dir .parity/prompt-check
 ```
 
 See [the France experiment](../../docs/parity/README.md#why-the-france-prompt-has-a-larger-error-than-the-reply)
-for the measured effect. Run `python -m pytest -q tests/unit/test_parity.py tests/unit/test_parity_runner.py`
+for the measured effect. Run `python -m pytest -q tests/unit/test_parity.py tests/unit/test_parity_runner.py tests/unit/test_batch_parity.py`
 after editing the runner or scoring code.

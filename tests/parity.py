@@ -14,6 +14,7 @@ import argparse
 import json
 import sys
 from itertools import product
+from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -144,29 +145,29 @@ def prepare_runs(args):
     return runs, saved_results
 
 
+def run_transformers_isolated(batches, score_dir):
+    # Even a small cuBLAS workspace can keep the entire 51 GiB weight allocation
+    # reserved. Exiting the process releases both before loading the next engine.
+    worker = get_context("spawn").Process(target=run_transformers, args=(batches, score_dir))
+    worker.start()
+    worker.join()
+    if worker.exitcode:
+        raise RuntimeError(f"Transformers exited with code {worker.exitcode}")
+
+
 def run_models(args, score_dir=None):
     """Load one model at a time. Every library saves its own free reply."""
     runs, saved_results = prepare_runs(args)
     if "transformers" in args.libraries:
-        transformers_runs = [
-            (request, output_paths["transformers"])
+        batches = [
+            [(request, output_paths["transformers"])]
             for request, output_paths in runs
             if output_paths["transformers"] not in saved_results
         ]
-        if transformers_runs and len(args.libraries) > 1:
-            # An 8 MiB cuBLAS workspace can keep the entire 51 GiB weight allocation
-            # reserved after generation. Exiting the process frees both before the next model.
-            from multiprocessing import get_context
-
-            worker = get_context("spawn").Process(
-                target=run_transformers, args=(transformers_runs, score_dir)
-            )
-            worker.start()
-            worker.join()
-            if worker.exitcode:
-                raise SystemExit(f"Transformers exited with code {worker.exitcode}")
-        elif transformers_runs:
-            run_transformers(transformers_runs)
+        if batches and len(args.libraries) > 1:
+            run_transformers_isolated(batches, score_dir)
+        elif batches:
+            run_transformers(batches)
 
     if "nanosgl" in args.libraries:
         nanosgl_runs = []

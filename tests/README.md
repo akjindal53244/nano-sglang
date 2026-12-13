@@ -86,20 +86,26 @@ Failed comparisons, execution errors and selections with no results exit nonzero
 
 ## Batch parity
 
-[batch_parity.py](batch_parity.py) calls Transformers `generate` once per batch
+[run_parity.py](run_parity.py) also accepts `--batch-sizes` or `--mixed` for Qwen3.8-27B.
+It calls Transformers `generate` once per batch
 and gives the same conversations to nanosgl `LLM.generate`. Both engines choose
 their own tokens through each request's EOS. The first command repeats each
 prompt in its own batch. The second mixes the two prompts in one batch.
 
 ```bash
-python tests/batch_parity.py --examples france kv-cache --batch-sizes 2 8 32
-python tests/batch_parity.py --examples france kv-cache --mixed
-python tests/batch_parity.py --temperature 1 --seeds 42 --batch-sizes 2
+python tests/run_parity.py --examples france kv-cache --batch-sizes 2 8 32
+python tests/run_parity.py --examples france kv-cache --mixed
+python tests/run_parity.py --batch-sizes 2 --temperatures 0 1 --seeds 42
 ```
 
+By default batch runs use greedy generation on France and KV cache. The third
+command adds one sampled run for each. Batches always use fresh Transformers
+and nanosgl runs with full KL. The existing `python tests/batch_parity.py`
+command still works and defaults to `--batch-sizes 2`.
+
 Open `.parity/batches/<timestamp>/report.html` or its companion `results.json`
-for per-request verdicts, layout,
-reasoning counts, final answers, log-probability errors, top five and full KL.
+for per-request verdicts, layout, reasoning counts, final answers,
+log-probability errors, top five and full KL.
 The subdirectories hold each engine's token traces. Greedy runs score prompts
 and replies. Sampling scores replies only. Padding never counts. If replies
 diverge, KL stops at the first differing choice because later histories differ.

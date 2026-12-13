@@ -156,7 +156,7 @@ def test_transformers_keeps_native_generation_and_scores_hidden_prompt():
     model = Mock()
     model.device = "cpu"
     model.lm_head = torch.nn.Identity()
-    model.generation_config.eos_token_id = [5]
+    model.generation_config.eos_token_id = 5  # Also accept a single configured stop ID.
     model.generate.return_value = SimpleNamespace(
         sequences=torch.tensor([[1, 2, 3, 4, 5]]),
         hidden_states=((torch.eye(6)[[2, 3]].unsqueeze(0),),),
@@ -170,8 +170,8 @@ def test_transformers_keeps_native_generation_and_scores_hidden_prompt():
     )
     processor.tokenizer.convert_tokens_to_ids.return_value = 3
     processor.tokenizer.decode.return_value = "Paris"
-    result = runner.generate_with_transformers(
-        model, processor, prepare_generation_request("france", 8192, None)
+    (result,) = runner.generate_with_transformers(
+        model, processor, [prepare_generation_request("france", 8192, None)], [None]
     )
     assert model.generate.call_args.kwargs.keys() == {
         "input_ids",

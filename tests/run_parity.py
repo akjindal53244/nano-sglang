@@ -3,6 +3,11 @@
 python tests/run_parity.py
 python tests/run_parity.py --models Qwen/Qwen3.8-27B --libraries transformers nanosgl
 python tests/run_parity.py --examples france kv-cache --temperatures 0
+python tests/run_parity.py --examples france kv-cache --batch-sizes 2 8 32
+python tests/run_parity.py --examples france kv-cache --mixed --temperatures 0 1
+
+Native batches compare Qwen3.8-27B in Transformers and nanosgl with full KL.
+The batch defaults are greedy generation, france and kv-cache.
 """
 
 import argparse
@@ -21,27 +26,40 @@ from tests.replay.inputs import EXAMPLES, MODEL, MODELS, trace_path
 from tests.replay.scores import exact_parity
 
 
-def parse_arguments(argv):
+def parse_arguments(argv, *, batch=False):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS))
-    parser.add_argument("--examples", nargs="+", choices=EXAMPLES, default=list(EXAMPLES))
-    parser.add_argument(
-        "--libraries", nargs="+", choices=parity.LIBRARIES, default=parity.LIBRARIES
+    parser.add_argument("--models", nargs="+", choices=MODELS)
+    parser.add_argument("--examples", nargs="+", choices=EXAMPLES)
+    parser.add_argument("--libraries", nargs="+", choices=parity.LIBRARIES)
+    parser.add_argument("--temperatures", "--temperature", nargs="+", type=float, choices=[0, 1])
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument(
+        "--batch-sizes",
+        type=int,
+        nargs="+",
+        help="Repeat each example in native Qwen3.8 batches of these sizes",
     )
-    parser.add_argument("--temperatures", nargs="+", type=int, choices=[0, 1], default=[0, 1])
+    layout.add_argument(
+        "--mixed",
+        action="store_true",
+        help="Batch the selected Qwen3.8 examples together, in order",
+    )
+    parser.add_argument(
+        "--max-prefill-length", type=int, help="nanosgl prefill budget for native batches"
+    )
     parser.add_argument("--seeds", nargs="+", type=int, default=parity.DEFAULT_SEEDS)
     parser.add_argument("--max-new-tokens", type=int, default=8192)
     parser.add_argument(
         "--full-kl",
         action=argparse.BooleanOptionalAction,
-        help="Compare the full vocabulary for fresh Transformers and nanosgl pairs (default). Allow 55 GiB of temporary disk.",
+        help="Compare the full vocabulary for fresh Transformers and nanosgl pairs (default). Allow 55 GiB for all six individual greedy prompts. Batches need space per row.",
     )
     parser.add_argument(
         "--serving", action="store_true", help="Test the experimental paged Qwen3.8 backend."
     )
-    parser.add_argument("--output-root", type=Path, default=Path(".parity/runs"))
+    parser.add_argument("--output-root", type=Path)
     parser.add_argument(
         "--reuse-from",
         type=Path,
@@ -49,6 +67,27 @@ def parse_arguments(argv):
     )
     parser.add_argument("--reuse", nargs="+", choices=parity.LIBRARIES, default=[])
     args = parser.parse_args(argv)
+    args.batch = batch or args.mixed or args.batch_sizes is not None
+    args.models = args.models or ([MODEL] if args.batch else list(MODELS))
+    args.libraries = args.libraries or (parity.LIBRARIES[:2] if args.batch else parity.LIBRARIES)
+    args.examples = args.examples or (["france", "kv-cache"] if args.batch else list(EXAMPLES))
+    args.temperatures = args.temperatures or ([0] if args.batch else [0, 1])
+    args.temperatures = [int(temperature) for temperature in args.temperatures]
+    args.output_root = args.output_root or Path(".parity/batches" if args.batch else ".parity/runs")
+    if args.batch:
+        args.batch_sizes = args.batch_sizes or [2]
+        if args.models != [MODEL] or set(args.libraries) != {"transformers", "nanosgl"}:
+            parser.error("Native batches compare Qwen3.8-27B with Transformers and nanosgl")
+        if args.serving or args.reuse or args.full_kl is False:
+            parser.error("Native batches require fresh default runs with full KL")
+        if min(args.batch_sizes) < 1 or (
+            args.max_prefill_length is not None and args.max_prefill_length < 1
+        ):
+            parser.error("Batch sizes and prefill budget must be positive")
+        if len(set(args.batch_sizes)) != len(args.batch_sizes):
+            parser.error("Batch sizes must be distinct")
+    elif args.max_prefill_length is not None:
+        parser.error("--max-prefill-length needs --batch-sizes or --mixed")
     if bool(args.reuse) != bool(args.reuse_from) or not set(args.reuse) <= set(args.libraries):
         parser.error("Use --reuse-from DIR and --reuse with libraries selected for this run")
     fresh_pair = {"transformers", "nanosgl"} <= set(args.libraries) - set(args.reuse)
@@ -175,8 +214,8 @@ def run_job(args, directory, job):
     job["status"] = "Done"
 
 
-def main(argv=None):
-    args = parse_arguments(argv)
+def main(argv=None, *, batch=False):
+    args = parse_arguments(argv, batch=batch)
     started = datetime.now(timezone.utc)
     directory = args.output_root / started.strftime("%Y%m%d-%H%M%S-%fZ")
     directory.mkdir(parents=True)
@@ -191,7 +230,7 @@ def main(argv=None):
         "finished": False,
     }
     for model in args.models:
-        folder = model.split("/")[-1]
+        folder = "." if args.batch else model.split("/")[-1]
         examples = [
             name
             for name in args.examples
@@ -205,7 +244,7 @@ def main(argv=None):
                     "temperature": temperature,
                     "examples": examples,
                     "skipped": [name for name in args.examples if name not in examples],
-                    "log": f"{folder}/temperature-{temperature}.log",
+                    "log": None if args.batch else f"{folder}/temperature-{temperature}.log",
                     "status": "Queued" if examples else "Skipped",
                     "rows": [],
                 }
@@ -218,9 +257,21 @@ def main(argv=None):
         write_dashboard(directory, report)
         print(f"{job['model']} · temperature {job['temperature']}", flush=True)
         try:
-            run_job(args, directory, job)
+            if args.batch:
+                from tests.batch_parity import run_batches
+                from tests.replay.runner import execution_environment
+
+                job["rows"] = run_batches(args, directory, job["temperature"])
+                job["status"] = (
+                    "Fail" if any(row["status"] == "Fail" for row in job["rows"]) else "Pass"
+                )
+                report["environment"] = execution_environment()
+            else:
+                run_job(args, directory, job)
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             job.update(status="Error", error=str(error))
+            if args.batch:
+                job["log"] = f"temperature-{job['temperature']}.log"
             with (directory / job["log"]).open("a") as log:
                 print(error, file=log)
             print(f"Error: {error}. See {directory / job['log']}", file=sys.stderr)
@@ -248,7 +299,7 @@ def main(argv=None):
                 report["error"] = "Could not build the token explorer"
             else:
                 report["explorer"] = f"{folder.name}/report.html"
-    report["finished"] = True
+    report["finished"] = datetime.now(timezone.utc).isoformat() if args.batch else True
     write_dashboard(directory, report)
     rows = [row for job in report["jobs"] for row in job["rows"]]
     failed = sum(row["status"] == "Fail" for row in rows)

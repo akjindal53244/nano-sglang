@@ -67,7 +67,7 @@ def hf_tables(rope_scaling):
         max_position_embeddings=MAX_POSITION,
         rope_scaling=copy.deepcopy(rope_scaling),
     )
-    rotary = LlamaRotaryEmbedding(config, device="cpu")
+    rotary = LlamaRotaryEmbedding(config)
     cos, sin = rotary(torch.empty(1, 1, HEAD_DIM), torch.arange(MAX_POSITION).unsqueeze(0))
     # HF repeats each frequency across the two halves. Our kernel stores one
     # copy of cos followed by one copy of sin, each with head_dim // 2 columns.

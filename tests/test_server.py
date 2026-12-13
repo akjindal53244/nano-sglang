@@ -135,7 +135,7 @@ def test_chat_template_token_ids_are_not_tokenized_twice():
     tokenizer.apply_chat_template.return_value = [1, 2, 3]
     assert tokenize(tokenizer, CHAT) == [1, 2, 3]
     tokenizer.apply_chat_template.assert_called_once_with(
-        CHAT, tokenize=True, add_generation_prompt=True
+        CHAT, tokenize=True, add_generation_prompt=True, return_dict=False
     )
     tokenizer.encode.assert_not_called()
 

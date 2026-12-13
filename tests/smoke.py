@@ -107,6 +107,7 @@ def main():
             llm.tokenizer.apply_chat_template(
                 [{"role": "user", "content": text}],
                 tokenize=True,
+                return_dict=False,
                 add_generation_prompt=True,
                 enable_thinking=False,
             )

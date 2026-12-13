@@ -50,7 +50,11 @@ def tokenize(tokenizer, prompt: str | list[dict[str, str]]) -> list[int]:
         return tokenizer.encode(prompt)
     # Chat templates already insert special tokens. Tokenizing the rendered
     # string again with add_special_tokens=True can duplicate BOS tokens.
-    return list(tokenizer.apply_chat_template(prompt, tokenize=True, add_generation_prompt=True))
+    return list(
+        tokenizer.apply_chat_template(
+            prompt, tokenize=True, add_generation_prompt=True, return_dict=False
+        )
+    )
 
 
 class IncrementalDecoder:

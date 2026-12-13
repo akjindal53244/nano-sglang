@@ -42,7 +42,7 @@ def load_eos_token_ids(model_path: str, hf_config: PretrainedConfig) -> set[int]
     """Stop tokens from both configs: generation_config.json often lists more."""
     # A multimodal checkpoint may name its stop token only in the text decoder's config.
     text_config = getattr(hf_config, "text_config", None) or hf_config
-    sources = [hf_config.eos_token_id, text_config.eos_token_id]
+    sources = [getattr(c, "eos_token_id", None) for c in (hf_config, text_config)]
     try:
         sources.append(GenerationConfig.from_pretrained(model_path).eos_token_id)
     except OSError:  # The file is optional.

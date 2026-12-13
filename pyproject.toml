@@ -7,15 +7,20 @@ name = "nanosgl"
 version = "0.1.0"
 description = "An educational LLM inference engine with paged KV caching and overlap scheduling."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
-    "torch>=2.9,<2.10",
-    "transformers>=4.56,<=4.57.3",
-    "flashinfer-python>=0.7.2,<0.8",
-    "sgl-kernel>=0.3.21,<0.4",
-    "triton>=3.5,<3.6",
+    "torch>=2.14.1,<2.15",
+    "torchvision>=0.29.1,<0.30",
+    "pillow>=11,<13",
+    "av>=15",
+    "transformers==5.19.0",
+    "jinja2>=3.1.6",
+    "fla-core==0.6.1",
+    "flashinfer-python[cu13]==0.7.4",
+    "sglang-kernel==0.4.11",
+    "triton>=3.8,<3.9",
     "huggingface-hub",
     "safetensors",
     "numpy",
@@ -26,11 +31,30 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=9,<10", "ruff>=0.17,<0.18"]
+dev = ["accelerate>=1,<2", "torchcodec==0.17.0", "pytest>=9,<10", "ruff>=0.17,<0.18"]
 benchmark = ["openai", "pyarrow"]
+sglang = ["sglang==1.0.0", "torchaudio==2.11.0", "cuda-toolkit[nvcc,cccl]"]
 
 [project.urls]
 Repository = "https://github.com/akjindal53244/nano-sglang"
+
+# Use the same CUDA build for inference, image loading and video decoding.
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+torchcodec = { index = "pytorch-cu132" }
+# SGLang requires TorchAudio 2.11. Its CUDA 13.0 wheel rejects CUDA 13.2.
+torchaudio = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.setuptools]
 package-dir = {"" = "python"}
@@ -39,7 +63,7 @@ package-dir = {"" = "python"}
 where = ["python"]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
@@ -47,4 +71,5 @@ select = ["F", "I", "C4", "W"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "--strict-markers --strict-config"

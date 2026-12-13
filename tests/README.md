@@ -37,13 +37,51 @@ python tests/smoke.py --attn fi,trtllm --compare /tmp/nanosgl-reference.json
 
 [smoke.py](smoke.py) reports the logit change after prefix reuse. This check
 allows BF16 rounding differences. The Qwen3.8 default uses private recurrent
-state and paged FA2 decode. Both smoke runs check cancellation and row reuse.
+state and eager SDPA. Both smoke runs check cancellation and row reuse.
 Reference mode compares each prompt alone and in a batch.
 
 ```bash
 python tests/smoke.py --model Qwen/Qwen3.8-27B
-python tests/smoke.py --model Qwen/Qwen3.8-27B --reference
+python tests/smoke.py --model Qwen/Qwen3.8-27B --attn sdpa,fi
 ```
+
+## Run the parity suite
+
+[run_parity.py](run_parity.py) starts a fresh directory under `.parity/runs/`
+with a UTC timestamp. Open the printed `report.html` while it runs. It refreshes
+after each model and temperature. The same folder holds `results.json`, logs,
+and individual traces. A complete three-library Qwen3.8 run adds an offline
+token explorer in `Qwen3.8-27B/report.html`.
+
+```bash
+# All configured models, compatible examples and libraries at both temperatures
+python tests/run_parity.py
+
+# Qwen3.8 only. Compare all 248,320 scores per row against Transformers.
+python tests/run_parity.py --models Qwen/Qwen3.8-27B --libraries transformers nanosgl --full-kl
+
+# Two checkpoints, two text prompts and a single library
+python tests/run_parity.py --models Qwen/Qwen3.8-27B Qwen/Qwen3-0.6B \
+  --examples france kv-cache --libraries transformers --temperatures 0
+
+# Reuse the previous suite's Transformers runs on these same two prompts
+python tests/run_parity.py --models Qwen/Qwen3.8-27B Qwen/Qwen3-0.6B \
+  --examples france kv-cache --libraries transformers nanosgl --temperatures 0 \
+  --reuse-from ".parity/runs/<timestamp>" --reuse transformers
+```
+
+Replace `<timestamp>` with the directory printed by the previous command.
+`--temperatures 0 1` runs greedy generation and five independent seeds per
+example. Use `--seeds 42` for one sample. The suite defaults to `--full-kl` for
+fresh Transformers and nanosgl pairs. Allow 55 GiB free on the output
+filesystem for the six greedy inputs. The runner deletes temporary FP32 scores.
+Use `--no-full-kl` to compare only target scores and the ordered top five
+with a KL lower bound. Single-library and reused runs skip the full calculation.
+
+Qwen3-0.6B supports text only. Its test disables nanosgl prefix reuse to score
+every prompt row. Selecting a single library records replies without a parity
+verdict. SGLang comparisons without comparable histories are marked unverified.
+Failed comparisons, execution errors and selections with no results exit nonzero.
 
 ## Parity runs
 
@@ -59,7 +97,7 @@ python tests/parity.py
 python tests/parity.py --temperature 1
 ```
 
-Add `--serving` to exercise batched projections and paged decode on the same
+Add `--serving` to exercise experimental batched projections and paged decode on the same
 inputs. Results go to `.parity/qwen38-serving`. The runner checks the recorded
 execution mode before reusing a nanosgl trace. Reference runs use `.parity/qwen38`.
 

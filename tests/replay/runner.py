@@ -163,6 +163,9 @@ def run_transformers(pending_runs, score_dir=None):
                 else nullcontext() as scores
             ):
                 result = generate_with_transformers(model, processor, request, scores)
+            # The scratch directory is unique to this pair. Replacing either trace
+            # must invalidate any saved full-distribution comparison.
+            result["score_run"] = score_dir.name if score_dir else "targets"
             save_generation_result(
                 output_path, dict(result, request=request, version=transformers.__version__)
             )
@@ -331,6 +334,7 @@ def run_nanosgl(pending_runs, *, reference, score_dir=None):
             if score_dir:
                 name = output_path.stem.replace("nanosgl-", "transformers-")
                 reference_path = score_dir / f"{output_path.parent.name}-{name}"
+                trace["score_run"] = score_dir.name
                 trace["full_vocabulary"] = compare_full_distributions(
                     reference_path, candidate_path, len(trace["logprobs"])
                 )

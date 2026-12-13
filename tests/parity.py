@@ -26,6 +26,7 @@ from tests.replay.scores import write_parity_report, write_reasoning_report
 from tests.replay.sglang import run_sglang, write_sglang_report
 
 LIBRARIES = ("transformers", "nanosgl", "sglang")
+DEFAULT_SEEDS = [42, 123, 456, 789, 1024]
 
 
 def parse_arguments(argv):
@@ -51,7 +52,7 @@ def parse_arguments(argv):
         help="Run only missing requests for the selected libraries.",
     )
     parser.add_argument("--temperature", type=float, choices=[0, 1], default=0)
-    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 123, 456, 789, 1024])
+    parser.add_argument("--seeds", type=int, nargs="+", default=DEFAULT_SEEDS)
     parser.add_argument(
         "--max-new-tokens",
         type=int,

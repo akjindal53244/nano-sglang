@@ -22,12 +22,15 @@ the first generated token. The last score includes EOS when the model stops.
 ## Read the comparison
 
 For Transformers and nanosgl reference mode, a successful comparison requires complete answers
-through EOS and exact scores. Greedy runs also require identical generated IDs
-and final text. Expected-answer accuracy is reported separately. SGLang
+through EOS, identical generated IDs and final text, and exact scores at both temperatures. Expected-answer accuracy is reported separately. SGLang
 differences appear in `sglang-*-comparison.json` and do not decide this exit status.
 
-Use `python tests/parity.py example france --serving` to check the default
-engine against Transformers using the [historical score limits](../../docs/parity/README.md#sglang).
+Use `python tests/parity.py example france --serving` to check the experimental paged
+backend. The [historical score limits](../../docs/parity/README.md#sglang) are diagnostic.
+`--full-kl` writes all raw FP32 log probabilities into a temporary directory
+and compares every vocabulary entry in tiles. The JSON keeps the number of
+identical rows and the mean and maximum KL in nats. Without this flag the
+top-five comparison provides only a lower bound.
 New traces record runtime versions, the GPU, CUDA and the repository revision.
 The SGLang trace also includes selected resolved server settings.
 

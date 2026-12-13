@@ -66,24 +66,21 @@ def test_six_conversations(capsys):
     assert [line.split()[0] for line in catalog] == [
         "france",
         "kv-cache",
-        "financial-report",
+        "alice",
         "mallard",
-        "PIA26811",
+        "border-collie",
         "candy",
     ]
     assert thinking_config == {"enable_thinking": True, "reasoning_effort": "xhigh"}
     for example_name, example in EXAMPLES.items():
         input_messages = prepare_input_messages(example_name)
-        roles = (
-            ["system", "user"]
-            if example_name in ("france", "financial-report", "mallard")
-            else ["user"]
-        )
+        roles = ["system", "user"] if example_name in ("france", "alice", "mallard") else ["user"]
         assert [message["role"] for message in input_messages] == roles
         assert input_messages[-1]["content"][-1]["text"] == example["question"]
-    report = EXAMPLES["financial-report"]
-    assert "267,000" in report["question"] and "159,000" in report["question"]
-    assert int(report["expected_answer"]) == 267000 - 159000
+    alice = EXAMPLES["alice"]
+    assert "only ten inches high" in alice["question"]
+    assert "exactly three inches high" in alice["question"]
+    assert int(alice["expected_answer"]) == 10 - 3
 
 
 @pytest.mark.skipif(not os.getenv("NANOSGL_QWEN_PATH"), reason="requires a local Qwen processor")
@@ -165,6 +162,15 @@ def make_generation_result(seed=None):
         "logprobs": [-1.0 for _ in targets],
         "top5": [[[token, 10, 11, 12, 13], [-1.0, -2.0, -3.0, -4.0, -5.0]] for token in targets],
     }
+
+
+def test_replacing_transformers_trace_invalidates_saved_full_kl():
+    reference = make_generation_result()
+    result = dict(reference, score_run="first", full_vocabulary={"full_kl_max": 0})
+    reference["score_run"] = "first"
+    assert compare_with_transformers(reference, result)["full_kl_max"] == 0
+    reference["score_run"] = "second"
+    assert "full_kl_max" not in compare_with_transformers(reference, result)
 
 
 def test_exact_greedy_checks_every_position_and_eos():
@@ -415,3 +421,59 @@ def test_serving_traces_cannot_be_reused_as_reference(tmp_path):
                 str(tmp_path),
             ]
         )
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_live_suite_checks_real_trace_pairs_and_escapes_answers(tmp_path, change):
+    from tests import run_parity
+
+    traces = tmp_path / "prior" / "Qwen3.8-27B" / "france"
+    traces.mkdir(parents=True)
+    for library in ("transformers", "nanosgl"):
+        result = make_generation_result()
+        result["answer"] = "</script><em>answer</em>"
+        if change and library == "nanosgl":
+            result["top5"][1][0][-1] = 55
+        (traces / f"{library}-greedy.json").write_text(json.dumps(result))
+    args = [
+        "--models",
+        "Qwen/Qwen3.8-27B",
+        "--examples",
+        "france",
+        "--temperatures",
+        "0",
+        "--libraries",
+        "transformers",
+        "nanosgl",
+        "--reuse",
+        "transformers",
+        "nanosgl",
+        "--reuse-from",
+        str(tmp_path / "prior"),
+        "--output-root",
+        str(tmp_path / "runs"),
+    ]
+    assert run_parity.main(args) == int(change)
+    (directory,) = (tmp_path / "runs").iterdir()
+    report = json.loads((directory / "results.json").read_text())
+    assert report["finished"]
+    assert report["jobs"][0]["rows"][0]["status"] == ("Fail" if change else "Pass")
+    page = (directory / "report.html").read_text()
+    assert "</script><em>" not in page and "/* RUN_DATA */" not in page
+
+
+def test_text_checkpoint_skips_media_and_rejects_mixed_references(tmp_path):
+    from tests import run_parity
+
+    model = "Qwen/Qwen3-0.6B"
+    request = prepare_generation_request("france", 8192, None, model=model)
+    assert isinstance(request["messages"][-1]["content"], str)
+    assert request["thinking_config"] == {"enable_thinking": True}
+    with pytest.raises(SystemExit):
+        parity.parse_arguments(["--model", model, "--examples", "candy"])
+    args = ["--models", model, "--examples", "candy", "--output-root", str(tmp_path)]
+    assert run_parity.main(args) == 1
+    (result,) = tmp_path.glob("*/results.json")
+    assert all(job["status"] == "Skipped" for job in json.loads(result.read_text())["jobs"])
+    with pytest.raises(SystemExit):
+        run_parity.parse_arguments(["--full-kl", "--libraries", "nanosgl"])

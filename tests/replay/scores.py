@@ -252,7 +252,9 @@ def compare_with_transformers(reference, result):
         )
     # The final prompt row predicts the first generated token.
     row.update(summarize_scores(reference, trace, prefill=len(prompt_targets) + 1))
-    return row | trace.get("full_vocabulary", {})
+    if reference.get("score_run") == trace.get("score_run"):
+        row.update(trace.get("full_vocabulary", {}))
+    return row
 
 
 def summarize_scores(reference, result, prefill, count=None):

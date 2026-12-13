@@ -365,7 +365,7 @@ class Scheduler:
         """Allocate KV pages, then copy the batch's inputs and metadata to the GPU."""
         self.engine.graph_runner.pad_batch(batch)
         self.cache_manager.allocate_paged(batch.requests)
-        prepare_batch(self.engine, batch, self.device, self.config.model_config.vocab_size)
+        prepare_batch(self.engine, batch)
         batch.sampling_args.excluded = self.sampling_mask
         batch.emits_token = [not request.is_intermediate_prefill for request in batch.requests]
 

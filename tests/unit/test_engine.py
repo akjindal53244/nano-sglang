@@ -12,8 +12,8 @@ from nanosgl.engine import (
     BatchSamplingArgs,
     Engine,
     GraphRunner,
+    allocate_page_table,
     assign_warmup_slots,
-    compute_page_table_width,
     plan_warmup_lengths,
     prepare_batch,
     prepare_sampling_args,
@@ -160,8 +160,9 @@ def test_the_longest_request_fits_its_page_table_row(page_size, context):
     Pages are allocated whole, so the last one may pass the context limit. On a GPU,
     a write past the end of the row is an out-of-bounds index that stops the engine.
     """
-    config = make_config_with_context(context, page_size=page_size)
-    page_table = torch.zeros((1, compute_page_table_width(config)), dtype=torch.int32)
+    config = make_config_with_context(context, page_size=page_size, max_running_req=1)
+    page_table = allocate_page_table(config, torch.device("cpu"))
+    assert len(page_table) == 2  # Request and graph padding.
     manager = KVCacheManager(context // page_size + 1, page_size, page_table, "naive")
     longest = Request(0, [0] * (context - 1), SamplingParams(max_tokens=1), table_row=0)
     manager.allocate_paged([longest])
@@ -602,12 +603,17 @@ def test_tensor_parallel_sdpa_keeps_left_padding_mask_per_request(monkeypatch):
     table = torch.arange(4).view(2, 2)
     backend = SDPABackend(shape, SimpleNamespace(store_kv=Mock()), table)
     backend.min_flash_blocks = 300  # Exercise the small-shard branch on CPU.
-    engine = SimpleNamespace(page_table=table, attention={"prefill": backend}, config=shape)
+    shape.vocab_size = 16
+    engine = SimpleNamespace(
+        page_table=table,
+        attention={"prefill": backend},
+        config=SimpleNamespace(model_config=shape, reference=True),
+    )
     first = Request(0, [2, 6], SamplingParams(), table_row=0)
     second = Request(1, [0, 8], SamplingParams(), table_row=1, left_padding=1)
     batch = Batch([first, second], "prefill")
     batch.uniform, batch.padded_requests = True, batch.requests
-    prepare_batch(engine, batch, table.device, vocab_size=16)
+    prepare_batch(engine, batch)
 
     # Equal scores give a running mean. The second prompt must never read 100.
     query = torch.zeros(4, 2, 2, dtype=torch.bfloat16)

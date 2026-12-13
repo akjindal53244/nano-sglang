@@ -165,8 +165,9 @@ def sample(logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
     return sampled_ids
 
 
-def prepare_batch(engine: Engine, batch: Batch, device: torch.device, vocab_size: int) -> None:
+def prepare_batch(engine: Engine, batch: Batch) -> None:
     """Build model inputs from the same page-table rows for warm-up and serving."""
+    device = engine.page_table.device
     requests = batch.padded_requests
     # Flatten in request order. If row 7 resumes at position 4 with three
     # tokens and row 2 starts with two, the paired indices are
@@ -239,7 +240,7 @@ def prepare_batch(engine: Engine, batch: Batch, device: torch.device, vocab_size
     engine.attention[batch.phase].prepare_metadata(batch)
     batch.state_pool = getattr(engine, "state_pool", None)
     batch.sampling_args = prepare_sampling_args(
-        batch, device, vocab_size, reference=engine.config.reference
+        batch, device, engine.config.model_config.vocab_size, reference=engine.config.reference
     )
 
 
@@ -400,13 +401,10 @@ def assign_warmup_slots(config: Config, lengths: list[int]) -> list[int]:
     return slots
 
 
-def compute_page_table_width(config: Config) -> int:
-    """Token slots in one request's page-table row.
-
-    Allocation fills a row one whole page at a time, so the last page of the longest
-    request may pass the context limit.
-    """
-    return align_ceil(config.max_seq_len, config.page_size)
+def allocate_page_table(config: Config, device: torch.device) -> torch.Tensor:
+    """Each row holds token slots through the last whole page. Graph padding owns the extra row."""
+    width = align_ceil(config.max_seq_len, config.page_size)
+    return torch.zeros((config.max_running_req + 1, width), dtype=torch.int32, device=device)
 
 
 class Engine:
@@ -428,7 +426,8 @@ class Engine:
         self.device = torch.device(f"cuda:{config.world.rank % num_gpus}")
         torch.cuda.set_device(self.device)
         if config.reference:
-            logger.info("Qwen reference mode batches aligned requests with eager SDPA")
+            mode = "aligned offline batches" if config.offline_batching else "one request at a time"
+            logger.info(f"Qwen reference mode runs eager SDPA over {mode}")
         elif config.model_config.is_qwen3_5 and not config.fp32_decoder:
             logger.warning("Experimental batched Qwen execution can change BF16 scores and replies")
         torch.manual_seed(42)
@@ -461,14 +460,7 @@ class Engine:
                 f"Recurrent state uses {format_memory(pool.conv_states.nbytes + pool.recurrent_states.nbytes)}"
             )
 
-        # Page-table rows cover every position the model allows; KV capacity may
-        # turn out smaller. A row holds physical token slots, not page numbers.
-        # The extra row feeds graph padding.
-        self.page_table = torch.zeros(
-            (config.max_running_req + 1, compute_page_table_width(config)),
-            dtype=torch.int32,
-            device=self.device,
-        )
+        self.page_table = allocate_page_table(config, self.device)
         # One latest sample per request row, plus a zero for graph padding.
         self.next_tokens = torch.zeros(len(self.page_table), dtype=torch.int32, device=self.device)
         # Size KV last: first run the largest prefill on a small pool and measure it.
@@ -548,11 +540,16 @@ class Engine:
             "prefill",
         )
         batch.padded_requests = batch.requests
-        batch.uniform = self.config.reference and len(lengths) > 1 and len(set(lengths)) == 1
+        batch.uniform = (
+            self.config.offline_batching
+            and self.config.reference
+            and len(lengths) > 1
+            and len(set(lengths)) == 1
+        )
         kv_slots = torch.tensor(slots, dtype=torch.int32, device=self.device)
         for row, row_slots in enumerate(kv_slots.split(lengths)):
             self.page_table[row, : len(row_slots)] = row_slots
-        prepare_batch(self, batch, self.device, self.config.model_config.vocab_size)
+        prepare_batch(self, batch)
         torch.cuda.synchronize(self.device)
         allocated_before = torch.cuda.memory_allocated(self.device)
         torch.cuda.reset_peak_memory_stats(self.device)

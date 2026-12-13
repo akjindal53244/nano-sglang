@@ -161,11 +161,11 @@ class Scheduler:
         longest = max(self.pending, key=lambda request: request.prompt_len)
         if any(r.sampling_params != longest.sampling_params for r in self.pending):
             return
-        # The narrow gates may need B * L rows of scratch. Keep split chunks
-        # aligned to FLA's 64-token blocks. Only pad if the full prompt fits.
+        # Keep split chunks aligned to FLA's 64-token blocks. Only pad
+        # different lengths if the whole group fits in a single prefill.
         width = longest.prompt_len
         budget = self.config.max_extend_tokens // size
-        if size * width > self.engine.max_context_len or budget < min(width, 64):
+        if budget < min(width, 64):
             return
         if width > budget and any(r.prompt_len != width for r in self.pending):
             return

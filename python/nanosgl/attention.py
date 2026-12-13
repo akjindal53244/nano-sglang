@@ -143,11 +143,15 @@ class SDPABackend:
             if (
                 self.tp_size > 1
                 and q.dtype == torch.bfloat16
+                and batch.attention_mask is None  # Masked SDPA does not use FlashAttention.
                 and local_query_blocks < self.min_flash_blocks
             ):
                 # [B, heads, length, D] -> [TP * B, heads, length, D].
                 query, keys, values = (
-                    tensor.repeat(self.tp_size, 1, 1, 1) for tensor in (query, keys, values)
+                    tensor.expand(self.tp_size, -1, -1, -1)
+                    if sequences == 1
+                    else tensor.repeat(self.tp_size, 1, 1, 1)
+                    for tensor in (query, keys, values)
                 )
             output = F.scaled_dot_product_attention(
                 query,

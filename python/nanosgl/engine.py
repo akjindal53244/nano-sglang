@@ -693,12 +693,14 @@ class Engine:
                     scratch_bytes_per_token = max(
                         scratch_bytes_per_token, gate_width * config.decoder_dtype.itemsize
                     )
-                # Count combined prefix tokens for rectangular batches. Admission
-                # caps the combined prompt length at the same context limit.
+                # A fixed offline group gathers all B prefixes together. Even
+                # short prompts can grow to B * max_seq_len during decode.
+                histories = config.max_running_req if config.reference else 1
+                max_history_tokens = histories * config.max_seq_len
                 num_pages = max(
                     available_bytes
                     // (bytes_per_page + config.page_size * scratch_bytes_per_token),
-                    (available_bytes - config.max_seq_len * scratch_bytes_per_token)
+                    (available_bytes - max_history_tokens * scratch_bytes_per_token)
                     // bytes_per_page,
                 )
 

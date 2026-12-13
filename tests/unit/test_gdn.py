@@ -278,10 +278,15 @@ def test_real_geometry_chunk_and_decode(dtype):
 
     prefill = qwen_reference.torch_chunk_gated_delta_rule
     decode = qwen_reference.torch_recurrent_gated_delta_rule
+    reference_decay, reference_beta = decay, beta
     if dtype == torch.float32:
-        # FLA accepts low precision inputs. The undecorated PyTorch equations
-        # provide an independent FP32 check of the recurrence.
+        # Check the CUDA loop against Transformers' independent PyTorch equations.
+        # 5.19 exposes them via __wrapped__. Newer kernels wrap the dispatcher
+        # in an nn.Module, which selects the PyTorch implementation on CPU.
         prefill, decode = inspect.unwrap(prefill), inspect.unwrap(decode)
+        if isinstance(prefill, torch.nn.Module):
+            q, k, v = q.cpu(), k.cpu(), v.cpu()
+            reference_decay, reference_beta = decay.cpu(), beta.cpu()
     baseline = None
     for ends in ([200], [37, 100, 101, 200], [10]):
         output, history, state = run(ends)
@@ -293,8 +298,8 @@ def test_real_geometry_chunk_and_decode(dtype):
                 q[:, rows],
                 k[:, rows],
                 v[:, rows],
-                g=decay[None, rows],
-                beta=beta[None, rows],
+                g=reference_decay[None, rows],
+                beta=reference_beta[None, rows],
                 initial_state=matrix,
                 output_final_state=True,
                 use_qk_l2norm_in_kernel=True,
@@ -302,9 +307,11 @@ def test_real_geometry_chunk_and_decode(dtype):
             start = end
             expected.append(y[0])
         tolerance = 0 if dtype == torch.bfloat16 else 1e-5
-        torch.testing.assert_close(output, torch.cat(expected), atol=tolerance, rtol=0)
+        torch.testing.assert_close(
+            output, torch.cat(expected).to(output.device), atol=tolerance, rtol=0
+        )
         assert torch.equal(history, packed_qkv[-3:].T.unsqueeze(0))
-        torch.testing.assert_close(state, matrix, atol=tolerance, rtol=0)
+        torch.testing.assert_close(state, matrix.to(state.device), atol=tolerance, rtol=0)
         if baseline is None:
             baseline = output, state
         # Chunk and recurrent FLA kernels order BF16 products differently.

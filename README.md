@@ -138,8 +138,10 @@ rate. The decoder applies the MP4 display rotation before patch extraction.
 Each request can include up to eight items, 32 MiB per file,
 3,600 source frames per MP4 and 64 Mi pixels across decoded images and sampled
 frames. The checkpoint processor chooses the resolution for each input.
-Transformers 5.19 reads encoded images in file order. PIL inputs honor EXIF
-rotation. Each group of four patches becomes a visual token.
+nanosgl uses the installed Transformers image decoder. For JPEG files and
+uploads, Transformers 5.19.0 reads pixels in file order and 5.27.1 applies
+EXIF rotation. Both honor EXIF for PIL inputs. Each group of four patches
+becomes a visual token.
 nanosgl counts those tokens alongside timestamps, template tokens and text.
 If the expanded prompt exceeds the context or estimated GPU capacity,
 nanosgl rejects the request without silently resizing it.

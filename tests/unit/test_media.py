@@ -15,7 +15,7 @@ import torch
 from nanosgl.core import SamplingParams
 from nanosgl.llm import LLM
 from nanosgl.media import MediaPrompt, PromptEncoder
-from PIL import Image
+from PIL import Image, ImageOps
 
 
 @pytest.fixture(scope="module")
@@ -206,16 +206,23 @@ def test_mp4_timestamps_use_presentation_duration(media):
     assert "<0.2 seconds>" in rendered and "<35.8 seconds>" in rendered
 
 
-def test_jpeg_orientation_follows_the_input_type(media, tmp_path):
-    """Qwen reads encoded pixels in file order. Offline PIL images honor EXIF."""
+@pytest.mark.parametrize("orientation", [3, 6])  # 180° and 90° clockwise.
+def test_jpeg_orientation_matches_transformers(media, tmp_path, orientation):
+    """File and upload follow the installed processor. Offline PIL always honors EXIF."""
     path = tmp_path / "sideways.jpg"
     exif = Image.Exif()
-    exif[274] = 6  # Rotate 90° clockwise for display.
-    Image.new("RGB", (96, 64), "red").save(path, exif=exif)
+    exif[274] = orientation
+    image = Image.new("RGB", (96, 64), "red")
+    image.paste("blue", (0, 0, 48, 64))  # A half turn changes pixels but preserves the grid.
+    image.save(path, exif=exif)
     check_file_chat(media, path, "image/jpeg")
     with Image.open(path) as image:
         prompt = media.encode(make_chat_messages({"type": "image", "image": image}))
-    assert prompt.inputs["image_grid_thw"].tolist() == [[1, 6, 4]]
+        reference = media.processor.image_processor(
+            images=ImageOps.exif_transpose(image), return_tensors="pt"
+        )
+    assert torch.equal(prompt.inputs["pixel_values"], reference.pixel_values)
+    assert torch.equal(prompt.inputs["image_grid_thw"], reference.image_grid_thw)
 
 
 @pytest.mark.skipif(not find_library("avcodec"), reason="TorchCodec needs FFmpeg")

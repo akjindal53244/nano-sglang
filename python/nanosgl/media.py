@@ -15,7 +15,7 @@ from pathlib import Path
 
 import torch
 from nanosgl.utils import load_tokenizer
-from PIL import Image, ImageOps
+from PIL import Image
 
 MAX_ITEMS = 8
 MAX_BYTES = 32 << 20
@@ -163,21 +163,20 @@ def _read_media_source(part, media_type):
 
 def _decode_image(source, pixels_left):
     """Read the header and check the decoded pixel count before allocating RGB."""
-    from torchvision.io import decode_image
+    from transformers.image_utils import load_image_as_tensor
 
     is_pil_image = isinstance(source, Image.Image)
     image = source if is_pil_image else Image.open(source, formats=["PNG", "JPEG", "WEBP"])
     pixels_left -= image.width * image.height
     if pixels_left < 0:
         raise ValueError("Too many image pixels")
-    if is_pil_image:
-        return ImageOps.exif_transpose(image).convert("RGB"), pixels_left
-
-    # View the compressed file as [bytes] without copying. The checkpoint's
-    # loader decodes [3, height, width] in file order, ignoring EXIF rotation.
-    encoded_bytes = torch.frombuffer(source.getbuffer(), dtype=torch.uint8)
+    if not is_pil_image:
+        # The processor accepts encoded bytes as a data URL. Pass the exact bytes
+        # we checked so its decoder handles EXIF just as it does for a file path.
+        encoded = base64.b64encode(source.getbuffer()).decode("ascii")
+        image = f"data:image/{image.format.lower()};base64,{encoded}"
     try:
-        return decode_image(encoded_bytes, mode="RGB"), pixels_left
+        return load_image_as_tensor(image), pixels_left  # RGB [3, height, width]
     except RuntimeError as error:
         raise ValueError("Unreadable image") from error
 

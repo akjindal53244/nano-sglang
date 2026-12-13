@@ -108,7 +108,7 @@ def test_prompt_ids_and_pixels_match_native_processor(example_name):
     if "media" in EXAMPLES[example_name]:
         for key, tensor in actual.inputs.items():
             assert reference[key].dtype == tensor.dtype
-            assert torch.equal(reference[key], tensor)
+            assert torch.equal(reference[key], tensor), key
         # Position IDs only require the configuration, so allocate no weights.
         config = AutoConfig.from_pretrained(path)
         with torch.device("meta"):

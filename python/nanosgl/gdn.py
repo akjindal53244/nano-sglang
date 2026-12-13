@@ -111,18 +111,18 @@ class GatedDeltaNet(nn.Module):
             for destination, source in zip(parameter.split(self.qkv_widths), projections)
         )
 
-    def forward(self, x: torch.Tensor, batch: Batch, request_lengths=None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, batch: Batch) -> torch.Tensor:
         """Update this layer's slots in place and return the projected [T, hidden] branch."""
         conv_states = batch.state_pool.conv_states[self.cache_id]  # [slots, QKV channels, 3]
         recurrent_states = batch.state_pool.recurrent_states[self.cache_id]  # [slots, Hv, Dk, Dv]
-        # The two narrow projections (48 outputs on 27B) can use a different
-        # BF16 reduction for a chunk. Give them the original matrix height.
-        # Discard the extra rows before any token can affect recurrent state.
         if batch.is_prefill and batch.attention_mask is not None:
             # The last query sees all valid keys. Mask before the convolution
             # so leading padding behaves like an empty history.
             valid = batch.attention_mask[:, 0, -1].reshape(-1, 1)
             x = x.masked_fill(~valid, 0)
+        # The two narrow projections (48 outputs on 27B) can use a different
+        # BF16 reduction for a chunk. Restore the original matrix height for
+        # these projections, then drop the extra rows before the recurrence.
         gate_inputs = x
         if self.reference and batch.is_prefill and (batch.size == 1 or batch.uniform):
             prompt_length = batch.size * batch.requests[0].prompt_len
@@ -130,14 +130,15 @@ class GatedDeltaNet(nn.Module):
                 gate_inputs = F.pad(x, (0, 0, 0, prompt_length - len(x)))
         # Each [T, Hv] gate has one scalar per token and value head.
         # A_log and dt_bias [Hv] broadcast across tokens. Keep log decay in FP32.
-        a = apply_per_request(self.in_proj_a, gate_inputs, request_lengths)[: len(x)].float()
+        a = apply_per_request(self.in_proj_a, gate_inputs, batch.request_splits)[: len(x)].float()
         dt = F.softplus(a + self.dt_bias.float())
         log_decay = -self.A_log.exp() * dt
         # Match the native checkpoint computation: sigmoid rounds to the model dtype.
-        beta = apply_per_request(self.in_proj_b, gate_inputs, request_lengths)[: len(x)].sigmoid()
-        del gate_inputs
+        b = apply_per_request(self.in_proj_b, gate_inputs, batch.request_splits)[: len(x)]
+        beta = b.sigmoid()
+        del gate_inputs, b  # b is a view into the padded projection.
         recurrent_output = run_conv_and_delta_rule(
-            apply_per_request(self.in_proj_qkv, x, request_lengths),
+            apply_per_request(self.in_proj_qkv, x, batch.request_splits),
             self.conv1d.weight,
             log_decay,
             beta,
@@ -150,19 +151,14 @@ class GatedDeltaNet(nn.Module):
         padding_rows = len(x) - len(recurrent_output)
         if padding_rows > 0:
             recurrent_output = F.pad(recurrent_output, (0, 0, 0, 0, 0, padding_rows))
-        # The output gate z has one value per feature. Normalize each head
-        # separately in [T, Hv, Dv], then join the heads into [T, Hv * Dv].
-        z = apply_per_request(self.in_proj_z, x, request_lengths).view_as(recurrent_output)
-        gated = self._normalize_and_gate(recurrent_output, z)
-        return apply_per_request(self.out_proj, gated.flatten(1), request_lengths)
-
-    def _normalize_and_gate(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
-        """GDN uses a plain scale per value feature and a SiLU gate after normalization."""
-        # Each [T, Hv, Dv] head gets its own RMS [T, Hv, 1]. Transformers
-        # rounds the normalized values before applying the shared [Dv] scale.
-        values = x.float()
-        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + self.norm.eps)
-        return (self.norm.weight * normalized.to(x.dtype) * F.silu(z.float())).to(x.dtype)
+        # Normalize each head [T, Hv, Dv] with its own RMS [T, Hv, 1].
+        # Transformers rounds before the plain [Dv] scale and FP32 SiLU gate.
+        z = apply_per_request(self.in_proj_z, x, batch.request_splits).view_as(recurrent_output)
+        values = recurrent_output.float()
+        mean_square = values.square().mean(-1, keepdim=True)
+        values = (values * torch.rsqrt(mean_square + self.norm.eps)).to(recurrent_output.dtype)
+        values = (self.norm.weight * values * F.silu(z.float())).to(recurrent_output.dtype)
+        return apply_per_request(self.out_proj, values.flatten(1), batch.request_splits)
 
 
 def apply_delta_rule(
@@ -182,8 +178,9 @@ def apply_delta_rule(
 
         decoding = not is_prefill and q.size(1) == 1 and state is not None
         if decoding and inplace:
-            # FLA 0.6.1 exposes in-place state updates on the inference entry
-            # point. Its kernel expects tightly packed heads, not QKV views.
+            # Only this private entry point in fla-core==0.6.1 updates state in place.
+            # It expects packed heads. Recheck both contracts with the contiguous
+            # decode test in test_gdn.py before upgrading FLA.
             from fla.ops.gated_delta_rule.fused_recurrent import (
                 fused_recurrent_gated_delta_rule_fwd,
             )

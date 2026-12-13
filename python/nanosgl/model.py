@@ -166,17 +166,17 @@ class RotaryEmbedding:
         return query, key
 
 
-def apply_per_request(operation, x, request_lengths):
+def apply_per_request(operation, x: torch.Tensor, request_splits: list[int] | int | None):
     """Preserve the single-request reduction order on the BF16 reference path.
 
     Even independent rows can round differently when a larger matrix changes
     PyTorch's kernel. Split only the affected math. Request slots, attention
     metadata and the recurrent update still belong to one scheduler batch.
     """
-    if request_lengths is None:
+    if request_splits is None:
         return operation(x)
     # Split the packed token axis, then restore the original request order.
-    return torch.cat([operation(rows) for rows in x.split(request_lengths)])
+    return torch.cat([operation(rows) for rows in x.split(request_splits)])
 
 
 class GemmaRMSNorm(nn.RMSNorm):
@@ -207,13 +207,13 @@ class GemmaRMSNorm(nn.RMSNorm):
 
 
 def add_and_normalize(
-    norm: nn.RMSNorm, x: torch.Tensor, residual: torch.Tensor | None, request_lengths=None
+    norm: nn.RMSNorm, x: torch.Tensor, residual: torch.Tensor | None, request_splits=None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the normalized input and the running sum, both [T, hidden]."""
     if isinstance(norm, GemmaRMSNorm):
         # Qwen3.5 rounds the addition to the model dtype before normalizing.
         residual = x if residual is None else residual + x
-        return apply_per_request(norm, residual, request_lengths), residual
+        return apply_per_request(norm, residual, request_splits), residual
 
     from flashinfer import fused_add_rmsnorm, rmsnorm
 
@@ -477,19 +477,14 @@ class RotaryAttention(nn.Module):
 
     @torch.cuda.nvtx.range("Attention")
     def forward(
-        self,
-        x: torch.Tensor,
-        batch: Batch,
-        backend: AttentionBackend,
-        rope: RotaryEmbedding,
-        request_lengths=None,
+        self, x: torch.Tensor, batch: Batch, backend: AttentionBackend, rope: RotaryEmbedding
     ) -> torch.Tensor:
         """x [T, H] -> [T, H]: project, rotate Q and K, then attend over each request's prefix."""
         if self.gated:
             # Keep the padded GEMM height, then select T real rows with KV slots.
             # Query and gate share [T, 2 * Hq * D]. K and V are each [T, Hkv * D].
             query_and_gate, k, v = (
-                apply_per_request(projection, x, request_lengths)[: len(batch.positions)]
+                apply_per_request(projection, x, batch.request_splits)[: len(batch.positions)]
                 for projection in (self.q_proj, self.k_proj, self.v_proj)
             )
             # The checkpoint interleaves [Q0, gate0, Q1, gate1, ...]. Expose
@@ -497,8 +492,8 @@ class RotaryAttention(nn.Module):
             q, gate = query_and_gate.view(-1, self.num_q_heads, 2, self.head_dim).unbind(2)
             k = k.view(-1, self.num_kv_heads, self.head_dim)
             # Normalize within each head, then fold the head axis into the feature width.
-            q = apply_per_request(self.q_norm, q.contiguous(), request_lengths).flatten(1)
-            k = apply_per_request(self.k_norm, k, request_lengths).flatten(1)
+            q = apply_per_request(self.q_norm, q.contiguous(), batch.request_splits).flatten(1)
+            k = apply_per_request(self.k_norm, k, batch.request_splits).flatten(1)
         else:
             sizes = [self.q_width, self.kv_width, self.kv_width]
             q, k, v = self.qkv_proj(x).split(sizes, dim=-1)
@@ -524,7 +519,7 @@ class RotaryAttention(nn.Module):
             if batch.prefill_padding:
                 # Restore [T + pad, Hq, D] before flattening for the output projection.
                 output = F.pad(output, (0, 0, 0, 0, 0, batch.prefill_padding))
-        return apply_per_request(self.o_proj, output.flatten(1), request_lengths)  # [T, H]
+        return apply_per_request(self.o_proj, output.flatten(1), batch.request_splits)  # [T, H]
 
 
 class DecoderLayer(nn.Module):
@@ -551,18 +546,18 @@ class DecoderLayer(nn.Module):
         self.post_attention_layernorm = norm(config.hidden_size, config.rms_norm_eps)
         self.layer_id = layer_id
 
-    def forward(self, x, residual, batch, backend, rope, request_lengths=None):
+    def forward(self, x, residual, batch, backend, rope):
         """Return the branch output and residual separately for the next normalization."""
         with torch.cuda.nvtx.range(f"Layer_{self.layer_id}"):
-            x, residual = add_and_normalize(self.input_layernorm, x, residual, request_lengths)
+            x, residual = add_and_normalize(self.input_layernorm, x, residual, batch.request_splits)
             if self.linear_attn is not None:
-                x = self.linear_attn(x, batch, request_lengths)
+                x = self.linear_attn(x, batch)
             else:
-                x = self.self_attn(x, batch, backend, rope, request_lengths)
+                x = self.self_attn(x, batch, backend, rope)
             x, residual = add_and_normalize(
-                self.post_attention_layernorm, x, residual, request_lengths
+                self.post_attention_layernorm, x, residual, batch.request_splits
             )
-            return apply_per_request(self.mlp, x, request_lengths), residual
+            return apply_per_request(self.mlp, x, batch.request_splits), residual
 
 
 class DecoderForCausalLM(nn.Module):
@@ -684,9 +679,9 @@ class DecoderForCausalLM(nn.Module):
     def forward(self, batch: Batch, backend: AttentionBackend) -> torch.Tensor | None:
         """Logits [requests, vocab] for the next token; None on all but the last pipeline stage."""
         rope = self.rope
-        request_lengths = None
+        batch.request_splits = None
         if self.reference and batch.size > 1 and not batch.uniform:
-            request_lengths = [request.num_new_tokens for request in batch.requests]
+            batch.request_splits = [request.num_new_tokens for request in batch.requests]
         rank, last = self.pp.rank, self.pp.size - 1
         if rank == 0:
             x, residual = self.embed_tokens(batch.input_ids), None
@@ -720,19 +715,19 @@ class DecoderForCausalLM(nn.Module):
                 )
                 del parameters
             else:
-                x, residual = layer(x, residual, batch, backend, rope, request_lengths)
+                x, residual = layer(x, residual, batch, backend, rope)
         if pad:
             x, residual = x[:-pad], residual[:-pad]
         if rank < last:
             torch.distributed.send(x, rank + 1)
             torch.distributed.send(residual, rank + 1)
             return None
-        x = add_and_normalize(self.norm, x, residual, request_lengths)[0]
+        x = add_and_normalize(self.norm, x, residual, batch.request_splits)[0]
         if batch.is_prefill:
             # Prefill produces T hidden states, but only the last token of each
             # request needs a vocabulary projection. Intermediate chunks discard it.
             x = x[batch.last_token_indices]  # [T, H] -> [requests, H]
-        return apply_per_request(self.lm_head, x, 1 if request_lengths else None)
+        return apply_per_request(self.lm_head, x, 1 if batch.request_splits else None)
 
 
 # ---------------------------------------------------------------------------

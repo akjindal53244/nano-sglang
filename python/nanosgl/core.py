@@ -166,6 +166,8 @@ class Batch:
     emits_token: list[bool] = field(init=False)
     # Uniform requests form one [B, L, ...] tensor in SDPA and Gated DeltaNet.
     uniform: bool = field(init=False, default=False)
+    # Only continuous reference batches split projections and norms by request.
+    request_splits: list[int] | None = field(init=False, default=None)
     # Consecutive decode rows can update their large recurrent matrices in place.
     state_slice: slice | None = field(init=False, default=None)
     # Present only when an offline batch contains leading padding.

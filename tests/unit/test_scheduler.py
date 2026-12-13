@@ -300,6 +300,15 @@ def test_offline_left_padding_masks_keys_and_preserves_visual_coordinates(schedu
     assert decode.attention_mask[:, 0, 0].tolist() == [[False] * 2 + [True] * 5, [True] * 7]
 
 
+def test_continuous_scheduler_cannot_group_histories_without_memory_for_them(scheduler):
+    object.__setattr__(scheduler.config, "reference", True)
+    object.__setattr__(scheduler.config, "offline_batching", False)
+    for uid in range(2):
+        scheduler.submit(uid, [1, 2], SamplingParams(max_tokens=2))
+    scheduler.plan_offline_batch()
+    assert scheduler.stopped_ids is None
+
+
 def test_context_clipping_keeps_different_output_budgets(scheduler, monkeypatch):
     """A short prompt can generate longer than one which nearly fills the context."""
     object.__setattr__(scheduler.config, "reference", True)

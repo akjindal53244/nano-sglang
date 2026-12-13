@@ -23,8 +23,8 @@ class LLM:
         model_path = resolve_model_path(model_path)
         self.encoder = PromptEncoder(model_path)
         self.tokenizer = self.encoder.tokenizer
-        config = Config(model_path, dtype=dtype, offline_batching=True, **kwargs)
-        self.scheduler = Scheduler(config, self.tokenizer)
+        kwargs.setdefault("offline_batching", True)
+        self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs), self.tokenizer)
 
     def chat(
         self,

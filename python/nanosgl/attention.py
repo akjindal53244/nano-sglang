@@ -81,8 +81,8 @@ class SDPABackend:
             if kv_slots is None:
                 keys, values = as_sdpa_input(k[token_rows]), as_sdpa_input(v[token_rows])
             else:
-                # Flatten [pages, page_size] into physical slots. The page-table
-                # row gathers those slots in sequence order, including the new KV.
+                # Flatten pages into [slots, Hkv, D]. Gather S slots in sequence
+                # order, including this chunk, then reshape for SDPA to [1, Hkv, S, D].
                 keys, values = (
                     as_sdpa_input(cache[cache_id].flatten(0, 1).index_select(0, kv_slots))
                     for cache in (self.kv_cache.k, self.kv_cache.v)
@@ -120,7 +120,7 @@ class SDPABackend:
                 and q.dtype == torch.bfloat16
                 and local_query_blocks < self.min_flash_blocks
             ):
-                # expand shares storage across identical copies on the batch axis.
+                # [1, heads, length, D] -> [TP, heads, length, D], sharing storage.
                 query, keys, values = (
                     tensor.expand(self.tp_size, -1, -1, -1) for tensor in (query, keys, values)
                 )

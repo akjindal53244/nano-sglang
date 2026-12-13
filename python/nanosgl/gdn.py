@@ -113,8 +113,8 @@ class GatedDeltaNet(nn.Module):
 
     def forward(self, x: torch.Tensor, batch: Batch, request_lengths=None) -> torch.Tensor:
         """Update this layer's slots in place and return the projected [T, hidden] branch."""
-        history = batch.state_pool.conv_states[self.cache_id]  # [slots, QKV channels, 3]
-        state = batch.state_pool.recurrent_states[self.cache_id]  # [slots, Hv, Dk, Dv]
+        conv_states = batch.state_pool.conv_states[self.cache_id]  # [slots, QKV channels, 3]
+        recurrent_states = batch.state_pool.recurrent_states[self.cache_id]  # [slots, Hv, Dk, Dv]
         # The two narrow projections (48 outputs on 27B) can use a different
         # BF16 reduction for a chunk. Give them the original matrix height.
         # Discard the extra rows before any token can affect recurrent state.
@@ -136,8 +136,8 @@ class GatedDeltaNet(nn.Module):
             self.conv1d.weight,
             log_decay,
             beta,
-            history,
-            state,
+            conv_states,
+            recurrent_states,
             batch,
             self.reference_tp_size,
         )
@@ -160,11 +160,11 @@ class GatedDeltaNet(nn.Module):
         return (self.norm.weight * normalized.to(x.dtype) * F.silu(z.float())).to(x.dtype)
 
 
-def apply_delta_rule(q, k, v, g, beta, state, is_prefill=False, tp_size=1):
+def apply_delta_rule(q, k, v, log_decay, beta, state, is_prefill=False, tp_size=1):
     """Use FLA for BF16 on CUDA and the explicit recurrence for FP32 or CPU.
 
     For B sequences of length L, q and k are [B, L, Hk, Dk]. The values v and
-    outputs are [B, L, Hv, Dv]. Log decay g and update weight beta are [B, L, Hv].
+    outputs are [B, L, Hv, Dv]. The gates log_decay and beta are [B, L, Hv].
     The state [B, Hv, Dk, Dv] holds one key-to-value matrix per value head.
     """
     if q.is_cuda and q.dtype == torch.bfloat16:
@@ -187,14 +187,14 @@ def apply_delta_rule(q, k, v, g, beta, state, is_prefill=False, tp_size=1):
             q = F.pad(q, (0, 0, 0, key_padding))
             k = F.pad(k, (0, 0, 0, key_padding))
             v = F.pad(v, (0, 0, 0, value_padding))
-            g, beta = (F.pad(gate, (0, value_padding)) for gate in (g, beta))
+            log_decay, beta = (F.pad(gate, (0, value_padding)) for gate in (log_decay, beta))
             if state is not None:
                 state = F.pad(state, (0, 0, 0, 0, 0, value_padding))
         output, final_state = rule(
             q,
             k,
             v,
-            g=g,
+            g=log_decay,
             beta=beta,
             initial_state=state,
             output_final_state=True,
@@ -217,7 +217,7 @@ def apply_delta_rule(q, k, v, g, beta, state, is_prefill=False, tp_size=1):
     outputs = []
     for t in range(q.size(1)):
         # One decay factor [B, Hv, 1, 1] scales each entire matrix.
-        state = state * g[:, t, :, None, None].exp()
+        state = state * log_decay[:, t, :, None, None].exp()
         key = keys[:, t, :, :, None]  # [B, Hv, Dk, 1]
         prediction = (state * key).sum(-2)  # Sum over Dk to read [B, Hv, Dv].
         error = beta[:, t, :, None] * (v[:, t].float() - prediction)
@@ -228,14 +228,14 @@ def apply_delta_rule(q, k, v, g, beta, state, is_prefill=False, tp_size=1):
 
 
 def run_conv_and_delta_rule(
-    packed_qkv, conv_weight, g, beta, history, state, batch: Batch, tp_size=1
+    packed_qkv, conv_weight, log_decay, beta, conv_states, recurrent_states, batch: Batch, tp_size=1
 ):
     """Map packed [T, Q+K+V] to [T, Hv, Dv] without mixing request histories."""
-    _, value_heads, key_head_dim, value_head_dim = state.shape
+    _, value_heads, key_head_dim, value_head_dim = recurrent_states.shape
     value_width = value_heads * value_head_dim
     key_width = (packed_qkv.size(-1) - value_width) // 2
 
-    def advance(inputs, log_decay, update_weight, previous_history, previous_state):
+    def advance(inputs, log_decay, beta, previous_history, previous_state):
         """Process [B, L, channels], returning output and both new states."""
         # Conv1d slides over the last axis. Three previous raw rows let the
         # width-four filter produce L outputs, even for a single decode token.
@@ -255,7 +255,7 @@ def run_conv_and_delta_rule(
             k.unflatten(-1, (-1, key_head_dim)),
             v.unflatten(-1, (value_heads, value_head_dim)),
             log_decay,
-            update_weight,
+            beta,
             previous_state,
             batch.is_prefill,
             tp_size,
@@ -275,12 +275,12 @@ def run_conv_and_delta_rule(
             state_row = slice(request.table_row, request.table_row + 1)
             output, next_history, next_state = advance(
                 packed_qkv[None, rows],
-                g[None, rows],
+                log_decay[None, rows],
                 beta[None, rows],
-                history[state_row] if resume else None,
-                state[state_row] if resume else None,
+                conv_states[state_row] if resume else None,
+                recurrent_states[state_row] if resume else None,
             )
-            history[state_row], state[state_row] = next_history, next_state
+            conv_states[state_row], recurrent_states[state_row] = next_history, next_state
             outputs.append(output[0])
         return torch.cat(outputs)
 
@@ -289,11 +289,11 @@ def run_conv_and_delta_rule(
     rows = batch.table_rows
     output, next_history, next_state = advance(
         packed_qkv[:, None],
-        g[:, None],
+        log_decay[:, None],
         beta[:, None],
-        history.index_select(0, rows),
-        state.index_select(0, rows),
+        conv_states.index_select(0, rows),
+        recurrent_states.index_select(0, rows),
     )
-    history.index_copy_(0, rows, next_history)
-    state.index_copy_(0, rows, next_state)
+    conv_states.index_copy_(0, rows, next_history)
+    recurrent_states.index_copy_(0, rows, next_state)
     return output[:, 0]

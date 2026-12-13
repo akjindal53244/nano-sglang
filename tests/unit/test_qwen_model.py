@@ -114,7 +114,7 @@ def test_stage_local_indices_and_hf_key_mapping(checkpoint):
 @pytest.mark.parametrize("size", [2, 4])
 def test_query_gate_pairs_survive_tp(checkpoint, monkeypatch, size):
     """Each rank owns whole [query, gate] pairs, even when KV heads are replicated."""
-    config = replace(checkpoint.model_config, num_qo_heads=8)
+    config = replace(checkpoint.model_config, reference=False)
     q = torch.arange(8 * 2 * 64).view(-1, 1).expand(-1, config.hidden_size)
     k = -torch.arange(2 * 64).view(-1, 1).expand(-1, config.hidden_size)
     for rank in range(size):
@@ -229,7 +229,7 @@ def test_bad_checkpoint_tensors_are_rejected(checkpoint, tmp_path):
             load_weights(model, str(tmp_path), config, ONE)
 
 
-def make_cpu_scheduler(checkpoint, model, rows, capacity):
+def make_cpu_scheduler(checkpoint, model, rows, capacity, dtype=torch.float32):
     """Use real caches and attention on CPU, without CUDA graphs."""
     config = checkpoint.model_config
     scheduler = object.__new__(Scheduler)
@@ -242,7 +242,7 @@ def make_cpu_scheduler(checkpoint, model, rows, capacity):
         config.head_dim,
         num_pages=capacity,
         page_size=1,
-        dtype=torch.float32,
+        dtype=dtype,
         device=scheduler.device,
     )
     scheduler.engine = SimpleNamespace(
@@ -250,7 +250,7 @@ def make_cpu_scheduler(checkpoint, model, rows, capacity):
         page_table=page_table,
         graph_runner=SimpleNamespace(pad_batch=lambda b: setattr(b, "padded_requests", b.requests)),
         attention=create_attention_backends("sdpa", config, cache, page_table, 1),
-        state_pool=RecurrentStatePool(config, model.num_linear_layers, rows, "cpu", torch.float32),
+        state_pool=RecurrentStatePool(config, model.num_linear_layers, rows, "cpu", dtype),
     )
     return scheduler
 
@@ -266,9 +266,9 @@ def test_tiny_logits_match_transformers_across_chunks_and_decode(
     # Bypass Transformers' optional CUDA dispatch and run its own PyTorch functions.
     for name in ("causal_conv1d_fn", "torch_chunk_gated_delta_rule"):
         monkeypatch.setattr(modeling_qwen3_5, name, inspect.unwrap(getattr(modeling_qwen3_5, name)))
-    config = checkpoint.model_config
+    config = replace(checkpoint, fp32_decoder=stream_weights).model_config
     with use_default_dtype(torch.bfloat16 if stream_weights else torch.float32):
-        model = DecoderForCausalLM(config, fp32_decoder=stream_weights)
+        model = DecoderForCausalLM(config)
     load_weights(model, checkpoint.model_path, config, ONE)
     hf = Qwen3_5ForConditionalGeneration(checkpoint.hf_config).eval()
     hf.load_state_dict(load_file(checkpoint.model_path + "/model.safetensors"))
@@ -389,21 +389,25 @@ def test_bf16_reductions_keep_single_request_shapes():
                 assert torch.equal(apply_per_request(gate, normalized, sizes)[rows], gate(expected))
 
 
-def test_gloo_batched_logits(tiny_qwen_path, tmp_path):
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_gloo_batched_logits(tiny_qwen_path, tmp_path, world_size):
     """Exercise real collectives on CPU, including a mixed-length batch and a resumed chunk."""
     torch.multiprocessing.spawn(
-        _compare_sharded_logits, args=(str(tiny_qwen_path), (tmp_path / "group").as_uri()), nprocs=2
+        _compare_sharded_logits,
+        args=(world_size, str(tiny_qwen_path), (tmp_path / "group").as_uri()),
+        nprocs=world_size,
     )
 
 
 @torch.no_grad()
-def _compare_sharded_logits(rank, path, rendezvous):
+def _compare_sharded_logits(rank, world_size, path, rendezvous):
     from nanosgl.distributed import set_parallel_info
 
     torch.set_num_threads(1)
-    torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
-    tp = DistributedInfo(rank, 2)
-    set_parallel_info(tp, tp)
+    torch.distributed.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=world_size
+    )
+    tp = DistributedInfo(rank, world_size)
     try:
         for name in ("causal_conv1d_fn", "torch_chunk_gated_delta_rule"):
             setattr(modeling_qwen3_5, name, inspect.unwrap(getattr(modeling_qwen3_5, name)))
@@ -411,12 +415,16 @@ def _compare_sharded_logits(rank, path, rendezvous):
         hf.load_state_dict(load_file(path + "/model.safetensors"))
         sequences = [[2, 7, 9, 16], [2, 8, 4, 9, 13, 10, 6]]
         expected = [hf(torch.tensor([ids]), use_cache=False).logits[0] for ids in sequences]
-        for reference in (False, True):
-            checkpoint = Config(path, reference=reference, tp_info=tp)
+
+        def run_schedule(shard, dtype, reference):
+            set_parallel_info(shard, shard)
+            checkpoint = Config(path, reference=reference, tp_info=shard)
             config = checkpoint.model_config
-            model = DecoderForCausalLM(config)
+            with use_default_dtype(dtype):
+                model = DecoderForCausalLM(config)
             load_weights(model, path, config, ONE)
-            scheduler = make_cpu_scheduler(checkpoint, model, rows=2, capacity=16)
+            scheduler = make_cpu_scheduler(checkpoint, model, rows=2, capacity=16, dtype=dtype)
+            outputs = []
             first, second = [
                 Request(i, ids[:-1], SamplingParams(), i) for i, ids in enumerate(sequences)
             ]
@@ -434,10 +442,20 @@ def _compare_sharded_logits(rank, path, rendezvous):
                 if batch.is_decode:
                     batch.input_ids = torch.tensor([sequences[r.uid][-1] for r in requests])
                 logits = model(batch, scheduler.engine.attention[phase])
-                for request, row in zip(requests, logits, strict=True):
-                    torch.testing.assert_close(
-                        row, expected[request.uid][request.scheduled_len - 1], atol=2e-6, rtol=1e-5
-                    )
+                outputs.append(logits)
+                for request in requests:
                     request.advance_after_forward()
+            return torch.cat(outputs)
+
+        # TP=2 splits the two KV heads. TP=4 gives each KV head to two ranks.
+        first, second = expected
+        targets = torch.stack([first[2], second[1], second[2], second[5], second[6], first[3]])
+        for reference in (False, True):
+            logits = run_schedule(tp, torch.float32, reference)
+            torch.testing.assert_close(logits, targets, atol=2e-6, rtol=1e-5)
+
+        single = run_schedule(ONE, torch.bfloat16, True)
+        sharded = run_schedule(tp, torch.bfloat16, True)
+        torch.testing.assert_close(sharded, single, atol=0, rtol=0)
     finally:
         torch.distributed.destroy_process_group()

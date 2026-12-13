@@ -157,9 +157,8 @@ class Batch:
     last_token_indices: torch.Tensor = field(init=False)  # [B] prefill rows for the LM head.
     kv_write_slots: torch.Tensor = field(init=False)  # [T] physical KV slots.
     padded_requests: list[Request] = field(init=False)
-    table_rows: torch.Tensor = field(
-        init=False
-    )  # [B] page_table, next_tokens and GDN rows, including graph padding.
+    # [B] page_table, next_tokens and GDN rows, including graph padding.
+    table_rows: torch.Tensor = field(init=False)
     sampling_args: BatchSamplingArgs = field(init=False)
     # One flag per real request. Snapshot it now because overlap can advance
     # a chunked request to its next chunk before this batch completes.

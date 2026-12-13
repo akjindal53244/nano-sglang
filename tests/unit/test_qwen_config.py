@@ -126,7 +126,10 @@ def test_architecture_and_runtime_options(qwen_config, tmp_path):
     """CLI and Python share hybrid defaults, leaving explicit limits alone."""
     qwen_config.save_pretrained(tmp_path)
     model_path = str(tmp_path)
-    config = Config(model_path).resolve_model_defaults()
+    direct = Config(model_path)
+    config = direct.resolve_model_defaults()
+    assert direct.model_config.reference == config.reference
+    assert not Config(model_path, fp32_decoder=True).model_config.reference
     assert config == parse_args(["--model", model_path]).resolve_model_defaults()
     assert (config.max_running_req, config.max_extend_tokens) == (32, 2048)
     assert (config.cache_type, config.attention_backend, config.cuda_graph_bs) == (

@@ -100,7 +100,7 @@ def compute_rope_frequencies(config: ModelConfig) -> tuple[torch.Tensor, float]:
             ramp = torch.clamp(ramp, 0, 1)
             return (inv_freq / factor) * ramp + inv_freq * (1 - ramp), amplitude
 
-    raise ValueError(f"Unsupported rope_scaling: {scaling}")
+    raise ValueError(f"Unsupported rope_parameters: {scaling}")
 
 
 class RotaryEmbedding:
@@ -196,6 +196,7 @@ class GemmaRMSNorm(nn.RMSNorm):
         # alone so a shard of 12 heads rounds like the original 24.
         if self.total_heads and x.size(1) < self.total_heads:
             local_heads = x.size(1)
+            # [T, local, D] -> [T, total, D] -> mean -> keep [T, local, 1].
             squares = F.pad(squares, (0, 0, 0, self.total_heads - local_heads))
             mean_square = squares.mean(-1, keepdim=True)[:, :local_heads]
         else:
@@ -485,7 +486,8 @@ class RotaryAttention(nn.Module):
     ) -> torch.Tensor:
         """x [T, H] -> [T, H]: project, rotate Q and K, then attend over each request's prefix."""
         if self.gated:
-            # Keep padding in the projection, then select the real rows with KV slots.
+            # Keep the padded GEMM height, then select T real rows with KV slots.
+            # Query and gate share [T, 2 * Hq * D]. K and V are each [T, Hkv * D].
             query_and_gate, k, v = (
                 apply_per_request(projection, x, request_lengths)[: len(batch.positions)]
                 for projection in (self.q_proj, self.k_proj, self.v_proj)
@@ -520,6 +522,7 @@ class RotaryAttention(nn.Module):
             # 24 heads of width 256 here, then o_proj maps 6144 features to 5120.
             output = output * gate.sigmoid()
             if batch.prefill_padding:
+                # Restore [T + pad, Hq, D] before flattening for the output projection.
                 output = F.pad(output, (0, 0, 0, 0, 0, batch.prefill_padding))
         return apply_per_request(self.o_proj, output.flatten(1), request_lengths)  # [T, H]
 
@@ -571,7 +574,6 @@ class DecoderForCausalLM(nn.Module):
         pp: DistributedInfo = DistributedInfo(0, 1),
         *,
         max_seq_len: int | None = None,
-        fp32_decoder: bool = False,
     ):
         """Build only this stage's layers and share one RoPE table across them."""
         super().__init__()
@@ -587,7 +589,7 @@ class DecoderForCausalLM(nn.Module):
             raise ValueError(f"Unsupported model architecture: {config.architecture}")
         self.reference = config.reference
         self.pp = pp
-        self.fp32_decoder = fp32_decoder
+        self.fp32_decoder = config.fp32_decoder
         first, last = pp.rank == 0, pp.rank == pp.size - 1
         self.embed_tokens = (
             VocabParallelEmbedding(config.vocab_size, config.hidden_size) if first else None
@@ -689,7 +691,7 @@ class DecoderForCausalLM(nn.Module):
             torch.distributed.recv(x, rank - 1)
             torch.distributed.recv(residual, rank - 1)
         # A shorter matrix can select a different BF16 reduction. Keep the
-        # projection shape fixed, while KV and recurrent state see real rows only.
+        # activation shapes [T + pad, H] fixed. KV and recurrent state see T real rows.
         pad = batch.prefill_padding
         if pad:
             x = F.pad(x, (0, 0, 0, pad))

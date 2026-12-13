@@ -345,7 +345,7 @@ def make_tiny_config(architecture="LlamaForCausalLM", tie=False, **sizes):
     }  # fmt: skip
     return SimpleNamespace(
         architecture=architecture, rms_norm_eps=1e-6, tie_word_embeddings=tie, num_experts=2,
-        reference=False, is_qwen3_5=False, layer_types=(),
+        reference=False, fp32_decoder=False, is_qwen3_5=False, layer_types=(),
         num_experts_per_tok=1, norm_topk_prob=True,
         **{**defaults, **sizes},
     )  # fmt: skip

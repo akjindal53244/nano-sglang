@@ -73,7 +73,7 @@ def tiny_qwen_path(tmp_path_factory):
             "num_hidden_layers": 4,
             "full_attention_interval": 4,
             "attn_output_gate": True,
-            "num_attention_heads": 6,
+            "num_attention_heads": 8,
             "num_key_value_heads": 2,
             "head_dim": 64,
             "linear_num_key_heads": 4,

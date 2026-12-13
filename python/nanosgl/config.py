@@ -35,7 +35,7 @@ FLASHINFER_USE_TENSOR_CORES = (
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """The numbers a decoder is built from, read from a Transformers config."""
+    """Checkpoint geometry and the numerical mode used by decoder layers."""
 
     num_layers: int
     num_qo_heads: int  # Query and output heads, before splitting across ranks.
@@ -63,6 +63,7 @@ class ModelConfig:
     linear_value_head_dim: int = 0
     vision_config: PretrainedConfig | None = None
     reference: bool = False
+    fp32_decoder: bool = False
 
     @property
     def is_qwen3_5(self) -> bool:
@@ -275,29 +276,15 @@ class Config:
         """Choose capacity and cache policy once the checkpoint architecture is known."""
         model_config = self.model_config
         attention_backend, graph_batch_sizes = self.attention_backend, self.cuda_graph_bs
-        reference = self.reference
-        if reference is None:
-            # Fast paged decode and packed batches change BF16 scores. Require
-            # an explicit backend or graph request to opt into those kernels.
-            reference = (
-                model_config.is_qwen3_5
-                and not self.fp32_decoder
-                and attention_backend in ("auto", "sdpa")
-                and not graph_batch_sizes
-            )
-        if reference and (
-            not model_config.is_qwen3_5
-            or self.fp32_decoder
-            or graph_batch_sizes
-            or attention_backend not in ("auto", "sdpa")
-        ):
-            raise ValueError("--reference requires Qwen3.5 with eager BF16 SDPA")
-        if self.fp32_decoder and (
+        reference = model_config.reference
+        if reference and self.fp32_decoder:
+            raise ValueError("Choose either --reference or --fp32-decoder")
+        if (reference or self.fp32_decoder) and (
             not model_config.is_qwen3_5
             or graph_batch_sizes
             or attention_backend not in ("auto", "sdpa")
         ):
-            raise ValueError("FP32 decoder requires Qwen3.5 with eager SDPA")
+            raise ValueError("Reference and FP32 modes require Qwen3.5 with eager SDPA")
         if model_config.is_qwen3_5:
             if self.dtype != torch.bfloat16:
                 raise ValueError("Qwen3.5 requires bfloat16 weights")
@@ -348,8 +335,18 @@ class Config:
 
     @cached_property
     def model_config(self) -> ModelConfig:
-        """The decoder's shape, derived once from hf_config."""
-        return replace(ModelConfig.from_hf(self.hf_config), reference=bool(self.reference))
+        """Resolve the same numerical mode for direct model construction and Engine."""
+        model = ModelConfig.from_hf(self.hf_config)
+        reference = self.reference
+        if reference is None:
+            # Enabling paged decode or graph capture opts into batched GEMMs.
+            reference = (
+                model.is_qwen3_5
+                and not self.fp32_decoder
+                and self.attention_backend in ("auto", "sdpa")
+                and not self.cuda_graph_bs
+            )
+        return replace(model, reference=reference, fp32_decoder=self.fp32_decoder)
 
     @cached_property
     def max_visual_tokens_per_item(self) -> int:
@@ -423,7 +420,12 @@ def parse_args(args: list[str]) -> Config:
         "--reference",
         action="store_true",
         default=None,
-        help="Qwen3.8 default. Compute projections one request at a time with eager SDPA and full-width TP math. Use --attn sdpa,fi for experimental batched decode with different scores.",
+        help=(
+            "Qwen3.5 family only (default for Qwen3.8). Run projections one request at a time "
+            "with eager SDPA and full-width TP math. Each chunk pads gate projections to the "
+            "full prompt length, so their cost grows quadratically for long prompts. "
+            "Use --attn sdpa,fi for experimental batched decode with different scores."
+        ),
     )
     parser.add_argument(
         "--fp32-decoder",

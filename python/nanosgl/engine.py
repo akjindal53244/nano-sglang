@@ -48,12 +48,12 @@ class BatchSamplingArgs:
     A missing tensor means the whole batch can skip that operation.
     """
 
-    temperatures: torch.Tensor | None  # None: every request is greedy.
+    temperatures: torch.Tensor | None  # Only used by the FlashInfer sampler.
     top_k: torch.Tensor | None = None
     top_p: torch.Tensor | None = None
     greedy_mask: torch.Tensor | None = None
     excluded: torch.Tensor | None = None  # [vocab] unusable tokens for this model.
-    reference_params: list[SamplingParams] | None = None
+    per_request_params: list[SamplingParams] | None = None
 
 
 def make_device_tensor(data: list, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -68,7 +68,8 @@ def prepare_sampling_args(
 ) -> BatchSamplingArgs:
     """Collect the batch's sampling settings as tensors, leaving out filters nobody uses."""
     # A partial prompt emits nothing. Treat its unused prediction as greedy
-    # so splitting a prompt cannot shift the random stream of its reply.
+    # so chunking a request that runs alone consumes no extra draws. In a
+    # batch, the sampled rows share a generator and draw in request order.
     sampling_params = [
         SamplingParams()
         if batch.is_prefill and request.is_intermediate_prefill
@@ -80,7 +81,7 @@ def prepare_sampling_args(
         return BatchSamplingArgs(temperatures=None)
 
     if reference:
-        return BatchSamplingArgs(temperatures=None, reference_params=sampling_params)
+        return BatchSamplingArgs(temperatures=None, per_request_params=sampling_params)
 
     MIN_TOP_P = MIN_TEMPERATURE = 1e-6
     temperature_values = [
@@ -115,8 +116,8 @@ def sample_with_torch(logits: torch.Tensor, params: SamplingParams) -> torch.Ten
         threshold = scores.topk(params.top_k).values[:, -1:]
         scores = scores.masked_fill(scores < threshold, -torch.inf)
     if params.top_p < 1:
-        # Discard the least likely tail. Scatter its mask back to token ID
-        # order so a fixed seed draws from the same bins as Transformers.
+        # For a single sample, multinomial draws one exponential per token.
+        # Restore ID order so the same seed pairs each token with the same noise.
         ordered, ids = scores.sort()
         discard = ordered.softmax(-1).cumsum(-1) <= 1 - params.top_p
         discard[:, -1] = False
@@ -131,11 +132,11 @@ def sample(logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
         # Broadcast [vocab] across all B rows. The out-of-place mask keeps the
         # raw scores intact for parity checks and reusable graph buffers.
         logits = logits.masked_fill(args.excluded, -torch.inf)
-    if args.reference_params is not None:
+    if args.per_request_params is not None:
         return torch.cat(
             [
                 sample_with_torch(row, params)
-                for row, params in zip(logits.split(1), args.reference_params, strict=True)
+                for row, params in zip(logits.split(1), args.per_request_params, strict=True)
             ]
         )
     if args.temperatures is None:
@@ -170,7 +171,7 @@ def prepare_batch(engine: Engine, batch: Batch, device: torch.device, vocab_size
     positions = list(
         chain(*(range(request.cached_len, request.scheduled_len) for request in requests))
     )
-    page_rows_per_token = list(
+    table_rows_per_token = list(
         chain(*([request.table_row] * request.num_new_tokens for request in requests))
     )
     batch.positions = make_device_tensor(positions, torch.int32, device)
@@ -195,9 +196,9 @@ def prepare_batch(engine: Engine, batch: Batch, device: torch.device, vocab_size
             torch.int32,
             device,
         )
-    page_rows = make_device_tensor(page_rows_per_token, torch.int64, device)
+    token_rows = make_device_tensor(table_rows_per_token, torch.int64, device)
     # Two [T] index tensors select T pairs from [request slots, context length].
-    batch.kv_write_slots = engine.page_table[page_rows, batch.positions.long()]
+    batch.kv_write_slots = engine.page_table[token_rows, batch.positions.long()]
     batch.table_rows = make_device_tensor(
         [request.table_row for request in requests], torch.int64, device
     )
@@ -424,7 +425,6 @@ class Engine:
                 config.model_config,
                 pp=config.pp_info,
                 max_seq_len=config.max_seq_len,
-                fp32_decoder=config.fp32_decoder,
             )
         load_weights(self.model, config.model_path, config.model_config, config.pp_info)
         self.state_pool = None

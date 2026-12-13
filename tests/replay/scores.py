@@ -9,7 +9,26 @@ import statistics
 from .inputs import EXAMPLES, MODEL, REVISION, thinking_config
 
 TOP_PREDICTIONS = 5
-SCORING_BATCH_SIZE = 64  # Up to 64 token rows × 248,320 vocabulary columns per log-softmax.
+EOS_IDS = (248046, 248044)
+END_THINKING_ID = 248069
+
+# The short-prompt dense score limits at a59d2ea. These are a separate diagnostic,
+# never a substitute for the exact verdict or for checking free generation.
+HISTORICAL_BOUNDS = {
+    "median": 0.06,
+    "max": 0.75,
+    "decode_max": 0.20,
+    "flip_max": 0.5,
+    "kl_mean": 0.001,
+    "kl_max": 0.05,
+}
+
+
+def inside_historical_bounds(row):
+    return all(row[key] <= bound for key, bound in HISTORICAL_BOUNDS.items())
+
+
+SCORE_TILE_ROWS = 64  # Up to 64 token rows × 248,320 vocabulary columns per log-softmax.
 
 
 def record_token_scores(logits, targets, target_logprobs, top_five):
@@ -31,8 +50,8 @@ def record_token_scores(logits, targets, target_logprobs, top_five):
 
 def score_prompt_tokens(head, hidden, targets, target_logprobs, top_five):
     """Project prompt rows in tiles, including a chunk's last row if it predicts more input."""
-    for start in range(0, len(targets), SCORING_BATCH_SIZE):
-        tile = slice(start, start + SCORING_BATCH_SIZE)
+    for start in range(0, len(targets), SCORE_TILE_ROWS):
+        tile = slice(start, start + SCORE_TILE_ROWS)
         # Keep only one tile of [tokens, vocab] scores on the GPU at a time.
         record_token_scores(head(hidden[tile]), targets[tile], target_logprobs, top_five)
 
@@ -76,12 +95,12 @@ def estimate_kl_lower_bound(reference: dict[int, float], candidate: dict[int, fl
         {token: math.exp(value) for token, value in row.items()} for row in (reference, candidate)
     )
     shared = p.keys() & q.keys()
-    shared_kl = sum(p[token] * (reference[token] - candidate[token]) for token in shared)
+    shared_kl = math.fsum(p[token] * (reference[token] - candidate[token]) for token in shared)
     exclusive_count = TOP_PREDICTIONS - len(shared)
-    p_only, q_only = (sum(row[token] for token in row.keys() - shared) for row in (p, q))
+    p_only, q_only = (math.fsum(row[token] for token in row.keys() - shared) for row in (p, q))
     # Give the unobserved tail slight extra mass for FP32 softmax rounding.
     # This conservative KL estimate never enters the equality checks.
-    p_tail, q_tail = (max(1 - sum(row.values()), 0.0) + 1e-5 for row in (p, q))
+    p_tail, q_tail = (max(1 - math.fsum(row.values()), 0.0) + 1e-5 for row in (p, q))
     p_rest, q_rest = p_only + p_tail, q_only + q_tail
     # x is the candidate's mass on reference-only tokens. y is the converse.
     x = min(exclusive_count * min(q.values()), q_tail, q_rest * p_only / p_rest)
@@ -166,7 +185,7 @@ def compare_replies(reference, result, reference_name, result_name):
     return row
 
 
-def compare_generation_results(reference, result):
+def compare_with_transformers(reference, result):
     row = compare_replies(reference, result, "transformers", "nanosgl")
     prompt = reference["prompt_ids"]
     if not prompt or not row["prompt_ids_match"]:
@@ -175,18 +194,20 @@ def compare_generation_results(reference, result):
     # Greedy includes every prompt prediction. Sampling replays only generated
     # targets, because the same prompt has already been scored in the greedy run.
     prompt_targets = prompt[1:] if greedy else []
-    row["replayed"] = not greedy and not row["same_ids"]
+    row["replayed"] = not row["same_ids"] and "replay" in result
     trace = result["replay"] if row["replayed"] else result
     if trace["generated_ids"] != reference["generated_ids"]:
         return dict(row, scores_match=False, error="Different generated token IDs")
 
     for run in (reference, result):
         tokens = run["generated_ids"]
-        if not tokens or (tokens[-1] in (248046, 248044)) != (run["stop_reason"] == "eos"):
+        if not tokens or (tokens[-1] in EOS_IDS) != (run["stop_reason"] == "eos"):
             raise ValueError("Inconsistent end of generation")
         validate_token_scores(prompt_targets + tokens, run["logprobs"], run["top5"])
     if row["replayed"]:
-        validate_token_scores(trace["generated_ids"], trace["logprobs"], trace["top5"])
+        validate_token_scores(
+            prompt_targets + trace["generated_ids"], trace["logprobs"], trace["top5"]
+        )
     # The final prompt row predicts the first generated token.
     return row | summarize_scores(reference, trace, prefill=len(prompt_targets) + 1)
 
@@ -221,37 +242,39 @@ def summarize_scores(reference, result, prefill, count=None):
     }
 
 
-def write_parity_report(results, output_dir, mode):
+def write_parity_report(results, output_dir, mode, *, serving=False):
     """Write the same measured values for one example or the whole suite."""
     import json
 
     effort = thinking_config["reasoning_effort"]
-    print(f"Comparing {MODEL} · {mode} · {effort}")
-    rows = [compare_generation_results(run["transformers"], run["nanosgl"]) for run in results]
+    execution_mode = "serving" if serving else "reference"
+    print(f"Comparing {MODEL} · {mode} · {effort} · {execution_mode}")
+    rows = [compare_with_transformers(run["transformers"], run["nanosgl"]) for run in results]
     lines = [
         f"# {MODEL} · {mode} · {effort}",
         "",
-        f"BF16 · {REVISION} · Transformers vs nanosgl",
+        f"BF16 · {REVISION} · Transformers vs nanosgl {execution_mode}",
         "",
         "Scores include EOS. Log-probability errors are absolute differences in nats.",
+        "When free replies differ, scores use a separate replay of the Transformers tokens.",
         "Greedy scores cover the whole prompt after the first token and all generated tokens."
         if mode == "greedy"
         else "Scores cover the generated tokens on Transformers histories. Answers come from independent samples.",
         "",
     ]
     table = [
-        "| Input | Seed | Exact log-probabilities | Max prefill | Max decode | Exact top 5 | Same generated IDs | Same answer |",
-        "|---|---:|---:|---:|---:|---:|---|---|",
+        "| Input | Seed | Exact log-probabilities | Max prefill | Max decode | Exact top 5 | Within historical score bounds | Same generated IDs | Same answer |",
+        "|---|---:|---:|---:|---:|---:|---|---|---|",
     ]
     for row in rows:
         example_name, seed = row["example_name"], row["seed"]
         if "error" in row:
-            table.append(f"| {example_name} | {seed} | **Failed** | {row['error']} | | | | |")
+            table.append(f"| {example_name} | {seed} | **Failed** | {row['error']} | | | | | |")
             continue
         table.append(
             f"| {example_name} | {seed if seed is not None else '–'} | {row['exact_logprobs']}/{row['positions']} | "
             f"{row['prefill_max']:.7g} | {row['decode_max']:.7g} | {row['top5_exact']} | "
-            f"{row['same_ids']} | {row['same_answer']} |"
+            f"{inside_historical_bounds(row)} | {row['same_ids']} | {row['same_answer']} |"
         )
     lines.extend(table)
     fixed_answers = [row for row in rows if row["expected"] is not None]
@@ -285,8 +308,12 @@ def write_parity_report(results, output_dir, mode):
     return int(
         any(
             not row["complete"]
-            or not row["scores_match"]
-            or (mode == "greedy" and not row["same_answer"])
+            or "error" in row
+            or not (inside_historical_bounds(row) if serving else row["scores_match"])
+            or (
+                mode == "greedy"
+                and not (row["same_ids"] and row["same_stop"] and row["same_answer"])
+            )
             for row in rows
         )
     )
@@ -295,14 +322,13 @@ def write_parity_report(results, output_dir, mode):
 def write_reasoning_report(results, output_dir):
     """Count only independently sampled reasoning, never the forced replay."""
     # Qwen provides the opening tag in the prompt, so only </think> is generated.
-    end_thinking_id = 248069
     counts = {}
     for run in results:
         for library, result in run.items():
             request = result["request"]
             generated_ids = result["generated_ids"]
             count = (
-                generated_ids.index(end_thinking_id) if end_thinking_id in generated_ids else None
+                generated_ids.index(END_THINKING_ID) if END_THINKING_ID in generated_ids else None
             )
             counts.setdefault((request["example_name"], library), {})[request["seed"]] = count
 

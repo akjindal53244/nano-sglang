@@ -13,7 +13,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests.replay.inputs import EXAMPLES, REVISION, prepare_generation_request
-from tests.replay.scores import compare_generation_results
+from tests.replay.scores import compare_with_transformers
 from tests.replay.sglang import compare_with_sglang
 
 REPORT = Path(__file__).resolve().parents[1] / "docs/parity"
@@ -31,6 +31,7 @@ def load_runs(results, comparisons):
         if [(row["example_name"], row["seed"]) for row in rows] != expected:
             raise ValueError(f"Expected all six inputs in order for each seed in {mode}.json")
         sglang_rows = []
+        comparisons[mode] = []
         for row in rows:
             seed = row["seed"]
             suffix = "greedy" if seed is None else f"sample-{seed}"
@@ -47,13 +48,11 @@ def load_runs(results, comparisons):
                 raise ValueError(f"Input or settings changed since {names[0]}")
             if seed is not None and sglang["example_order"] != list(EXAMPLES):
                 raise ValueError(f"Different SGLang sample order in {names[2]}")
-            if compare_generation_results(transformers, nanosgl) != row:
-                raise ValueError(f"Rebuild {mode}.json before exporting {names[0]}")
+            comparisons[mode].append(compare_with_transformers(transformers, nanosgl))
             for library, reference in (("transformers", transformers), ("nanosgl", nanosgl)):
                 sglang_rows.append({"reference": library, **compare_with_sglang(reference, sglang)})
             yield from zip(names, traces, strict=True)
-        if sglang_rows != comparisons[f"sglang-{mode}-comparison"]:
-            raise ValueError(f"Rebuild sglang-{mode}-comparison.json before exporting")
+        comparisons[f"sglang-{mode}-comparison"] = sglang_rows
 
 
 def collect_evidence(results: Path):
@@ -95,7 +94,20 @@ def collect_evidence(results: Path):
         text = tokenizer.decode([token_id], skip_special_tokens=False)
         # Some top-five candidates are only a fragment of a UTF-8 character.
         tokens[token_id] = tokenizer.id_to_token(token_id) if "�" in text else text
-    return {"runs": runs, "comparisons": comparisons, "tokens": tokens, "chunks": chunks}
+    modes = {
+        trace.get("execution_mode", "reference")
+        for name, trace in runs.items()
+        if "/nanosgl-" in name
+    }
+    if len(modes) != 1:
+        raise ValueError("Cannot combine serving and reference results in one report")
+    return {
+        "execution_mode": modes.pop(),
+        "runs": runs,
+        "comparisons": comparisons,
+        "tokens": tokens,
+        "chunks": chunks,
+    }
 
 
 def write_standalone_report(script, output):
@@ -146,7 +158,7 @@ def main():
     else:
         evidence = collect_evidence(args.output_dir)
         if not args.publish:
-            evidence["local"] = True  # Saved traces don't identify the GPU or CUDA build.
+            evidence["local"] = True
         raw = json.dumps(evidence, separators=(",", ":"), allow_nan=False).encode()
         encoded = base64.b64encode(gzip.compress(raw, mtime=0)).decode()
         script = f'window.parityData = "{encoded}";\n'

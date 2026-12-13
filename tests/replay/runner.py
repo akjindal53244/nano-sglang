@@ -1,10 +1,15 @@
 """Collect raw Qwen scores with the same request and independent generation in each library."""
 
 import json
+import platform
+import subprocess
+from functools import cache
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from unittest.mock import patch
 
 from .inputs import MODEL, REVISION, prepare_input_messages
-from .scores import SCORING_BATCH_SIZE, record_token_scores, score_prompt_tokens
+from .scores import SCORE_TILE_ROWS, record_token_scores, score_prompt_tokens
 
 
 def decode_final_answer(tokenizer, token_ids):
@@ -55,9 +60,9 @@ def generate_with_transformers(model, processor, request):
         score_prompt_tokens(
             model.lm_head, prompt_hidden[:-1], prompt_ids[1:], target_logprobs, top_five
         )
-    for start in range(0, len(generated_tokens), SCORING_BATCH_SIZE):
+    for start in range(0, len(generated_tokens), SCORE_TILE_ROWS):
         # Join one [1, vocab] row per step into [steps, vocab] in token order.
-        steps = slice(start, start + SCORING_BATCH_SIZE)
+        steps = slice(start, start + SCORE_TILE_ROWS)
         record_token_scores(
             torch.cat(generation.logits[steps]),
             generated_tokens[steps],
@@ -76,7 +81,37 @@ def generate_with_transformers(model, processor, request):
     }
 
 
+@cache
+def execution_environment():
+    """Record the actual runtime without changing any library's inference options."""
+    import torch
+
+    packages = {}
+    for name in ("torch", "transformers", "fla-core", "flashinfer-python", "sglang"):
+        try:
+            packages[name] = version(name)
+        except PackageNotFoundError:
+            continue
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=Path(__file__).parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        commit = None
+    return {
+        "python": platform.python_version(),
+        "packages": packages,
+        "commit": commit,
+        "cuda": torch.version.cuda,
+        "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else None,
+    }
+
+
 def save_generation_result(output_path, result):
+    result.setdefault("environment", execution_environment())
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(result, allow_nan=False, separators=(",", ":")) + "\n")
     print(
@@ -126,7 +161,7 @@ def generate_with_nanosgl(llm, prompt, request, *, replay_ids=None):
     model = llm.scheduler.engine.model
     sample = engine.sample
     prompt_ids = prompt.input_ids if isinstance(prompt, MediaPrompt) else prompt
-    include_prompt = request["seed"] is None and replay_ids is None
+    include_prompt = request["seed"] is None
     target_logprobs, top_five, generated_ids = [], [], []
     emits_token = False
 
@@ -202,7 +237,7 @@ def generate_with_nanosgl(llm, prompt, request, *, replay_ids=None):
     return result
 
 
-def run_nanosgl(pending_runs):
+def run_nanosgl(pending_runs, *, reference):
     import torch
     from huggingface_hub import snapshot_download
     from nanosgl.llm import LLM
@@ -211,7 +246,7 @@ def run_nanosgl(pending_runs):
     checkpoint = snapshot_download(
         MODEL, revision=REVISION, allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.txt"]
     )
-    with torch.inference_mode(), LLM(checkpoint, reference=True) as llm:
+    with torch.inference_mode(), LLM(checkpoint, reference=reference) as llm:
         for request, output_path, saved_reply, reference_token_ids in pending_runs:
             print(f"Running {output_path.stem} · {request['example_name']}", flush=True)
             input_messages = prepare_input_messages(request["example_name"])
@@ -220,9 +255,16 @@ def run_nanosgl(pending_runs):
                 prompt_ids = prompt.input_ids if isinstance(prompt, MediaPrompt) else prompt
                 if prompt_ids != saved_reply["prompt_ids"]:
                     raise ValueError(f"Prompt changed since {output_path}. Rerun without --reuse.")
-            result = saved_reply or generate_with_nanosgl(llm, prompt, request)
+            if saved_reply is None:
+                result = generate_with_nanosgl(llm, prompt, request)
+                result["execution_mode"] = "reference" if reference else "serving"
+            else:
+                result = saved_reply
+                # Extending a historical trace must not re-date its original free generation.
+                result.setdefault("environment", None)
             if reference_token_ids and reference_token_ids != result["generated_ids"]:
                 result["replay"] = generate_with_nanosgl(
                     llm, prompt, request, replay_ids=reference_token_ids
                 )
+                result["replay"]["environment"] = execution_environment()
             save_generation_result(output_path, result)

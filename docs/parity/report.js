@@ -22,7 +22,7 @@ const libraries = Object.keys(labels);
 const pairs = {
   transformers: ["transformers", "nanosgl"],
   sglang: ["nanosgl", "sglang"],
-  independent: ["transformers", "sglang"]
+  "transformers-sglang": ["transformers", "sglang"]
 };
 const titles = {france: "France", "kv-cache": "KV cache", "financial-report": "Financial report",
   mallard: "Mallard", PIA26811: "Phobos transit", candy: "Candy"};
@@ -142,7 +142,8 @@ function renderErrorChart() {
   }
   const series = ["sglang", "transformers"].map((library, column) => {
     const other = getRun(library, input);
-    return reference.logprobs.slice(0, comparisons[column].positions)
+    const scored = comparisons[column].replayed ? reference.replay : reference;
+    return scored.logprobs.slice(0, comparisons[column].positions)
       .map((score, index) => Math.abs(score - other.logprobs[index]));
   });
   const maximum = Math.max(...series[0]);
@@ -227,7 +228,8 @@ function renderOverview() {
     : (view.pair === "transformers" ? "Scores include prompt targets, reasoning, final answers and EOS."
       : "Scores cover identical text histories and targets only. SGLang does not expose the visual tensors.");
   const setup = evidence.local ? "Local run" : "RTX PRO 6000 Blackwell";
-  return heading("Qwen3.8-27B parity", `BF16 &nbsp; · &nbsp; ${setup} <span class="metadata">xhigh reasoning &nbsp; · &nbsp; Single request</span>`) +
+  const execution = evidence.execution_mode === "serving" ? "Serving" : "Reference";
+  return heading("Qwen3.8-27B parity", `BF16 &nbsp; · &nbsp; ${execution} mode &nbsp; · &nbsp; ${setup} <span class="metadata">xhigh reasoning &nbsp; · &nbsp; Single request</span>`) +
     `<section class="panel hero"><div class="summaries"><h2>Identical replies</h2>
      <p>Every generated token, including reasoning</p>
      ${renderSummary("transformers")}${renderSummary("sglang")}</div>
@@ -606,17 +608,20 @@ function bindExplorer() {
 function renderMethod() {
   const request = getRun("transformers").request;
   const sampled = getRun("transformers", "france", seeds[0]).request;
-  const command = "python tests/parity.py --libraries transformers nanosgl sglang";
+  const serving = evidence.execution_mode === "serving";
+  const suffix = serving ? " --serving" : "";
+  const command = "python tests/parity.py --libraries transformers nanosgl sglang" + suffix;
   const commands = {
     "Collect greedy generations": command,
     "Sample independently and replay the reference": command + " --temperature 1",
     "Rebuild both comparisons and the standalone HTML from saved runs":
-      "python tests/parity.py --reuse transformers nanosgl sglang\npython tests/parity.py --temperature 1 --reuse transformers nanosgl sglang\npython tests/build_parity_report.py"
+      `python tests/parity.py --reuse transformers nanosgl sglang${suffix}\npython tests/parity.py --temperature 1 --reuse transformers nanosgl sglang${suffix}\npython tests/build_parity_report.py${serving ? " --output-dir .parity/qwen38-serving" : ""}`
   };
   return `<div class="heading"><div><h1>Method & data</h1>
-    <p>${count(Object.keys(evidence.runs).length)} independent generations · ${evidence.comparisons.sampling.filter(row => row.replayed).length} additional replays · Single GPU</p></div></div>
+    <p>${count(Object.keys(evidence.runs).length)} independent generations · ${Object.values(evidence.runs).filter(run => run.replay).length} additional replays · Single GPU</p></div></div>
     <section class="method panel"><aside>
     <h2>Run configuration</h2><dl>${joinHTML(Object.entries({
+      "nanosgl mode": serving ? "Serving" : "BF16 reference",
       Checkpoint: request.model, Revision: request.revision, Weights: "BF16",
       ...evidence.local ? {} : {GPU: "RTX PRO 6000 Blackwell", PyTorch: "2.14.1 · CUDA 13.2"},
       Transformers: getRun("transformers").version, SGLang: getRun("sglang").version,
@@ -627,7 +632,8 @@ function renderMethod() {
     <button id="raw">Export all traces</button></aside>
     <article>
     <h2>What the numbers mean</h2>
-    <p>Each engine receives the same messages, with its own preprocessing and standard generation path. Transformers uses AutoProcessor and AutoModelForMultimodalLM with automatic device placement. SGLang uses its stock Engine. nanosgl uses eager SDPA and a 2,048-token prefill budget. These runs test one request at a time.</p>
+    <p>Each engine generates its own replies. Transformers uses AutoProcessor and AutoModelForMultimodalLM. SGLang uses its stock Engine. nanosgl uses ${serving ? "batched projections and paged FlashInfer decode" : "per-request projections and eager SDPA"} with a 2,048-token prefill budget.</p>
+    <p>nanosgl and Transformers share the template, processor, position builder, vision tower, FLA kernels, prompt scorer and SDPA prefill. Matching scores check how the decoder puts these components together. They cannot rule out a shared defect.</p>
     <h3>Identical replies and correct answers</h3>
     <p>Identical replies require every generated ID to match, including reasoning and EOS. Accuracy checks only the answer after <code>&lt;/think&gt;</code>, trimming outer whitespace. Five inputs have fixed answers. The KV cache explanation has no unique wording. The reasoning count excludes the closing marker.</p>
     <h3>Which scores can be compared?</h3>
@@ -635,9 +641,10 @@ function renderMethod() {
     <p>At temperature 1, each library draws independently. The same seed can yield different samples. When outputs differ, nanosgl separately scores the generated Transformers IDs. That replay measures score agreement and never replaces an answer. SGLang does not replay. A small sample cannot establish distributional equivalence.</p>
     <h3>Exact equality and uncertainty</h3>
     <p>Exact counts compare the saved values with no tolerance. Top one compares the first-ranked ID. Exact top five requires all five ordered IDs and scores. The exported KL lower bound uses shared predictions and bounds the missing probability mass. The flip margin measures how strongly two rankings favor different top choices. Full vocabulary logits were not saved.</p>
-    <h3>Findings from the published runs</h3>
-    <p>In <a href="${linkTo({page:"tokens", mode:"greedy", input:"france", pair:"independent", source:"compare", score:18})}">France at score 18</a>, Qwen’s reasoning template supplied the word <code> validate</code>. Both engines preferred <code> but</code>. Changing the rest of the prompt left the prediction unchanged. The 0.624664-nat score difference is already visible in the logits. Separate experiments found that layer 0 normalization and projection rounding each change this score. All 33 generated tokens matched.</p>
-    <p>In the published financial run all three engines answer 108000. The largest gap occurs inside the prompt. A direct Transformers forward pass reproduced all 9,951 prompt scores. SGLang reproduced its own prompt scores across five seeds. The operation that first diverges remains unknown.</p>
+    <h3>Findings from the published reference runs</h3>
+    <p>The 33,991 greedy targets include 10,631 text and control tokens in prompts, 21,828 visual placeholders and 1,532 generated tokens. Placeholder scores probe hidden states. They do not measure language quality.</p>
+    <p>In <a href="${linkTo({page:"tokens", mode:"greedy", input:"france", pair:"transformers-sglang", source:"compare", score:18})}">France at score 18</a>, Qwen’s reasoning template supplied the word <code> validate</code>. Both engines preferred <code> but</code>. Changing the rest of the prompt left the prediction unchanged. The 0.624664-nat score difference is already visible in the logits. Separate experiments found that layer 0 normalization and projection rounding each change this score. All 33 generated tokens matched.</p>
+    <p>All three engines answered 108000. The largest target error was 17.814 nats at score 1,562. The largest KL lower bound, 4.004 nats, occurred at <a href="${linkTo({page:"tokens", mode:"greedy", input:"financial-report", pair:"transformers-sglang", source:"compare", score:2688})}">score 2,688</a>. The SGLang comparison exceeds the earlier dense-model bounds. The cause is unresolved.</p>
     <p>SGLang reports placeholder IDs as zero and does not return processed visual tensors. Its video prompt contains 35 temporal pairs. The other two libraries form 36. Cross-library visual scores involving SGLang remain unverified.</p>
     <h2>Reproduce the report</h2><p>Run from the repository root in the project environment with SGLang installed. Keep input order unchanged because SGLang seeds the engine once per seed.</p>
     ${joinHTML(Object.entries(commands), ([name, command]) =>

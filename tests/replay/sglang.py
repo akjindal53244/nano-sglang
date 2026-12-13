@@ -2,7 +2,13 @@
 
 from .inputs import EXAMPLES, MODEL, REVISION, prepare_input_messages
 from .runner import decode_final_answer, save_generation_result
-from .scores import TOP_PREDICTIONS, compare_replies, summarize_scores, validate_token_scores
+from .scores import (
+    TOP_PREDICTIONS,
+    compare_replies,
+    inside_historical_bounds,
+    summarize_scores,
+    validate_token_scores,
+)
 
 
 def extract_token_scores(result, tokenizer):
@@ -106,6 +112,28 @@ def run_sglang(runs, saved_results):
     # in order without overwriting the saved results. Greedy inputs are independent.
     pending = [runs[i] for i in missing] if seed is None else runs[: missing[-1] + 1]
     with sglang.Engine(model_path=checkpoint, **engine_options) as engine:
+        # Only record inference settings. A full ServerArgs dump can include secrets.
+        resolved = engine.server_args.resolved_dict()
+        options = {
+            name: resolved[name]
+            for name in (
+                "attention_backend",
+                "prefill_attention_backend",
+                "decode_attention_backend",
+                "linear_attn_backend",
+                "linear_attn_prefill_backend",
+                "linear_attn_decode_backend",
+                "mamba_ssm_dtype",
+                "chunked_prefill_size",
+                "disable_cuda_graph",
+                "disable_radix_cache",
+                "disable_overlap_schedule",
+                "dtype",
+                "tp_size",
+                "random_seed",
+            )
+            if name in resolved
+        }
         for request, path in pending:
             print(f"Running {path.stem} · {request['example_name']}", flush=True)
             report = generate_with_sglang(engine, tokenizer, request)
@@ -118,7 +146,11 @@ def run_sglang(runs, saved_results):
             save_generation_result(
                 path,
                 dict(
-                    report, version=sglang.__version__, request=request, example_order=example_order
+                    report,
+                    version=sglang.__version__,
+                    request=request,
+                    example_order=example_order,
+                    server_args=options,
                 ),
             )
 
@@ -164,6 +196,10 @@ def write_sglang_report(results, output_dir, mode):
             if library in run:
                 row = compare_with_sglang(run[library], run["sglang"])
                 rows.append(dict(reference=library, **row))
+                if "positions" in row:
+                    print(
+                        f"  Exact scores: {row['scores_match']} · shared scores inside historical dense bounds: {inside_historical_bounds(row)}"
+                    )
                 print(
                     f"SGLang vs {library} · {row['example_name']} · same answer {row['same_answer']} · same IDs {row['same_ids']}"
                 )

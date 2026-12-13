@@ -30,7 +30,7 @@ def test_prompt_scoring_in_tiles_keeps_all_targets(monkeypatch):
     """The last small tile still includes a target outside the top five."""
     logits = torch.arange(18).view(3, 6).bfloat16()
     targets = torch.tensor([5, 2, 0])
-    monkeypatch.setattr(scores, "SCORING_BATCH_SIZE", 2)
+    monkeypatch.setattr(scores, "SCORE_TILE_ROWS", 2)
     actual, top_five = [], []
     scores.score_prompt_tokens(torch.nn.Identity(), logits, targets, actual, top_five)
     expected = logits.float().log_softmax(-1)
@@ -185,7 +185,6 @@ def test_nanosgl_scores_each_prediction_once(chunks, visual, mode):
             emitted.append(token)
         return [{"token_ids": emitted}]
 
-    include_prompt = mode != "replay"
     model = decoder
     scheduler = SimpleNamespace(engine=SimpleNamespace(model=model))
     tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda _: 248069)
@@ -202,8 +201,6 @@ def test_nanosgl_scores_each_prediction_once(chunks, visual, mode):
         assert result["stop_reason"] == ("eos" if mode == "eos" else "length")
     actual, top_rows = result["logprobs"], result["top5"]
     expected = logits.log_softmax(-1)[range(len(logits)), next_tokens]
-    if not include_prompt:
-        expected = expected[len(prompt) - 1 :]
     torch.testing.assert_close(torch.tensor(actual), expected)
     assert len(top_rows) == len(actual)
     assert all(tokens[0] == 0 for tokens, _ in top_rows)

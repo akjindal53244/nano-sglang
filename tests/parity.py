@@ -1,6 +1,6 @@
 """Compare Qwen3.8-27B with xhigh thinking on six fixed conversations.
 
-The default run compares greedy Transformers and nanosgl replies in .parity/qwen38.
+Default: greedy Transformers vs nanosgl reference mode. Use --serving for batched math and paged decode.
 Use --temperature 1 for one draw per seed. See tests/README.md for report files.
 
 python tests/parity.py
@@ -48,8 +48,15 @@ def parse_arguments(argv):
         default=8192,
         help="Token budget per reply, including reasoning. Defaults to %(default)s.",
     )
-    parser.add_argument("--output-dir", type=Path, default=Path(".parity/qwen38"))
+    parser.add_argument(
+        "--serving",
+        action="store_true",
+        help="Test normal nanosgl serving instead of BF16 reference mode",
+    )
+    parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args(argv)
+    if args.output_dir is None:
+        args.output_dir = Path(".parity/qwen38-serving" if args.serving else ".parity/qwen38")
     if args.command and not args.example_name:
         parser.error("Choose an example or list")
     if len(set(args.seeds)) != len(args.seeds):
@@ -84,6 +91,10 @@ def prepare_runs(args):
                     raise SystemExit(f"Missing reference {path}")
                 continue
             result = json.loads(path.read_text())
+            if library == "nanosgl" and result.get("execution_mode", "reference") != (
+                "serving" if args.serving else "reference"
+            ):
+                raise SystemExit(f"Different nanosgl execution mode in {path}")
             if result.get("request") != request:
                 raise SystemExit(f"Different request in {path}")
             if library == "sglang" and seed is not None:
@@ -124,9 +135,9 @@ def run_models(args):
         for request, output_paths in runs:
             output_path = output_paths["nanosgl"]
             saved_reply = saved_results.get(output_path)
-            # Only sampling may need an extra pass to score the reference tokens.
+            # A free reply may diverge. Score identical histories on a separate pass.
             reference_token_ids = None
-            if request["seed"] is not None and "transformers" in output_paths:
+            if "transformers" in output_paths:
                 path = output_paths["transformers"]
                 reference = saved_results.get(path) or json.loads(path.read_text())
                 reference_token_ids = reference["generated_ids"]
@@ -138,7 +149,7 @@ def run_models(args):
                 continue
             nanosgl_runs.append((request, output_path, saved_reply, reference_token_ids))
         if nanosgl_runs:
-            run_nanosgl(nanosgl_runs)
+            run_nanosgl(nanosgl_runs, reference=not args.serving)
 
     if "sglang" in args.libraries:
         for seed in args.seeds:
@@ -165,7 +176,7 @@ def write_reports(args, result_paths):
     if "sglang" in args.libraries and len(args.libraries) > 1:
         write_sglang_report(results, output_dir, mode)
     if {"transformers", "nanosgl"} <= args.libraries:
-        return write_parity_report(results, output_dir, mode)
+        return write_parity_report(results, output_dir, mode, serving=args.serving)
     return 0
 
 
@@ -181,6 +192,8 @@ def main(argv=None):
         f"{args.output_dir.resolve()}",
         flush=True,
     )
+    if "nanosgl" in args.libraries:
+        print("nanosgl mode:", "serving" if args.serving else "reference", flush=True)
     result_paths = run_models(args)
     return write_reports(args, result_paths)
 

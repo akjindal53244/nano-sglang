@@ -20,7 +20,7 @@ from tests.replay.inputs import (
     prepare_input_messages,
     thinking_config,
 )
-from tests.replay.scores import compare_generation_results
+from tests.replay.scores import compare_with_transformers
 
 
 def test_published_html_matches_comparisons(tmp_path):
@@ -170,26 +170,26 @@ def make_generation_result(seed=None):
 def test_exact_greedy_checks_every_position_and_eos():
     reference = make_generation_result()
     result = deepcopy(reference)
-    row = compare_generation_results(reference, result)
+    row = compare_with_transformers(reference, result)
     assert row["scores_match"] and row["prefill"] == 2 and row["decode"] == 1
     for index in range(3):
         changed = deepcopy(reference)
         changed["logprobs"][index] -= 1e-7
         changed["top5"][index][1][0] -= 1e-7
-        row = compare_generation_results(reference, changed)
+        row = compare_with_transformers(reference, changed)
         assert not row["scores_match"]
         assert row["max"] == pytest.approx(1e-7)
         assert row["top5_max"] == pytest.approx(1e-7)
         assert row["top1"] == 3 and row["top5_exact"] == 2
     result["top5"][1][0][-1] = 1000
-    assert not compare_generation_results(reference, result)["scores_match"]
+    assert not compare_with_transformers(reference, result)["scores_match"]
     result = make_generation_result()
     result["stop_reason"] = "length"
     with pytest.raises(ValueError, match="generation"):
-        compare_generation_results(reference, result)
+        compare_with_transformers(reference, result)
     result = make_generation_result()
     result["generated_ids"][0] = 8
-    row = compare_generation_results(reference, result)
+    row = compare_with_transformers(reference, result)
     assert not row["scores_match"] and not row["same_ids"]
     assert row["nanosgl_correct"] and row["transformers_correct"]
 
@@ -201,7 +201,7 @@ def test_sampled_replay_does_not_replace_free_answer():
     result["top5"][0][0][0] = 99
     result["answer"] = "Lyon"
     result["replay"] = reference
-    row = compare_generation_results(reference, result)
+    row = compare_with_transformers(reference, result)
     assert row["scores_match"] and not row["same_answer"] and not row["same_ids"]
     assert row["nanosgl_answer"] == "Lyon"
     assert row["expected"] == "Paris"
@@ -366,5 +366,44 @@ def test_sampled_reuse_only_scores_missing_reference(tmp_path, monkeypatch):
     )
     parity.run_models(args)
     collect.assert_called_once_with(
-        [(reference["request"], path, sample, reference["generated_ids"])]
+        [(reference["request"], path, sample, reference["generated_ids"])], reference=True
     )
+
+
+def test_greedy_replay_measures_scores_without_hiding_a_wrong_reply(tmp_path):
+    reference = make_generation_result()
+    result = deepcopy(reference)
+    result["execution_mode"] = "serving"
+    result["generated_ids"][0] = 9
+    result["answer"] = "Lyon"
+    result["top5"][1][0][0] = 9
+    result["replay"] = {key: reference[key] for key in ("generated_ids", "logprobs", "top5")}
+    row = compare_with_transformers(reference, result)
+    assert row["replayed"] and row["scores_match"] and row["positions"] == 3
+    assert not row["same_ids"] and not row["same_answer"]
+    assert (
+        parity.write_parity_report(
+            [{"transformers": reference, "nanosgl": result}], tmp_path, "greedy", serving=True
+        )
+        == 1
+    )
+
+
+def test_serving_traces_cannot_be_reused_as_reference(tmp_path):
+    path = tmp_path / "france"
+    path.mkdir()
+    trace = dict(make_generation_result(), execution_mode="serving")
+    (path / "nanosgl-greedy.json").write_text(json.dumps(trace))
+    with pytest.raises(SystemExit, match="execution mode"):
+        parity.main(
+            [
+                "example",
+                "france",
+                "--libraries",
+                "nanosgl",
+                "--reuse",
+                "nanosgl",
+                "--output-dir",
+                str(tmp_path),
+            ]
+        )

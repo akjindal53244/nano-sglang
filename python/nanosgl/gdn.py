@@ -46,23 +46,11 @@ class RecurrentStatePool:
         key_heads, value_heads = _get_local_head_counts(config)
         key_head_dim, value_head_dim = config.linear_key_head_dim, config.linear_value_head_dim
         channels = 2 * key_heads * key_head_dim + value_heads * value_head_dim
-        self.conv_states = torch.zeros(
-            num_layers,
-            num_slots,
-            channels,
-            config.linear_conv_kernel_dim - 1,
-            device=device,
-            dtype=dtype,
-        )
-        self.recurrent_states = torch.zeros(
-            num_layers,
-            num_slots,
-            value_heads,
-            key_head_dim,
-            value_head_dim,
-            device=device,
-            dtype=torch.float32,
-        )
+        # Both pools use [local linear layer, request row] as their first axes.
+        history_shape = (num_layers, num_slots, channels, config.linear_conv_kernel_dim - 1)
+        state_shape = (num_layers, num_slots, value_heads, key_head_dim, value_head_dim)
+        self.conv_states = torch.zeros(history_shape, device=device, dtype=dtype)
+        self.recurrent_states = torch.zeros(state_shape, device=device, dtype=torch.float32)
 
 
 class GatedDeltaNet(nn.Module):

@@ -149,7 +149,11 @@ def test_offline_chat_releases_pixels_after_prefill(media):
         return []
 
     llm.scheduler = SimpleNamespace(
-        idle=True, submit=submit, step=step, config=SimpleNamespace(hf_config=media.config)
+        idle=True,
+        submit=submit,
+        step=step,
+        plan_offline_batch=lambda: None,
+        config=SimpleNamespace(hf_config=media.config),
     )
     chat = make_chat_messages({"type": "image", "image": Image.new("RGB", (64, 64))})
     llm.chat([chat, chat], SamplingParams())

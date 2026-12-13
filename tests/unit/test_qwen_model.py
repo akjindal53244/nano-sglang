@@ -255,14 +255,8 @@ def make_cpu_scheduler(checkpoint, model, rows, capacity, dtype=torch.float32):
     return scheduler
 
 
-@pytest.mark.parametrize("visual", [False, True])
-@pytest.mark.parametrize("stream_weights", [False, True])
-@torch.inference_mode()
-def test_tiny_logits_match_transformers_across_chunks_and_decode(
-    checkpoint, monkeypatch, visual, stream_weights
-):
-    """Replay the same BF16 weights in FP32 against an independent full-sequence HF forward."""
-
+def load_tiny_models(checkpoint, monkeypatch, stream_weights=False):
+    """Load the same checkpoint into both decoders for FP32 comparisons on CPU."""
     # Bypass Transformers' optional CUDA dispatch and run its own PyTorch functions.
     for name in ("causal_conv1d_fn", "torch_chunk_gated_delta_rule"):
         monkeypatch.setattr(modeling_qwen3_5, name, inspect.unwrap(getattr(modeling_qwen3_5, name)))
@@ -272,6 +266,17 @@ def test_tiny_logits_match_transformers_across_chunks_and_decode(
     load_weights(model, checkpoint.model_path, config, ONE)
     hf = Qwen3_5ForConditionalGeneration(checkpoint.hf_config).eval()
     hf.load_state_dict(load_file(checkpoint.model_path + "/model.safetensors"))
+    return model, hf
+
+
+@pytest.mark.parametrize("visual", [False, True])
+@pytest.mark.parametrize("stream_weights", [False, True])
+@torch.inference_mode()
+def test_tiny_logits_match_transformers_across_chunks_and_decode(
+    checkpoint, monkeypatch, visual, stream_weights
+):
+    """Replay the same BF16 weights in FP32 against an independent full-sequence HF forward."""
+    model, hf = load_tiny_models(checkpoint, monkeypatch, stream_weights)
     if visual and stream_weights:
         # Keep the same FP32 vision RoPE buffer as a model loaded in BF16.
         for weight in hf.model.visual.parameters():
@@ -327,6 +332,74 @@ def test_tiny_logits_match_transformers_across_chunks_and_decode(
     if stream_weights:
         assert model.layers[0].mlp.gate_proj.weight.dtype == torch.bfloat16
     torch.testing.assert_close(torch.cat(logits), expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("mixed_lengths", [False, True])
+@torch.inference_mode()
+def test_batched_images_match_separate_transformers_forwards(
+    checkpoint, monkeypatch, mixed_lengths
+):
+    """Split each prompt inside its second image, or left-pad the shorter prompt."""
+    checkpoint = replace(
+        checkpoint, reference=True, max_extend_tokens=256 if mixed_lengths else 128
+    )
+    model, hf = load_tiny_models(checkpoint, monkeypatch)
+    encoder = PromptEncoder(checkpoint.model_path)
+    scheduler = make_cpu_scheduler(checkpoint, model, rows=2, capacity=256)
+    scheduler.engine.max_context_len = scheduler.engine.max_visual_tokens = 256
+    scheduler.pending, scheduler.free_rows = [], [0, 1]
+    # Fresh requests must ignore any previous owner's history.
+    scheduler.engine.state_pool.conv_states.fill_(torch.nan)
+    scheduler.engine.state_pool.recurrent_states.fill_(torch.nan)
+    continuations = torch.tensor([[7, 11], [8, 17]])
+    expected = []
+    # The wider first image adds four placeholders, so shorten its prefix by four.
+    prompts = [
+        ("a" * 49, 64, ("red", "blue")),
+        ("b" * (25 if mixed_lengths else 45), 128, ("green", "yellow")),
+    ]
+    for i, (prefix, width, colors) in enumerate(prompts):
+        content = [
+            {"type": "text", "text": prefix},
+            {"type": "image", "image": Image.new("RGB", (width, 64), colors[0])},
+            {"type": "image", "image": Image.new("RGB", (64, 96), colors[1])},
+        ]
+        media = encoder.encode([{"role": "user", "content": content}])
+        if not mixed_lengths:
+            assert media.input_ids[63:65] == [hf.config.image_token_id] * 2
+        ids = torch.tensor([media.input_ids + continuations[i].tolist()])
+        inputs = dict(media.inputs)
+        inputs["mm_token_type_ids"] = F.pad(inputs["mm_token_type_ids"], (0, 2))
+        expected.append(hf(ids, **inputs, use_cache=False).logits[0])
+        scheduler.submit(i, media, SamplingParams(max_tokens=3))
+
+    scheduler.plan_offline_batch()
+    requests = scheduler.pending.copy()
+    assert bool(requests[1].left_padding) == mixed_lengths
+    calls, logits = [], []
+    model.visual.register_forward_hook(lambda *args: calls.append(1))
+    prefill_steps = 1 if mixed_lengths else 2
+    for step in range(prefill_steps + 2):
+        # Reverse decode order to catch KV or recurrent state addressed by batch index.
+        batch = (
+            scheduler._build_prefill_batch()
+            if step < prefill_steps
+            else Batch(requests[::-1], "decode")
+        )
+        batch.uniform = scheduler.stopped_ids is not None
+        assert batch.uniform
+        scheduler._prepare_batch(batch)
+        if batch.is_prefill:
+            batch.last_token_indices = torch.arange(len(batch.input_ids))
+        else:
+            batch.input_ids = continuations[:, step - prefill_steps].flip(0)
+        output = model(batch, scheduler.engine.attention[batch.phase]).unflatten(0, (2, -1))
+        logits.append(output if batch.is_prefill else output.flip(0))
+        for request in requests:
+            request.advance_after_forward()
+    assert len(calls) == 1  # All four images were encoded together and reused across chunks.
+    for request, actual, target in zip(requests, torch.cat(logits, dim=1), expected, strict=True):
+        torch.testing.assert_close(actual[request.left_padding :], target, atol=1e-5, rtol=1e-5)
 
 
 @torch.inference_mode()

@@ -713,3 +713,29 @@ def test_reference_sampler_preserves_the_draw_across_partial_chunks():
         predict(1)
         predict(2)
         assert [predict(3).item() for _ in expected] == expected
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+        ),
+    ],
+)
+def test_reference_sampler_draws_one_batched_multinomial(device):
+    """Each vocabulary column must get the same random draw as in batched generate()."""
+    from transformers import TopKLogitsWarper, TopPLogitsWarper
+
+    params = SamplingParams(temperature=1, top_k=20, top_p=0.95)
+    batch = Batch([Request(i, [i], params) for i in range(4)], "decode")
+    args = prepare_sampling_args(batch, torch.device(device), 128, reference=True)
+    logits = torch.arange(4 * 128, device=device).view(4, 128).float().sin().bfloat16()
+    filtered = TopKLogitsWarper(20)(None, logits.float())
+    filtered = TopPLogitsWarper(0.95)(None, filtered)
+    with torch.random.fork_rng(devices=[0] if device == "cuda" else []):
+        torch.manual_seed(42)
+        expected = torch.multinomial(filtered.softmax(-1), 1).flatten()
+        torch.manual_seed(42)
+        assert torch.equal(sample(logits, args), expected)

@@ -75,6 +75,7 @@ class Request:
     table_row: int = -1  # Shared by page_table, next_tokens and GDN state from admission.
     cached_prefix: RadixTreeNode | None = field(default=None, repr=False)
     cached_len: int = 0
+    left_padding: int = 0  # Leading, masked KV positions in a rectangular offline batch.
     prompt_len: int = field(init=False)
     scheduled_len: int = field(init=False)
     max_total_len: int = field(init=False)  # Prompt plus the whole output budget.
@@ -163,6 +164,10 @@ class Batch:
     # One flag per real request. Snapshot it now because overlap can advance
     # a chunked request to its next chunk before this batch completes.
     emits_token: list[bool] = field(init=False)
+    # Uniform requests form one [B, L, ...] tensor in SDPA and Gated DeltaNet.
+    uniform: bool = field(init=False, default=False)
+    # Present only when an offline batch contains leading padding.
+    attention_mask: torch.Tensor | None = field(init=False, default=None)  # [B, 1, L, S]
     # Filled by the selected attention backend.
     attn_metadata: AttentionMetadata = field(init=False)
     state_pool: RecurrentStatePool | None = field(init=False, default=None, repr=False)

@@ -107,7 +107,7 @@ def prepare_sampling_args(
 
 
 def sample_with_torch(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
-    """Filter one [1, vocab] row in logit space and draw in vocabulary order."""
+    """Filter [B, vocab] logits in logit space and draw in vocabulary order."""
     if params.is_greedy:
         return logits.argmax(dim=-1)
     scores = logits.float() / max(params.temperature, 1e-6)
@@ -133,6 +133,9 @@ def sample(logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
         # raw scores intact for parity checks and reusable graph buffers.
         logits = logits.masked_fill(args.excluded, -torch.inf)
     if args.per_request_params is not None:
+        params = args.per_request_params[0]
+        if all(p == params for p in args.per_request_params):
+            return sample_with_torch(logits, params)
         return torch.cat(
             [
                 sample_with_torch(row, params)
@@ -175,15 +178,30 @@ def prepare_batch(engine: Engine, batch: Batch, device: torch.device, vocab_size
         chain(*([request.table_row] * request.num_new_tokens for request in requests))
     )
     batch.positions = make_device_tensor(positions, torch.int32, device)
+    if batch.uniform and any(r.left_padding for r in requests):
+        # [B, 1, L, S]: query i sees only real keys up to its own position.
+        left = make_device_tensor([r.left_padding for r in requests], torch.int32, device)
+        keys = torch.arange(requests[0].scheduled_len, device=device)
+        queries = batch.positions.view(batch.size, -1)
+        batch.attention_mask = (keys >= left[:, None, None, None]) & (
+            keys <= queries[:, None, :, None]
+        )
+        if batch.is_prefill:
+            batch.rotary_positions = (queries - left[:, None]).clamp_min(0).flatten()
     if batch.is_prefill and any(request.media is not None for request in requests):
         # Slice the full grid, even inside an image. expand broadcasts
         # text positions [length] to [3, length] without copying them.
-        rotary_positions = [
-            request.media.rotary_positions[:, request.cached_len : request.scheduled_len]
-            if request.media is not None
-            else torch.arange(request.cached_len, request.scheduled_len).expand(3, -1)
-            for request in requests
-        ]
+        rotary_positions = []
+        for request in requests:
+            start, end = request.cached_len, request.scheduled_len - request.left_padding
+            coordinates = (
+                request.media.rotary_positions[:, start:end]
+                if request.media is not None
+                else torch.arange(start, end).expand(3, -1)
+            )
+            if request.left_padding:
+                coordinates = torch.nn.functional.pad(coordinates, (request.left_padding, 0))
+            rotary_positions.append(coordinates)
         cpu_rotary_positions = torch.empty(
             3, len(positions), dtype=torch.long, pin_memory=device.type == "cuda"
         )
@@ -406,9 +424,7 @@ class Engine:
         self.device = torch.device(f"cuda:{config.world.rank % num_gpus}")
         torch.cuda.set_device(self.device)
         if config.reference:
-            logger.info(
-                "Qwen reference mode runs projections one request at a time with eager SDPA"
-            )
+            logger.info("Qwen reference mode batches aligned requests with eager SDPA")
         elif config.model_config.is_qwen3_5 and not config.fp32_decoder:
             logger.warning("Experimental batched Qwen execution can change BF16 scores and replies")
         torch.manual_seed(42)
@@ -528,6 +544,7 @@ class Engine:
             "prefill",
         )
         batch.padded_requests = batch.requests
+        batch.uniform = self.config.reference and len(lengths) > 1 and len(set(lengths)) == 1
         kv_slots = torch.tensor(slots, dtype=torch.int32, device=self.device)
         for row, row_slots in enumerate(kv_slots.split(lengths)):
             self.page_table[row, : len(row_slots)] = row_slots
@@ -588,9 +605,8 @@ class Engine:
                 div_ceil(peak_bytes, len(visual_features)) + visual_features[0].nbytes
             )
 
-        # A resumed visual prompt finishes before the next vision pass.
-        # Short prompts in the batch share one prefill token budget. Their
-        # merged features and the input embeddings can coexist with the tower.
+        # Merged features and embeddings can coexist with the tower. Offline
+        # groups check their combined patch count against the measured capacity.
         self.vision_bytes_per_token = self._get_max_bytes_across_ranks(bytes_per_visual_token)
         self.vision_batch_bytes = (
             2
@@ -673,8 +689,8 @@ class Engine:
                     scratch_bytes_per_token = max(
                         scratch_bytes_per_token, gate_width * config.decoder_dtype.itemsize
                     )
-                # Temporary storage grows with the longest single prefix, then
-                # stops growing once that request reaches the context limit.
+                # Count combined prefix tokens for rectangular batches. Admission
+                # caps the combined prompt length at the same context limit.
                 num_pages = max(
                     available_bytes
                     // (bytes_per_page + config.page_size * scratch_bytes_per_token),

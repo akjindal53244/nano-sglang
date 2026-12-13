@@ -339,7 +339,7 @@ class Config:
         model = ModelConfig.from_hf(self.hf_config)
         reference = self.reference
         if reference is None:
-            # Enabling paged decode or graph capture opts into batched GEMMs.
+            # Paged decode and CUDA graphs opt out of eager reference math.
             reference = (
                 model.is_qwen3_5
                 and not self.fp32_decoder
@@ -421,8 +421,9 @@ def parse_args(args: list[str]) -> Config:
         action="store_true",
         default=None,
         help=(
-            "Qwen3.5 family only (default for Qwen3.8). Run projections one request at a time "
-            "with eager SDPA and full-width TP math. Each chunk pads gate projections to the "
+            "Qwen3.5 family only (default for Qwen3.8). Use eager SDPA "
+            "and full-width TP math. Offline groups batch aligned rows. Continuous requests "
+            "run projections individually. Each chunk pads gate projections to the "
             "full prompt length, so their cost grows quadratically for long prompts. "
             "Use --attn sdpa,fi for experimental batched decode with different scores."
         ),

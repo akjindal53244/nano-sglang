@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 
 class SDPABackend:
-    """Readable eager attention over one request at a time, using PyTorch SDPA.
+    """Eager PyTorch SDPA over equal-length sequences, or individual ragged rows.
 
     Each request gathers a different number of past tokens. Those shapes change
     at every step, so CUDA graphs need the paged decode backend instead.
@@ -51,6 +51,19 @@ class SDPABackend:
 
     def prepare_metadata(self, batch: Batch) -> None:
         """Snapshot slot IDs before the scheduler can reuse a row on another stream."""
+        if batch.uniform:
+            first = batch.requests[0]
+            # Snapshot [B, S] physical addresses in request order. A single
+            # index_select later gathers the whole batch from each layer's KV.
+            slots = None
+            if first.cached_len:
+                slots = (
+                    self.page_table[:, : first.scheduled_len]
+                    .index_select(0, batch.table_rows)
+                    .flatten()
+                )
+            batch.attn_metadata = [slots]
+            return
         batch.attn_metadata = [
             self.page_table[request.table_row, : request.scheduled_len].clone()
             if request.cached_len
@@ -63,47 +76,59 @@ class SDPABackend:
         from torch.nn import functional as F
         from torch.nn.attention.bias import causal_lower_right
 
+        sequences = batch.size if batch.uniform else 1
+
         def as_sdpa_input(projection):
-            """Give one request a batch axis and move heads before tokens for SDPA."""
+            """Restore [B, L, heads, D] and move heads before tokens for SDPA."""
             # Q and gathered KV already have separate head axes. The same view
             # also splits the last dimension of freshly projected K and V.
-            return projection.view(1, len(projection), -1, self.head_dim).transpose(1, 2)
+            return projection.view(
+                sequences, len(projection) // sequences, -1, self.head_dim
+            ).transpose(1, 2)
 
         self.kv_cache.store_kv(k, v, batch.kv_write_slots, cache_id)
         request_outputs = []
         token_start = 0
-        for request, kv_slots in zip(batch.requests, batch.attn_metadata, strict=True):
-            token_end = token_start + request.num_new_tokens
+        # A rectangular group has one shared length and one packed slot map.
+        # Ragged requests each need their own length and map.
+        groups = batch.requests[:1] if batch.uniform else batch.requests
+        for request, kv_slots in zip(groups, batch.attn_metadata, strict=True):
+            token_end = token_start + sequences * request.num_new_tokens
             token_rows = slice(token_start, token_end)
-            query = as_sdpa_input(q[token_rows])  # [1, query_heads, new_tokens, head_dim]
-            attention_mask = None
-            expand_kv_heads = q.dtype == torch.float32
+            query = as_sdpa_input(q[token_rows])  # [B, query_heads, new_tokens, head_dim]
+            attention_mask = batch.attention_mask
+            expand_kv_heads = attention_mask is not None or q.dtype == torch.float32
             if kv_slots is None:
                 keys, values = as_sdpa_input(k[token_rows]), as_sdpa_input(v[token_rows])
             else:
                 # Flatten pages into [slots, Hkv, D]. Gather S slots in sequence
-                # order, including this chunk, then reshape for SDPA to [1, Hkv, S, D].
+                # order, including this chunk, then reshape for SDPA to [B, Hkv, S, D].
                 keys, values = (
                     as_sdpa_input(cache[cache_id].flatten(0, 1).index_select(0, kv_slots))
                     for cache in (self.kv_cache.k, self.kv_cache.v)
                 )
                 # Queries are the last rows of the full causal triangle.
                 # With 2 cached tokens and 2 new ones the rows are 1110, 1111.
-                query_length = request.num_new_tokens + batch.prefill_padding
+                padding = batch.prefill_padding // sequences
+                query_length = request.num_new_tokens + padding
                 if query_length > 1:
-                    global_query_blocks = self.tp_size * q.size(1) * div_ceil(query_length, 64)
+                    global_query_blocks = (
+                        sequences * self.tp_size * q.size(1) * div_ceil(query_length, 64)
+                    )
                     if q.dtype == torch.bfloat16 and global_query_blocks >= self.min_flash_blocks:
                         # Pad on the left so the real queries stay on the last
                         # causal rows. No extra keys or values enter attention.
-                        if batch.prefill_padding:
-                            query = F.pad(query, (0, 0, batch.prefill_padding, 0))
+                        if padding:
+                            query = F.pad(query, (0, 0, padding, 0))
                         # Query i sees keys 0 through S - query_length + i.
                         attention_mask = causal_lower_right(query_length, request.scheduled_len)
                     else:
                         # Broadcasting [kv_length] against [new_tokens, 1] gives
                         # one [new_tokens, kv_length] visibility mask shared by all heads.
                         key_positions = torch.arange(request.scheduled_len, device=q.device)
-                        query_positions = batch.positions[token_rows, None]
+                        query_positions = batch.positions[
+                            token_start : token_start + request.num_new_tokens, None
+                        ]
                         attention_mask = key_positions <= query_positions
                         expand_kv_heads = True  # Memory-efficient SDPA needs equal head counts.
             if expand_kv_heads:
@@ -113,28 +138,28 @@ class SDPABackend:
                 values = values.repeat_interleave(self.query_heads_per_kv_head, dim=1)
             # FlashAttention chooses how to split KV from batch * heads * query
             # blocks. A TP shard can fall below the cutoff even on a fresh
-            # prompt. Restore that count with views and keep one result.
-            local_query_blocks = query.size(1) * div_ceil(query.size(2), 64)
+            # prompt. Restore that count and keep one copy of each sequence.
+            local_query_blocks = sequences * query.size(1) * div_ceil(query.size(2), 64)
             if (
                 self.tp_size > 1
                 and q.dtype == torch.bfloat16
                 and local_query_blocks < self.min_flash_blocks
             ):
-                # [1, heads, length, D] -> [TP, heads, length, D], sharing storage.
+                # [B, heads, length, D] -> [TP * B, heads, length, D].
                 query, keys, values = (
-                    tensor.expand(self.tp_size, -1, -1, -1) for tensor in (query, keys, values)
+                    tensor.repeat(self.tp_size, 1, 1, 1) for tensor in (query, keys, values)
                 )
             output = F.scaled_dot_product_attention(
                 query,
                 keys,
                 values,
                 attn_mask=attention_mask,
-                is_causal=kv_slots is None,
+                is_causal=kv_slots is None and attention_mask is None,
                 enable_gqa=not expand_kv_heads,
             )
             # Keep one copy, skip left padding and restore token-major order.
-            real_output = output[0, :, -request.num_new_tokens :]  # [heads, new_tokens, head_dim]
-            request_outputs.append(real_output.transpose(0, 1))
+            real_output = output[:sequences, :, -request.num_new_tokens :]
+            request_outputs.append(real_output.transpose(1, 2).flatten(0, 1))
             token_start = token_end
         return torch.cat(request_outputs)  # [T, query_heads, head_dim]
 

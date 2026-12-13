@@ -72,6 +72,7 @@ class LLM:
         # This list belongs to chat() or generate(). Only the scheduler needs
         # the expanded images now, and it can release each one after prefill.
         prepared_prompts.clear()
+        self.scheduler.plan_offline_batch()
         # Requests can finish out of order. Each ID is the original prompt index.
         generated_ids_by_request = [[] for _ in sampling_params]
         first_error = None

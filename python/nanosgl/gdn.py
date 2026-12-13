@@ -118,9 +118,14 @@ class GatedDeltaNet(nn.Module):
         # The two narrow projections (48 outputs on 27B) can use a different
         # BF16 reduction for a chunk. Give them the original matrix height.
         # Discard the extra rows before any token can affect recurrent state.
+        if batch.is_prefill and batch.attention_mask is not None:
+            # The last query sees all valid keys. Mask before the convolution
+            # so leading padding behaves like an empty history.
+            valid = batch.attention_mask[:, 0, -1].reshape(-1, 1)
+            x = x.masked_fill(~valid, 0)
         gate_inputs = x
-        if self.reference and batch.is_prefill and batch.size == 1:
-            prompt_length = batch.requests[0].prompt_len
+        if self.reference and batch.is_prefill and (batch.size == 1 or batch.uniform):
+            prompt_length = batch.size * batch.requests[0].prompt_len
             if prompt_length > len(x):
                 gate_inputs = F.pad(x, (0, 0, 0, prompt_length - len(x)))
         # Each [T, Hv] gate has one scalar per token and value head.
@@ -262,7 +267,7 @@ def run_conv_and_delta_rule(
         )
         return output, window[:, :, -3:], next_state
 
-    if batch.is_prefill:
+    if batch.is_prefill and not batch.uniform:
         # Prefill processes one prompt slice at a time as [1, L, channels].
         # A reused slot starts fresh unless this chunk continues its own prompt.
         outputs = []
@@ -284,16 +289,18 @@ def run_conv_and_delta_rule(
             outputs.append(output[0])
         return torch.cat(outputs)
 
-    # Decode reads [B, 1, channels] in batch order. Only padding rows
-    # can repeat an index. They share scratch space no request ever owns.
+    # Decode uses L=1. Uniform prefill uses B equally long sequences.
     rows = batch.table_rows
+    resume = batch.is_decode or batch.requests[0].cached_len > 0
+    active = len(packed_qkv) - batch.prefill_padding
+    shape = (len(rows), -1)
     output, next_history, next_state = advance(
-        packed_qkv[:, None],
-        log_decay[:, None],
-        beta[:, None],
-        conv_states.index_select(0, rows),
-        recurrent_states.index_select(0, rows),
+        packed_qkv[:active].unflatten(0, shape),
+        log_decay[:active].unflatten(0, shape),
+        beta[:active].unflatten(0, shape),
+        conv_states.index_select(0, rows) if resume else None,
+        recurrent_states.index_select(0, rows) if resume else None,
     )
     conv_states.index_copy_(0, rows, next_history)
     recurrent_states.index_copy_(0, rows, next_state)
-    return output[:, 0]
+    return output.flatten(0, 1)

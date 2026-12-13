@@ -637,42 +637,55 @@ class DecoderForCausalLM(nn.Module):
         Each modality is packed in prompt order. Encode it once per request,
         then copy only the features whose placeholders fall in this chunk.
         """
-        batch_start = 0
-        for request in batch.requests:
-            batch_end = batch_start + request.num_new_tokens
-            if request.media is not None:
+        for modality_id, pixel_key, grid_key in (
+            (1, "pixel_values", "image_grid_thw"),
+            (2, "pixel_values_videos", "video_grid_thw"),
+        ):
+            # For a fixed group, encode all patches together in request order.
+            # The split restores private feature ranges even for unequal grids.
+            if batch.uniform and not batch.requests[0].cached_len:
+                owners = [
+                    r for r in batch.requests if r.media is not None and pixel_key in r.media.inputs
+                ]
+                if owners:
+                    inputs = [r.media.inputs for r in owners]
+                    pixels = torch.cat([item[pixel_key].to(x) for item in inputs])
+                    grids = torch.cat([item[grid_key] for item in inputs]).to(x.device)
+                    counts = [
+                        int((item["mm_token_type_ids"] == modality_id).sum()) for item in inputs
+                    ]
+                    features = self.visual(pixels, grid_thw=grids).pooler_output
+                    for request, rows in zip(owners, features.split(counts), strict=True):
+                        request.visual_features[modality_id] = rows
+            batch_start = 0
+            for request in batch.requests:
+                start = batch_start
+                batch_start += request.num_new_tokens
+                if request.media is None or pixel_key not in request.media.inputs:
+                    continue
                 inputs = request.media.inputs
-                token_types = inputs["mm_token_type_ids"][0]  # [prompt length]
-                for modality_id, pixel_key, grid_key in (
-                    (1, "pixel_values", "image_grid_thw"),
-                    (2, "pixel_values_videos", "video_grid_thw"),
-                ):
-                    if pixel_key not in inputs:
-                        continue
-                    # Slice before nonzero so the row indices are relative to
-                    # this chunk, even if it starts partway through an image.
-                    placeholders = token_types == modality_id
-                    chunk_mask = placeholders[request.cached_len : request.scheduled_len]
-                    chunk_rows = chunk_mask.nonzero().flatten()
-                    if not len(chunk_rows):
-                        continue
-                    if modality_id not in request.visual_features:
-                        request.visual_features[modality_id] = self.visual(
-                            inputs[pixel_key].to(x), grid_thw=inputs[grid_key].to(x.device)
-                        ).pooler_output  # [all placeholders for this modality, H]
-                    # Skip the features consumed by earlier chunks. Scatter the
-                    # next [len(chunk_rows), H] features into the packed embeddings.
-                    feature_start = int(placeholders[: request.cached_len].sum())
-                    feature_end = feature_start + len(chunk_rows)
-                    features = request.visual_features[modality_id][feature_start:feature_end]
-                    x[batch_start:batch_end].index_copy_(0, chunk_rows.to(x.device), features)
-            batch_start = batch_end
+                placeholders = inputs["mm_token_type_ids"][0] == modality_id
+                if request.left_padding:
+                    placeholders = F.pad(placeholders, (request.left_padding, 0))
+                chunk_rows = (
+                    placeholders[request.cached_len : request.scheduled_len].nonzero().flatten()
+                )
+                if not len(chunk_rows):
+                    continue
+                if modality_id not in request.visual_features:
+                    request.visual_features[modality_id] = self.visual(
+                        inputs[pixel_key].to(x), grid_thw=inputs[grid_key].to(x.device)
+                    ).pooler_output
+                # Skip features already consumed by earlier chunks.
+                offset = int(placeholders[: request.cached_len].sum())
+                features = request.visual_features[modality_id][offset : offset + len(chunk_rows)]
+                x[start:batch_start].index_copy_(0, chunk_rows.to(x.device), features)
 
     def forward(self, batch: Batch, backend: AttentionBackend) -> torch.Tensor | None:
         """Logits [requests, vocab] for the next token; None on all but the last pipeline stage."""
         rope = self.rope
         request_lengths = None
-        if self.reference and batch.size > 1:
+        if self.reference and batch.size > 1 and not batch.uniform:
             request_lengths = [request.num_new_tokens for request in batch.requests]
         rank, last = self.pp.rank, self.pp.size - 1
         if rank == 0:

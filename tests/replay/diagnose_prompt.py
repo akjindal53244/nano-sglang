@@ -1,6 +1,6 @@
-"""Isolate first-layer rounding on the France prompt. No benchmark results are written.
+"""Isolate prompt score differences on Qwen (France) or Inkling (Alice). No benchmark results are written.
 
-Run python -m tests.replay.diagnose_prompt after collecting greedy France traces
+Run python -m tests.replay.diagnose_prompt after collecting greedy traces
 from Transformers and SGLang.
 The normal model forward is the control. The experiments below reuse its weights
 without changing either reference engine or the input to the parity runner.
@@ -8,15 +8,15 @@ without changing either reference engine or the input to the parity runner.
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import flashinfer
 import torch
 from torch.nn import functional as F
 from transformers import AutoModelForMultimodalLM, AutoProcessor
-from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
 
-from .inputs import MODEL, REVISION, prepare_input_messages, thinking_config
+from .inputs import INKLING_MODEL, MODEL, REVISION, prepare_input_messages, thinking_config
 
 
 def project_first_layer(attention, hidden, *, packed):
@@ -29,6 +29,8 @@ def project_first_layer(attention, hidden, *, packed):
 
 def finish_first_attention(attention, hidden, qkv, z):
     """Use the same convolution, delta rule and gate for both projection layouts."""
+    from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
+
     # Conv1d expects [batch, channels, tokens]. Crop the padded right edge
     # and move tokens back to the middle before splitting Q, K and V.
     mixed = attention.conv1d(qkv.contiguous().transpose(1, 2))[:, :, : hidden.size(1)]
@@ -57,7 +59,7 @@ def finish_first_attention(attention, hidden, qkv, z):
 
 
 @torch.inference_mode()
-def inspect_prompt(directory):
+def inspect_qwen_prompt(directory):
     def read_trace(library):
         return json.loads((directory / "france" / f"{library}-greedy.json").read_text())
 
@@ -133,7 +135,85 @@ def inspect_prompt(directory):
         print(label, logits.float().log_softmax(-1)[target].item())
 
 
+@torch.inference_mode()
+def inspect_inkling_prompt(directory):
+    """Keep the prefix fixed. Change only the later tokens in the same prefill block."""
+    folder = directory / "alice"
+    reference = json.loads((folder / "transformers-greedy.json").read_text())
+    other = json.loads((folder / "sglang-greedy.json").read_text())
+    if reference["prompt_ids"] != other["prompt_ids"]:
+        raise ValueError("Alice prompt IDs differ")
+    # Score i predicts ID i+1. Pick the largest discrepancy in the first block.
+    block = reference["prompt_ids"][: reference.get("prefill_chunk_size")]
+    index = max(
+        range(len(block) - 1), key=lambda i: abs(reference["logprobs"][i] - other["logprobs"][i])
+    )
+    length = index + 1
+    target = block[length]
+    print("Score", index, "target", target, "SGLang", other["logprobs"][index])
+    checkpoint = os.getenv("NANOSGL_INKLING_PATH") or INKLING_MODEL
+    model = AutoModelForMultimodalLM.from_pretrained(
+        checkpoint, revision=reference["request"]["revision"], device_map="auto"
+    )
+    ids = torch.tensor([block], device=model.device)
+    reversed_suffix = ids.clone()
+    reversed_suffix[:, length:] = ids[:, length:].flip(1)
+    experts = model.model.language_model.layers[0].mlp.experts
+    captures = []
+
+    def capture_experts(module, args, output):
+        # [tokens, hidden], [tokens, 8] expert IDs and mixing weights, [tokens, hidden].
+        captures.append((*args, output))
+
+    with experts.register_forward_hook(capture_experts):
+        for label, prompt in (
+            ("original", ids),
+            ("reversed suffix", reversed_suffix),
+            ("prefix alone", ids[:, :length]),
+        ):
+            result = model(
+                input_ids=prompt,
+                attention_mask=torch.ones_like(prompt),
+                logits_to_keep=torch.tensor([index], device=model.device),
+                use_cache=True,
+            )
+            print(
+                label,
+                "target log probability",
+                result.logits[0, 0].float().log_softmax(-1)[target].item(),
+            )
+
+    hidden, routes, weights, output = captures[0]
+    other_hidden, other_routes, other_weights, other_output = captures[1]
+    for original, alternate in zip(captures[0][:3], captures[1][:3], strict=True):
+        if not torch.equal(original[:length], alternate[:length]):
+            raise ValueError("Prefix already differs before the first expert computation")
+
+    # Vary one argument at a time without touching the model or the saved scores.
+    # New suffix routes change how many rows each expert processes.
+    for label, result in (
+        ("repeat", experts(hidden, routes, weights)),
+        ("hidden states only", experts(other_hidden, routes, weights)),
+        ("expert IDs only", experts(hidden, other_routes, weights)),
+        ("mixing weights only", experts(hidden, routes, other_weights)),
+        ("all changes", other_output),
+    ):
+        changed = result[:length] != output[:length]
+        print(
+            label,
+            "changed prefix rows",
+            changed.any(-1).sum().item(),
+            "values",
+            changed.sum().item(),
+        )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", type=Path, default=Path(".parity/qwen38"))
-    inspect_prompt(parser.parse_args().output_dir)
+    parser.add_argument("--model", choices=[MODEL, INKLING_MODEL], default=MODEL)
+    parser.add_argument("--output-dir", type=Path)
+    args = parser.parse_args()
+    if args.model == INKLING_MODEL:
+        inspect_inkling_prompt(args.output_dir or Path(".parity/inkling"))
+    else:
+        inspect_qwen_prompt(args.output_dir or Path(".parity/qwen38"))

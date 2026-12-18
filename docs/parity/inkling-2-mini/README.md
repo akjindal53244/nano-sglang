@@ -56,8 +56,8 @@ explain which predictions each call returns.
 
 ## A disagreement before generation
 
-The France prompt starts with IDs `200002, 200004`. Given only the first ID
-as history, the target log-probability for the second was −17.58108
+The France prompt starts with IDs `200002, 200004`. At the first prompt
+position, the target log-probability for the second ID was −17.58108
 in Transformers and nanosgl and −17.45359 in SGLang. This is a text-only
 prompt before the first random draw. A separate SGLang request for all
 200,058 entries confirmed a full KL of 0.017195 nats on that row. One
@@ -70,6 +70,47 @@ and uses BF16 expert operations, which nanosgl shares. The [SGLang SM120 path](h
 also quantizes the activations. Its [vocabulary projection](https://github.com/sgl-project/sglang/blob/ffc106df9d1c59cc5e950f26fb728d363344e635/python/sglang/srt/models/inkling2.py)
 retains FP32 output. These are differences in arithmetic. They do not
 isolate the contribution of each kernel to the final error.
+
+## Why the Alice prompt score moves
+
+The largest target log-probability difference occurred at score 2,436.
+The prompt already contained the next token, `through` (ID 1476). We
+scored that same ID three ways with stock Transformers. Each run kept
+the first 2,437 IDs identical.
+
+| Input to Transformers | Log probability of `through` |
+|---|---:|
+| Original 4,096-token block | −22.08832 |
+| Same block with the remaining tokens in reverse order | −0.09414 |
+| Stop immediately before `through` | −0.04863 |
+
+nanosgl matched the original block. SGLang reported −0.05856. The large
+change within Transformers shows why a score collected inside a prompt
+can differ from a prediction made by stopping at that position.
+
+Attention stayed identical on the shared prefix. So did the inputs to
+the first layer's experts, the eight experts selected per token and their
+mixing weights. But each expert processes a group of rows in one matrix
+multiplication. Reversing the later tokens changed the group sizes for
+120 of 128 experts. The first rounding differences appeared in the
+grouped gate and up projection.
+
+We reran the first expert layer, replacing one input at a time for the
+later rows. Changing only their expert IDs changed 10,497 output values
+across 749 earlier rows. Replacing only the hidden states or only the
+mixing weights changed zero earlier rows. The causal mask still blocks
+attention to future tokens. The effect here comes from grouping work
+within a prefill. This experiment isolates one source of sensitivity
+and leaves the original generation results unchanged.
+
+After collecting the two greedy traces, return to the
+[Inkling environment](../../../README.md#install-inkling-support) and
+keep `NANOSGL_INKLING_PATH` set. To reproduce the three scores and the
+one-input-at-a-time test, run from the repository root.
+
+```bash
+python -m tests.replay.diagnose_prompt --model thinkingmachines/Inkling-2-Mini
+```
 
 ## Image preprocessing
 

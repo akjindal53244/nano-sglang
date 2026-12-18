@@ -85,6 +85,11 @@ Transformers continuation with zero requested new tokens. Those scores use
 prefill kernels even where the original reply used cached decoding. Inspect
 the independent replies for actual answers, length and termination.
 
+To investigate the largest prompt difference, follow the
+[Alice experiment](../../docs/parity/inkling-2-mini/README.md#why-the-alice-prompt-score-moves).
+It keeps the prefix fixed and tests how routing later tokens to experts
+affects the earlier scores in a single prefill.
+
 ## Investigate a Qwen prompt difference
 
 Add a stock SGLang run to the saved Transformers result from the first command.

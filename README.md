@@ -275,6 +275,9 @@ explanation has no single correct wording.
 generated sequence matched on 1/6 greedy and 0/30 sampled replies.
 See the [three-way comparison](docs/parity/inkling-2-mini/README.md)
 for prompt and reply scores, full reply KL and the first differing prediction.
+The [Alice experiment](docs/parity/inkling-2-mini/README.md#why-the-alice-prompt-score-moves)
+shows how expert grouping can change an earlier prompt score even inside
+Transformers alone.
 
 After [installing Inkling support](#install-inkling-support), run both
 temperatures against Transformers, then open `.parity/inkling/report.html`.

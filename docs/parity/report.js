@@ -284,6 +284,11 @@ function renderOverview() {
     ${count(fullRows[0].vocab_size)} entries each · Maximum KL ${formatScore(Math.max(...fullRows.map(row => row.full_kl_max)))} nats.</p>` : "";
   const effort = getRun("transformers").request.thinking_config.reasoning_effort;
   const fullKL = rows.some(row => row.full_kl_mean != null);
+  // This second pass has a different score for every *reply* token. Keep
+  // it separate from the top-five bound that also covers prompt rows.
+  const replayRows = rows.filter(row => row.reply_kl_mean != null);
+  const replyCount = sum(replayRows.map(row => row.reference_tokens));
+  const replayMean = sum(replayRows.map(row => row.reference_tokens * row.reply_kl_mean)) / replyCount;
   const sglangRows = getComparisons("sglang");
   const precision = inkling && sglangRows.length ? "BF16 and native mixed precision" : "BF16";
   return heading(escapeHTML(modelName) + " parity", `${precision} &nbsp; · &nbsp; ${execution} &nbsp; · &nbsp; ${setup} <span class="metadata">${escapeHTML(effort)} reasoning &nbsp; · &nbsp; Single request</span>`) +
@@ -315,6 +320,9 @@ function renderOverview() {
        ${right === "sglang" && rows.some(row => row.replayed) ? "SGLang replays score the supplied sequence as a prefill request." : ""}
        ${scored ? `KL(${labels[left]} ‖ ${labels[right]}) is ${fullKL ? "computed over the full vocabulary" : "a lower bound based on the top five"} in nats.` : ""}
        ${inkling && inputs.includes("border-collie") ? "The border collie prompt uses eight frames sampled from the clip." : ""}</p>
+     ${replyCount ? `<p class="caption"><strong>Full KL on reply tokens</strong> · ${count(replyCount)} predictions across the entire vocabulary.
+       Mean ${formatScore(replayMean)} nats · Maximum ${formatScore(Math.max(...replayRows.map(row => row.reply_kl_max)))} nats.
+       SGLang scored each Transformers continuation in a separate pass. Prompt scores above use the top-five bound.</p>` : ""}
      <details class="panel"><summary>All metrics · ${labels[left]} vs ${labels[right]}</summary>
        ${renderMetrics(rows)}</details>`;
 }
@@ -329,6 +337,7 @@ function renderMetrics(rows) {
     distribution_positions: "Ranked predictions", top1: "Same top 1", same_top: "Top 1 fraction", top5_exact: "Exact top 5", top5_shared: "Shared top 5 IDs",
     top5_mean: "Mean top 5 |Δ|", top5_max: "Max top 5 |Δ|", flip_max: "Max flip margin",
     vocab_size: "Vocabulary width", exact_vocab_rows: "Exact vocabulary rows",
+    reply_kl_mean: "Mean reply KL · separate pass", reply_kl_max: "Max reply KL · separate pass",
     full_kl_mean: "Mean full KL", full_kl_max: "Max full KL",
     raw_logits: "Logits", exact_logits: "Exact logits", logit_max: "Max logit |Δ|",
     kl_mean: "Mean KL lower bound", kl_max: "Max KL lower bound", shared_generated_prefix: "Shared reply prefix"
@@ -490,7 +499,7 @@ function renderTokens() {
   const notice = single ? "Independent generation. All available scores are shown for this library alone."
     : view.source === "prefix" ? "Independent generations. Target scores stop before the first different token." : scoreCoverage(comparison);
   const scores = view.source === "prefix" ? comparison.free_prefix : comparison;
-  const showKL = !single && scores.full_kl_max > 0 && comparedScores(scores)[1]?.full_kl;
+  const showKL = !single && (scores.full_kl_max > 0 || scores.reply_kl_max > 0);
   return heading("Token explorer", "Target log-probabilities and ordered top-five predictions, in nats.") +
     `<div class="section-title token-controls">${renderControls()}${select("source", sources, "Score source")}</div>
     <p class="notice">${notice} <a href="${linkTo({page:"inputs"})}">Inspect replies ${icon("next")}</a></p>
@@ -548,6 +557,7 @@ function bindExplorer() {
   const length = single ? trace.logprobs.length : comparison.positions;
   const hashedMediaPositions = new Set(trace.coverage?.clipped_visual_prompt_positions);
   const firstReply = reference.logprobs.length - reference.generated_ids.length;
+  const replyKL = !single && comparison.reply_kl_mean != null ? getRun("sglang").reply_kl : null;
   const offset = trace.prompt_ids.length - firstReply;
   const ids = trace.prompt_ids.concat(reference.generated_ids);
   if (single && trace.coverage?.visual_target_id) {
@@ -564,7 +574,7 @@ function bindExplorer() {
     const flip = !single && !hidden && predictions[0][0][0] !== predictions[1][0][0];
     const top5 = !single && !hidden && predictions[0].some((column, field) =>
       column.some((value, rank) => value !== predictions[1][field][rank]));
-    return {index, id, hidden, scores, predictions, error, flip, top5, kl:candidate?.full_kl?.[index]};
+    return {index, id, hidden, scores, predictions, error, flip, top5, kl:candidate?.full_kl?.[index] ?? replyKL?.[index - firstReply]};
   });
   // A fixed scale across the whole trace makes distant token windows comparable.
   const showError = !single && comparison.max > 0;
@@ -597,7 +607,7 @@ function bindExplorer() {
   let selected = Math.min(view.score, length-1);
   $("#index").max = length - 1;
   function show(position) {
-    for (const button of document.querySelectorAll("[data-peak]")) button.disabled = !filtered.length;
+    for (const button of document.querySelectorAll("[data-peak]")) button.disabled = !filtered.some(row => row[button.dataset.peak] != null);
     if (!filtered.length) {
       $("#targets").innerHTML = '<p class="detail">No matching targets. Change your filter or search.</p>';
       $("#prediction").replaceChildren();
@@ -638,6 +648,7 @@ function bindExplorer() {
         `<div class="row"><code class="target">${tokenText(id)}</code><span>Token ID ${id}</span></div>
          <dl>${joinHTML(engines, (library, column) => `<div><dt>${engineLabel(library)} log p</dt><dd>${scores[column]}</dd></div>`)}
          ${single ? "" : `<div><dt>Absolute error</dt><dd>${error}</dd></div>`}
+         ${replyKL && index >= firstReply ? `<div><dt>Full reply KL · separate pass · nats</dt><dd>${replyKL[index - firstReply]}</dd></div>` : ""}
          ${candidate?.full_kl ? `<div><dt>Full KL · nats</dt><dd>${candidate.full_kl[index]}</dd></div>` : ""}</dl>
          <div class="section-title"><h3>Top five predictions</h3><span>Bar length shows probability</span></div>
          <div class="rankings">${joinHTML(engines, (library, column) =>
@@ -670,7 +681,9 @@ function bindExplorer() {
   $("#jump").onsubmit = event => { event.preventDefault(); jump(Number($("#index").value)); };
   for (const button of document.querySelectorAll("[data-peak]")) button.onclick = () => {
     const metric = button.dataset.peak;
-    const peak = filtered.reduce((largest, row) => row[metric] > largest[metric] ? row : largest);
+    const eligible = filtered.filter(row => row[metric] != null);
+    if (!eligible.length) return;
+    const peak = eligible.reduce((largest, row) => row[metric] > largest[metric] ? row : largest);
     show(filtered.indexOf(peak));
   };
   $("#generation").disabled = firstReply >= length;
@@ -738,7 +751,8 @@ function renderMethod() {
       (inkling ? "PYTORCH_ALLOC_CONF=expandable_segments:True " : "") + command +
       (fullScores(rows) ? " --full-kl" : "") + (!inkling && withSglang ? " --libraries transformers nanosgl sglang" : "");
     if (inkling && withSglang)
-      commands[title + " · SGLang with saved references"] = 'PYTHONPATH="$PWD/.parity/inkling-sglang/site:$PWD/python:$PWD" ' + command + " --libraries sglang --reuse transformers nanosgl";
+      commands[title + " · SGLang with saved references"] = 'MAX_JOBS=3 PYTHONPATH="$PWD/.parity/inkling-sglang/site:$PWD/python:$PWD" ' + command + " --libraries sglang --reuse transformers nanosgl" +
+        (getComparisons("sglang", mode).some(row => row.reply_kl_mean != null) ? " --full-kl" : "");
     if (!inkling)
       commands[title + " · Rebuild the comparison from saved runs"] = command + " --reuse transformers nanosgl" + (withSglang ? " sglang" : "");
   }
@@ -774,6 +788,7 @@ function renderMethod() {
     <p>Every comparison needs the same history and target. A prompt of P tokens produces P prefill predictions, ending at the first reply token. A reply of R tokens adds R − 1 predictions. The runner computes log-softmax in FP32 before sampling filters for Transformers and nanosgl. ${sglang ? "SGLang supplies its native scores." : ""} All logarithms are natural, measured in nats.</p>
     ${sampled ? "<p>At temperature 1, each library draws independently. The same seed can yield different samples. A replay scores the supplied Transformers reply on its original history. It never replaces the independent answer. A small sample cannot establish distributional equivalence.</p>" : ""}
     ${inkling && sglang ? "<p>SGLang can report image placeholders as ID zero. The runner asks for the image token’s log-probability at those positions and verifies the prompt layout. This cannot certify identical image features. A SGLang replay scores the whole supplied sequence as a prefill request. Decode columns label the corresponding reference positions. Use “Compare shared prefix” to check original cached predictions before the first different reply token.</p>" : ""}
+    ${inkling && traces.some(trace => trace.reply_kl) ? "<p>Full reply KL uses an extra score-only SGLang pass over the Transformers continuation, including EOS. It requests all 200,058 vocabulary log-probabilities in groups of up to 96 predictions. The history grows at each step. This measures the distribution on a fixed reply. The free-generation and top-five scores above come from separate requests and can differ slightly with prefill length.</p>" : ""}
     <h3>Exact equality and uncertainty</h3>
     <p>Exact counts compare the saved values with no tolerance. Top one compares the first-ranked ID. Exact top five requires all five ordered IDs and scores. The flip margin measures how strongly two rankings favor different top choices.</p>
     <p>KL(P ‖ Q) measures how much the next-token distribution changes from the left library P to the right library Q. Full KL sums p × (log p − log q) over the vocabulary. With only top-five scores, we bound the mass of missing predictions. A zero lower bound cannot prove equality. The overview weights each scored distribution equally across seeds.</p>

@@ -63,11 +63,21 @@ Identical logits give zero KL. The test also counts equal logits since a
 constant shift can leave probabilities unchanged. The top-five KL lower
 bound alone can miss differences in the tail.
 
-SGLang returns target and top-five log-probabilities. Its KL column is the
-lower bound. The engine replaces image token IDs with internal cache hashes.
+The standard SGLang trace contains target and top-five log-probabilities.
+Its KL column is a lower bound. The engine replaces image token IDs with internal cache hashes.
 The collector requests the real placeholder's score at those positions and
 retains the engine's reported IDs. A matching layout covers the count and
 location of patches. It makes no claim about the image features themselves.
+
+For full reply KL, `--full-kl` asks stock SGLang for every vocabulary entry
+at each Transformers reply position. A request supplies the original prompt
+plus the continuation through that position. SGLang predicts each target
+from the tokens before it. Its flat output format keeps up to 96 rows per
+request manageable. The runner restores vocabulary order, checks each target
+and computes KL in FP64. The report lists this second measurement separately
+because a score-only prefill can give different probabilities from cached
+generation. It includes EOS and excludes prompt rows. The nanosgl comparison
+shares this result only when every raw logit matches Transformers.
 
 The shared prefix contains only matching IDs from the independent replies. If
 generation diverges, the separate SGLang replay submits the prompt plus the

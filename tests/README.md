@@ -93,14 +93,17 @@ SGLANG_BUILD_RUST_EXTS=none uv pip install --target .parity/inkling-sglang/site 
 for temperature in 0 1; do
   PYTHONPATH="$PWD/.parity/inkling-sglang/site:$PWD/python:$PWD" python tests/parity.py \
     --model thinkingmachines/Inkling-2-Mini --libraries sglang \
-    --reuse transformers nanosgl --temperature "$temperature"
+    --reuse transformers nanosgl --temperature "$temperature" --full-kl
 done
 python tests/build_parity_report.py --model inkling-2-mini
 ```
 
 SGLang seeds a whole engine. Run all six inputs in the saved order for each
 seed. It generates the free replies before any extra calls to score a reference
-continuation. Return to the [Inkling installation](../README.md#install-inkling-support)
+continuation. `--full-kl` starts a separate scoring pass after generation.
+If all three libraries already ran, replace `--libraries sglang --reuse transformers nanosgl`
+with `--reuse transformers nanosgl sglang` to add full reply KL without new draws.
+Return to the [Inkling installation](../README.md#install-inkling-support)
 for new Transformers or nanosgl runs.
 
 ## Scheduler smoke tests

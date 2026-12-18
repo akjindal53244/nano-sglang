@@ -79,10 +79,14 @@ at the measured commit and its two changed dependencies. These commands use
 the same project `.venv`. The first command restores the SGLang dependency
 versions, including Transformers 5.19.0. The source build stays in an ignored
 folder on the import path of the SGLang commands only. Keep the checkpoint
-variable and the saved traces from the previous section.
+variable and the saved traces from the previous section. The first run
+compiles FlashInfer kernels for SM120. On our 64 GB host, allowing Ninja
+to compile one file per CPU exhausted system RAM. `MAX_JOBS` bounds the
+number of compiler processes without changing inference.
 
 ```bash
 uv pip install -e '.[dev,benchmark,sglang]' -c constraints.txt
+export MAX_JOBS=3
 SGLANG_BUILD_RUST_EXTS=none uv pip install --target .parity/inkling-sglang/site --no-deps \
   'sglang @ git+https://github.com/sgl-project/sglang.git@ffc106df9d1c59cc5e950f26fb728d363344e635#subdirectory=python' \
   sgl-deep-ep==0.1.3 tml-renderers==0.4.2

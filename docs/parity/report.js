@@ -714,6 +714,7 @@ function renderMethod() {
   const modelFlag = inkling ? " --model thinkingmachines/Inkling-2-Mini" : serving ? " --serving" : "";
   const commands = {};
   const examples = [...new Set(traces.map(trace => trace.request.example_name))];
+  const chunkSize = traces.find(trace => trace.prefill_chunk_size)?.prefill_chunk_size;
   const fullSuite = examples.length === Object.keys(titles).length;
   const fullScores = rows => rows.every(row => row.full_kl_max != null);
   if (!inkling && fullSuite && sampled && modes.length === 2 && sglang) {
@@ -762,6 +763,7 @@ function renderMethod() {
     <p>Each engine receives the same messages. Transformers uses AutoProcessor and AutoModelForMultimodalLM with automatic device placement. ${sglang ? "SGLang uses its stock Engine." : ""} These runs test one request at a time.</p>
     ${!inkling ? `<p>nanosgl uses ${serving ? "batched projections and paged FlashInfer decode" : "per-request projections, eager SDPA and PyTorch multinomial sampling"} with a 2,048-token prefill budget. It shares the template, processor, position builder, vision tower, FLA kernels, prompt scorer and SDPA prefill with Transformers. Matching scores cannot rule out a shared defect.</p>` : ""}
     ${inkling ? `<p>Transformers and nanosgl both expand the compressed expert weights to BF16. ${sglang ? "SGLang runs the original NVFP4 and MXFP8 expert computations with quantized activations. The same checkpoint can give different scores across these paths." : ""}</p>` : ""}
+    ${inkling && chunkSize ? `<p>The complete Alice prompt exhausted 96 GB in unchunked Transformers attention. Transformers and nanosgl processed it in chunks of up to ${count(chunkSize)} tokens, keeping the cache across chunks. The other inputs used one prefill. ${sglang ? "SGLang chose its own chunk size." : ""}</p>` : ""}
     ${inkling && examples.includes("border-collie") ? "<p>Inkling accepts still images. All libraries receive the same eight frames in chronological order for the border collie. The report shows reduced previews. For the full-resolution frames, decode the original MP4 at the zero-based indices in the saved request.</p>" : ""}
     <h3>Identical replies and correct answers</h3>
     <p>Identical replies require every generated ID to match, including reasoning and EOS. Accuracy compares the final answer with the expected text after trimming whitespace. Capitalization counts. The KV cache explanation has no unique wording. ${inkling ? "Reasoning counts only the tokens within Inkling’s thinking messages." : "Reasoning counts tokens before the closing &lt;/think&gt; marker."}</p>

@@ -50,6 +50,13 @@ Each library sees the same upright photos, including the EXIF rotation
 for Candy. The [scoring guide](replay/README.md#inkling-scores) explains
 the target scores, top-five predictions and KL divergence.
 
+The Alice chapters produce 16,378 prompt tokens. An unchunked Transformers
+prefill ran out of memory on the 96 GB card during attention. For Inkling
+text longer than 4,096 tokens the runner uses the public Transformers
+`generate(prefill_chunk_size=4096)` option and nanosgl's
+`LLM(max_extend_tokens=4096)`. Both traces record `prefill_chunk_size`.
+All other prompts use one prefill. SGLang chooses its own chunk size.
+
 Add `--resume` to finish missing requests after an interruption. To
 run only nanosgl against saved Transformers replies, use
 `--libraries nanosgl --reuse transformers`. For a single input, try

@@ -206,8 +206,10 @@ weights.
 accepts text and images. `LLM.chat` and `LLM.generate` process requests one
 at a time, offline on one GPU. Transformers expands the compressed expert
 weights for BF16 inference. Allow about 50 GiB for weights and additional
-room for attention. The eager attention matrices grow quadratically with
-prompt length.
+room for attention. Eager attention builds a matrix of query rows by key
+columns. For long text prompts, pass `max_extend_tokens=4096` to `LLM` to
+process up to 4,096 query rows at once. The cache keeps the history across
+chunks. Image prompts stay in one piece.
 
 ### Install Inkling support
 

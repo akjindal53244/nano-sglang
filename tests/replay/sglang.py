@@ -154,10 +154,7 @@ def run_sglang(runs, saved_results):
             if reference_path in saved_results:
                 ids = saved_results[reference_path]["generated_ids"]
                 saved = saved_results.get(path, {})
-                if ids not in (
-                    saved.get("generated_ids"),
-                    saved.get("replay", {}).get("generated_ids"),
-                ):
+                if ids != saved.get("replay", saved).get("generated_ids"):
                     references[path] = ids
     if not missing and not references:
         return
@@ -208,7 +205,11 @@ def run_sglang(runs, saved_results):
 
         # Run every independent draw before any extra scoring request.
         for request, path in runs:
-            if path not in references or reports[path]["generated_ids"] == references[path]:
+            if path not in references:
+                continue
+            if reports[path]["generated_ids"] == references[path]:
+                if reports[path].pop("replay", None) is not None:
+                    save_generation_result(path, reports[path])
                 continue
             print(f"Scoring Transformers reply · {request['example_name']}", flush=True)
             replay = generate_with_sglang(engine, tokenizer, request, references[path])

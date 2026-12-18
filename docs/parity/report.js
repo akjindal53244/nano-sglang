@@ -268,7 +268,8 @@ function renderOverview() {
   const effort = getRun("transformers").request.thinking_config.reasoning_effort;
   const fullKL = rows.some(row => row.full_kl_mean != null);
   const sglangRows = getComparisons("sglang");
-  return heading(escapeHTML(modelName) + " parity", `BF16 &nbsp; · &nbsp; ${setup} <span class="metadata">${escapeHTML(effort)} reasoning &nbsp; · &nbsp; Single request</span>`) +
+  const precision = inkling && sglangRows.length ? "BF16 and native mixed precision" : "BF16";
+  return heading(escapeHTML(modelName) + " parity", `${precision} &nbsp; · &nbsp; ${setup} <span class="metadata">${escapeHTML(effort)} reasoning &nbsp; · &nbsp; Single request</span>`) +
     `<section class="panel hero"><div class="summaries"><h2>Identical replies</h2>
      <p>Every generated token, including reasoning</p>
      ${renderSummary("transformers")}${sglangRows.length ? renderSummary("sglang") :
@@ -293,7 +294,7 @@ function renderOverview() {
      })}</tbody><tfoot><tr><th>All inputs</th><td></td><td data-label="Identical replies">${ratio(identical, rows.length)}</td>
      ${renderScoreCells(rows)}<td></td></tr></tfoot></table></div>
      <p class="caption">${scored} of ${rows.length} replies have comparable scores. ${coverage}
-       ${right === "sglang" && rows.some(row => row.replayed) ? "SGLang replays score the supplied sequence in a single prefill pass." : ""}
+       ${right === "sglang" && rows.some(row => row.replayed) ? "SGLang replays score the supplied sequence as a prefill request." : ""}
        ${scored ? `KL(${labels[left]} ‖ ${labels[right]}) is ${fullKL ? "computed over the full vocabulary" : "a lower bound based on the top five"} in nats.` : ""}
        ${inkling && inputs.includes("PIA26811") ? "Phobos uses eight frames sampled from the clip." : ""}</p>
      <details class="panel"><summary>All metrics · ${labels[left]} vs ${labels[right]}</summary>
@@ -427,7 +428,7 @@ function scoreCoverage(row) {
   if (!row.positions)
     return "Visual scores are unverified. SGLang hides visual placeholders and does not expose processed pixels. Inspect each library separately.";
   if (row.replayed && view.pair !== "transformers")
-    return "SGLang scored the Transformers history in one prefill pass. Cached decoding is measured separately in the independent replies.";
+    return "SGLang scored the Transformers history as a prefill request. Cached decoding is measured separately in the independent replies.";
   if (row.replayed)
     return "nanosgl scored the generated Transformers tokens on a separate replay. Choose a single library to inspect its independent reply.";
   if (row.reference_replayed)
@@ -680,7 +681,7 @@ function renderMethod() {
     const command = "python tests/parity.py" + inputFlag + modelFlag + " --max-new-tokens " + budget + sampleFlags;
     commands[modeTitles[mode] + " · Transformers and nanosgl"] = (inkling ? "PYTORCH_ALLOC_CONF=expandable_segments:True " : "") + command;
     if (getComparisons("sglang", mode).length)
-      commands[modeTitles[mode] + " · SGLang with saved references"] = command + " --libraries sglang --reuse transformers nanosgl";
+      commands[modeTitles[mode] + " · SGLang with saved references"] = (inkling ? 'PYTHONPATH="$PWD/.parity/inkling-sglang/site:$PWD/python:$PWD" ' : "") + command + " --libraries sglang --reuse transformers nanosgl";
   }
   const examples = new Set(traces.map(trace => trace.request.example_name));
   const outputDirectory = inkling ? ".parity/inkling" : ".parity/qwen38";
@@ -690,7 +691,7 @@ function renderMethod() {
     <p>${count(traces.length)} independent generations · ${traces.filter(trace => trace.replay).length} additional replays · Single GPU</p></div></div>
     <section class="method panel"><aside>
     <h2>Run configuration</h2><dl>${joinHTML(Object.entries({
-      Checkpoint: request.model, Revision: request.revision, Weights: "BF16",
+      Checkpoint: request.model, Revision: request.revision, Weights: inkling ? "NVFP4 and MXFP8 experts" : "BF16",
       ...evidence.local ? {} : {GPU: "RTX PRO 6000 Blackwell", PyTorch: "2.14.1 · CUDA 13.2"},
       Transformers: getRun("transformers").version, SGLang: sglang?.version ?? "No data",
       "Reasoning effort": request.thinking_config.reasoning_effort, "Max new tokens": count(request.max_new_tokens),
@@ -701,13 +702,14 @@ function renderMethod() {
     <article>
     <h2>What the numbers mean</h2>
     <p>Each engine receives the same messages. Transformers uses AutoProcessor and AutoModelForMultimodalLM with automatic device placement. ${sglang ? "SGLang uses its stock Engine." : ""} These runs test one request at a time.</p>
+    ${inkling ? `<p>Transformers and nanosgl both expand the compressed expert weights to BF16. ${sglang ? "SGLang runs the original NVFP4 and MXFP8 expert computations with quantized activations. The same checkpoint can give different scores across these paths." : ""}</p>` : ""}
     ${inkling ? "<p>Inkling accepts still images. All libraries receive the same eight frames in chronological order for Phobos. The video player shows the source clip. The request JSON lists the exact frame indices.</p>" : ""}
     <h3>Identical replies and correct answers</h3>
-    <p>Identical replies require every generated ID to match, including reasoning and EOS. Accuracy checks only the final answer after trimming whitespace. The KV cache explanation has no unique wording. ${inkling ? "Reasoning counts only the tokens within Inkling’s thinking messages." : "Reasoning counts tokens before the closing &lt;/think&gt; marker."}</p>
+    <p>Identical replies require every generated ID to match, including reasoning and EOS. Accuracy compares the final answer with the expected text after trimming whitespace. Capitalization counts. The KV cache explanation has no unique wording. ${inkling ? "Reasoning counts only the tokens within Inkling’s thinking messages." : "Reasoning counts tokens before the closing &lt;/think&gt; marker."}</p>
     <h3>Which scores can be compared?</h3>
     <p>Every comparison needs the same history and target. A prompt of P tokens produces P prefill predictions, ending at the first reply token. A reply of R tokens adds R − 1 predictions. The runner computes log-softmax in FP32 before sampling filters for Transformers and nanosgl. ${sglang ? "SGLang supplies its native scores." : ""} All logarithms are natural, measured in nats.</p>
     ${sampled ? "<p>At temperature 1, each library draws independently. The same seed can yield different samples. A replay scores the supplied Transformers reply on its original history. It never replaces the independent answer. A small sample cannot establish distributional equivalence.</p>" : ""}
-    ${inkling && sglang ? "<p>SGLang can report image placeholders as ID zero. The runner asks for the image token’s log-probability at those positions and verifies the prompt layout. This cannot certify identical image features. A SGLang replay scores the whole supplied sequence in one prefill pass. Decode columns label the corresponding reference positions. Use “Compare shared prefix” to check original cached predictions before the first different reply token.</p>" : ""}
+    ${inkling && sglang ? "<p>SGLang can report image placeholders as ID zero. The runner asks for the image token’s log-probability at those positions and verifies the prompt layout. This cannot certify identical image features. A SGLang replay scores the whole supplied sequence as a prefill request. Decode columns label the corresponding reference positions. Use “Compare shared prefix” to check original cached predictions before the first different reply token.</p>" : ""}
     <h3>Exact equality and uncertainty</h3>
     <p>Exact counts compare the saved values with no tolerance. Top one compares the first-ranked ID. Exact top five requires all five ordered IDs and scores. The flip margin measures how strongly two rankings favor different top choices.</p>
     <p>KL(P ‖ Q) measures how much the next-token distribution changes from the left library P to the right library Q. Full KL sums p × (log p − log q) over the vocabulary. With only top-five scores, we bound the mass of missing predictions. A zero lower bound cannot prove equality. The overview weights each target equally across seeds.</p>
@@ -716,6 +718,7 @@ function renderMethod() {
     <p>In the published financial run all three engines answer 108000. The largest gap occurs inside the prompt. A direct Transformers forward pass reproduced all 9,951 prompt scores. SGLang reproduced its own prompt scores across five seeds. The operation that first diverges remains unknown.</p>
     <p>SGLang reports placeholder IDs as zero and does not return processed visual tensors. Its video prompt contains 35 temporal pairs. The other two libraries form 36. Cross-library visual scores involving SGLang remain unverified.</p>` : ""}
     <h2>Reproduce the report</h2><p>Run from the repository root in the project environment. Preserve input order when reproducing sampled runs.</p>
+    ${inkling ? '<p>Follow the <a href="https://github.com/akjindal53244/nano-sglang/blob/feat/inkling-2-mini/tests/README.md#inkling-checkpoint-comparison">installation and checkpoint instructions</a> for each library first. Inkling requires a newer SGLang build than the Qwen suite.</p>' : ""}
     ${joinHTML(Object.entries(commands), ([name, command]) =>
       `<h3>${escapeHTML(name)}</h3><div class="command"><button aria-label="Copy command">${icon("copy")}</button><pre>${escapeHTML(command)}</pre></div>`)}
     <h3>Input sources</h3>

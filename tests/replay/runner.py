@@ -152,6 +152,10 @@ def run_transformers(pending_runs):
         for request, output_path in pending_runs:
             print(f"Running {output_path.stem} · {request['example_name']}", flush=True)
             output_path.parent.mkdir(parents=True, exist_ok=True)
+            if inkling:
+                # The JSON marks a complete trace. A failed rerun must never
+                # pair a previous result with a partially overwritten binary.
+                output_path.unlink(missing_ok=True)
             with output_path.with_suffix(".f32").open("wb") if inkling else nullcontext() as raw:
                 result = generate_with_transformers(model, processor, request, raw)
             save_generation_result(
@@ -179,6 +183,8 @@ def generate_with_nanosgl(llm, prompt, request, output_path=None, *, replay_ids=
         )
 
     if request["model"] == INKLING_MODEL:
+        if replay_ids is None:
+            output_path.unlink(missing_ok=True)
         suffix = ".f32" if replay_ids is None else ".replay.f32"
         with output_path.with_suffix(suffix).open("wb") as raw:
             return generate_with_inkling(

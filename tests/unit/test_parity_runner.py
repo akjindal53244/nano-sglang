@@ -23,24 +23,36 @@ from tests.replay.inputs import (
 from tests.replay.scores import compare_generation_results
 
 
-def test_published_html_matches_comparisons(tmp_path):
-    directory = build_parity_report.REPORT / "qwen3.8-27b"
+@pytest.mark.parametrize("model", ["qwen3.8-27b", "inkling-2-mini"])
+def test_published_html_matches_comparisons(tmp_path, model):
+    directory = build_parity_report.REPORT / model
     script = (directory / "evidence.js").read_text()
     encoded = script.split('"')[1]
     evidence = json.loads(gzip.decompress(base64.b64decode(encoded, validate=True)))
     for name in build_parity_report.COMPARISONS:
         assert evidence["comparisons"][name] == json.loads((directory / f"{name}.json").read_text())
-    for trace in evidence["runs"].values():
+    for name, trace in evidence["runs"].items():
+        request = trace["request"]
+        assert request["model"].split("/")[-1].lower() == model
+        if "video_frame_indices" in request:
+            assert list(map(int, evidence["frames"])) == request["video_frame_indices"]
+        if model == "inkling-2-mini" and "/nanosgl-" in name:
+            compared = trace.get("replay", trace)
+            assert compared["full_kl"]
         for scores in [trace, trace["replay"]] if "replay" in trace else [trace]:
-            lengths = [
-                sum(len(evidence["chunks"][index]) for index in scores[key])
-                for key in ("logprobs", "top5")
-            ]
-            assert lengths[0] == lengths[1] > 0
+            lengths = {
+                key: sum(len(evidence["chunks"][index]) for index in scores[key])
+                for key in ("logprobs", "top5", "full_kl")
+                if key in scores
+            }
+            assert lengths["logprobs"] == lengths["top5"] > 0
+            if "full_kl" in lengths:
+                assert lengths["full_kl"] == lengths["logprobs"]
 
     output = tmp_path / "report.html"
-    build_parity_report.write_standalone_report(script, output)
+    build_parity_report.write_standalone_report(script, output, model)
     html = output.read_text()
+    assert f"<title>{model} parity" in html.lower()
     assert script in html and "<script src=" not in html
     assert "data:video/mp4;base64," in html and "data:image/jpeg;base64," in html
 
@@ -368,3 +380,60 @@ def test_sampled_reuse_only_scores_missing_reference(tmp_path, monkeypatch):
     collect.assert_called_once_with(
         [(reference["request"], path, sample, reference["generated_ids"])]
     )
+
+
+def test_full_kl_detects_a_change_below_the_top_five(tmp_path):
+    import numpy as np
+
+    from tests.replay.scores import compare_full_vocabulary
+
+    # Swap two tail values. Neither the normalization constant nor any of the
+    # top five probabilities changes, yet KL over the entire vocabulary is positive.
+    reference = np.array([[8, 7, 6, 5, 4, 3, 2], [7, 6, 5, 4, 3, 2, 1]], dtype=np.float32)
+    candidate = reference.copy()
+    candidate[1, -2:] = reference[1, -2:][::-1]
+    left, right = tmp_path / "left", tmp_path / "right"
+    reference.tofile(left)
+    candidate.tofile(right)
+    result = compare_full_vocabulary(left, right, 2, 7)
+    json.dumps(result, allow_nan=False)  # The full trace is exported verbatim.
+    p = torch.tensor(reference[1], dtype=torch.float64).softmax(-1)
+    assert result["full_kl"] == pytest.approx([0, (p[-2] - p[-1]).item()])
+    assert (result["exact_logits"], result["raw_logits"], result["logit_max"]) == (12, 14, 1)
+    with pytest.raises(ValueError, match="incomplete"):
+        compare_full_vocabulary(left, right, 3, 7)
+    np.array([30, -30], dtype=np.float32).tofile(left)
+    np.array([30, -29], dtype=np.float32).tofile(right)
+    tiny_kl = compare_full_vocabulary(left, right, 1, 2)["full_kl"][0]
+    assert tiny_kl == pytest.approx(np.exp(-60) * (np.e - 2), abs=1e-36)
+    reference.tofile(left)
+    candidate[0, 0] = np.nan
+    candidate.tofile(right)
+    with pytest.raises(ValueError, match="Nonfinite"):
+        compare_full_vocabulary(left, right, 2, 7)
+
+
+def test_inkling_counts_only_reasoning_content():
+    from tests.replay.inputs import INKLING_MODEL
+    from tests.replay.scores import reasoning_token_count
+
+    reply = {"request": {"model": INKLING_MODEL}, "generated_ids": [200001, 200008, 12, 13]}
+    assert reasoning_token_count(reply) is None
+    reply["generated_ids"] += [200010, 200001, 200004, 14, 200010, 200006]
+    assert reasoning_token_count(reply) == 2
+
+
+def test_inkling_reuses_the_six_inputs_and_replaces_only_the_video():
+    from tests.replay.inputs import INKLING_MODEL, render_messages
+
+    for name in EXAMPLES:
+        request = prepare_generation_request(name, 8192, None, INKLING_MODEL)
+        assert request["messages"] == prepare_input_messages(name, relative_paths=True)
+        assert request["thinking_config"] == {"reasoning_effort": "xhigh"}
+        content = render_messages(request)[-1]["content"]
+        assert content[-1]["text"] == EXAMPLES[name]["question"]
+        if name == "PIA26811":
+            assert len(content) == 9 and all(item["type"] == "image" for item in content[:-1])
+            assert request["video_frame_indices"] == [0, 123, 246, 369, 491, 614, 737, 860]
+        elif name == "candy":
+            assert content[0]["image"].height > content[0]["image"].width

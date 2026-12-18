@@ -28,7 +28,12 @@ from tests.replay.inputs import (
     thinking_config,
 )
 from tests.replay.runner import run_nanosgl, run_transformers
-from tests.replay.scores import compare_full_vocabulary, write_parity_report, write_reasoning_report
+from tests.replay.scores import (
+    INKLING_VOCAB_SIZE,
+    compare_full_vocabulary,
+    write_parity_report,
+    write_reasoning_report,
+)
 from tests.replay.sglang import run_sglang, write_sglang_report
 
 LIBRARIES = ("transformers", "nanosgl", "sglang")
@@ -99,6 +104,13 @@ def prepare_runs(args):
             result = json.loads(path.read_text())
             if result.get("request") != request:
                 raise SystemExit(f"Different request in {path}")
+            if args.model == INKLING_MODEL and library != "sglang":
+                raw = path.with_suffix(".f32")
+                expected = len(result["logprobs"]) * INKLING_VOCAB_SIZE * 4
+                if not raw.exists() or raw.stat().st_size != expected:
+                    raise SystemExit(
+                        f"Missing or incomplete {raw}. Rerun {library} without --reuse."
+                    )
             if library == "sglang" and seed is not None:
                 if result["example_order"] != args.example_names:
                     raise SystemExit(f"Different SGLang sample order in {path}")
@@ -184,6 +196,8 @@ def write_reports(args, result_paths):
             if reference["prompt_ids"] != result["prompt_ids"]:
                 continue
             replay = reference["generated_ids"] != result["generated_ids"]
+            if not replay:
+                result.pop("replay", None)
             trace = result["replay"] if replay else result
             if trace["generated_ids"] != reference["generated_ids"]:
                 raise ValueError("Full-vocabulary KL needs identical histories")

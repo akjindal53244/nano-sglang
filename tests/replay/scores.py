@@ -8,6 +8,7 @@ import statistics
 
 from .inputs import EXAMPLES, INKLING_MODEL
 
+INKLING_VOCAB_SIZE = 200_058  # Excludes the padded embedding rows.
 TOP_PREDICTIONS = 5
 SCORING_BATCH_SIZE = 64  # Up to 64 token rows × 248,320 vocabulary columns per log-softmax.
 
@@ -93,7 +94,9 @@ def estimate_kl_lower_bound(reference: dict[int, float], candidate: dict[int, fl
     )
 
 
-def compare_full_vocabulary(reference_path, candidate_path, positions, vocab_size=200058):
+def compare_full_vocabulary(
+    reference_path, candidate_path, positions, vocab_size=INKLING_VOCAB_SIZE
+):
     """Compute KL(reference || candidate) in nats before top-k and top-p filtering.
 
     A 10K prompt × 200,058 logits takes over 7 GiB per model. Memory-map both
@@ -128,12 +131,15 @@ def compare_full_vocabulary(reference_path, candidate_path, positions, vocab_siz
             shifted = scores.astype(np.float64) - scores.max(axis=1, keepdims=True)
             log_probs.append(shifted - np.log(np.exp(shifted).sum(axis=1, keepdims=True)))
         log_p, log_q = log_probs
-        kl = (np.exp(log_p) * (log_p - log_q)).sum(axis=1)
-        divergences.extend(np.maximum(kl, 0).tolist())
+        # Add q - p to each KL term. The additions sum to zero, and each
+        # resulting term is nonnegative, even for a change deep in the tail.
+        delta = log_q - log_p
+        kl = (np.exp(log_p) * (np.expm1(delta) - delta)).sum(axis=1)
+        divergences.extend(kl.tolist())
     return {
         "full_kl": divergences,
         "raw_logits": positions * vocab_size,
-        "exact_logits": exact,
+        "exact_logits": int(exact),
         "logit_max": max_error,
     }
 
@@ -225,19 +231,45 @@ def compare_generation_results(reference, result):
     if trace["generated_ids"] != reference["generated_ids"]:
         return dict(row, scores_match=False, error="Different generated token IDs")
 
-    eos_ids = (200006,) if reference["request"]["model"] == INKLING_MODEL else (248046, 248044)
+    inkling = reference["request"]["model"] == INKLING_MODEL
+    eos_ids = (200006,) if inkling else (248046, 248044)
     for run in (reference, result):
         tokens = run["generated_ids"]
-        if not tokens or (tokens[-1] in eos_ids) != (run["stop_reason"] == "eos"):
+        if (
+            not tokens
+            or any(t in eos_ids for t in tokens[:-1])
+            or (tokens[-1] in eos_ids) != (run["stop_reason"] == "eos")
+        ):
             raise ValueError("Inconsistent end of generation")
         validate_token_scores(prompt_targets + tokens, run["logprobs"], run["top5"])
+        # Inkling samples from the full vocabulary. With ties, either maximal
+        # ID is valid even when topk and argmax order the tied IDs differently.
+        if (
+            inkling
+            and greedy
+            and any(
+                run["logprobs"][i] != run["top5"][i][1][0]
+                for i in range(len(prompt_targets), len(run["logprobs"]))
+            )
+        ):
+            raise ValueError("Greedy reply contains a non-maximal prediction")
     if row["replayed"]:
         validate_token_scores(
             prompt_targets + trace["generated_ids"], trace["logprobs"], trace["top5"]
         )
     # The final prompt row predicts the first generated token.
     row.update(summarize_scores(reference, trace, prefill=len(prompt_targets) + 1))
-    if reference["request"]["model"] == INKLING_MODEL:
+    if inkling:
+        total = row["positions"] * INKLING_VOCAB_SIZE
+        exact, maximum = trace["exact_logits"], trace["logit_max"]
+        if (
+            trace["raw_logits"] != total
+            or not 0 <= exact <= total
+            or not math.isfinite(maximum)
+            or maximum < 0
+            or (maximum == 0) != (exact == total)
+        ):
+            raise ValueError("Inconsistent full-vocabulary score counts")
         divergences = trace["full_kl"]
         if len(divergences) != row["positions"] or not all(
             math.isfinite(x) and x >= 0 for x in divergences
@@ -246,9 +278,9 @@ def compare_generation_results(reference, result):
         row.update(
             full_kl_mean=statistics.fmean(divergences),
             full_kl_max=max(divergences),
-            raw_logits=trace["raw_logits"],
-            exact_logits=trace["exact_logits"],
-            logit_max=trace["logit_max"],
+            raw_logits=total,
+            exact_logits=exact,
+            logit_max=maximum,
         )
         row["scores_match"] &= row["raw_logits"] == row["exact_logits"] and row["full_kl_max"] == 0
     return row
@@ -292,11 +324,12 @@ def write_parity_report(results, output_dir, mode):
     model = request["model"]
     effort = request["thinking_config"]["reasoning_effort"]
     print(f"Comparing {model} · {mode} · {effort}")
+    precision = "Expanded NVFP4 and MXFP8 weights in BF16" if model == INKLING_MODEL else "BF16"
     rows = [compare_generation_results(run["transformers"], run["nanosgl"]) for run in results]
     lines = [
         f"# {model} · {mode} · {effort}",
         "",
-        f"BF16 · {request['revision']} · Transformers vs nanosgl",
+        f"{precision} · {request['revision']} · Transformers vs nanosgl",
         "",
         "Scores include EOS. Log-probability errors are absolute differences in nats.",
         "Greedy scores cover the whole prompt after the first token and all generated tokens."
@@ -318,6 +351,22 @@ def write_parity_report(results, output_dir, mode):
             f"{row['prefill_max']:.7g} | {row['decode_max']:.7g} | {row['top5_exact']} | "
             f"{row['same_ids']} | {row['same_answer']} |"
         )
+    if model == INKLING_MODEL:
+        table += [
+            "",
+            "All vocabulary columns before sampling, including the EOS prediction.",
+            "",
+            "| Input | Seed | Exact logits | Max logit error | Mean KL | Max KL | Replayed |",
+            "|---|---:|---:|---:|---:|---:|---|",
+        ]
+        for row in rows:
+            if "error" not in row:
+                seed = row["seed"] if row["seed"] is not None else "–"
+                table.append(
+                    f"| {row['example_name']} | {seed} | {row['exact_logits']}/{row['raw_logits']} | "
+                    f"{row['logit_max']:.7g} | {row['full_kl_mean']:.7g} | {row['full_kl_max']:.7g} | "
+                    f"{row['replayed']} |"
+                )
     lines.extend(table)
     fixed_answers = [row for row in rows if row["expected"] is not None]
     if fixed_answers:

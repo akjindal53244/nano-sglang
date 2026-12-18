@@ -22,7 +22,7 @@ ENV PATH="/root/.local/bin:${PATH}"
 WORKDIR /app
 
 # Copy all source files (editable install requires source to exist)
-COPY pyproject.toml README.md LICENSE constraints.txt ./
+COPY pyproject.toml README.md LICENSE constraints*.txt ./
 COPY python/ ./python/
 
 # Create venv and install dependencies. torch-c-dlpack-ext is the prebuilt DLPack

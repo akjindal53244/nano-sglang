@@ -21,7 +21,7 @@ import triton
 import triton.language as tl
 from nanosgl.config import ModelConfig
 from nanosgl.distributed import all_reduce, get_tp_info
-from nanosgl.model import load_gate_up_shard, load_shard
+from nanosgl.model import load_shard
 from nanosgl.utils import align_ceil, div_ceil, div_even
 from torch import nn
 
@@ -47,11 +47,13 @@ class MoEFeedForward(nn.Module):
 
     @staticmethod
     def _load_expert_weights(parameter: nn.Parameter, value: torch.Tensor, projection) -> int:
-        """Select the expert, then use the same sharding rule as a dense feed-forward."""
+        """Split down by input columns and pack gate and up by output rows."""
         expert_id, projection_id = projection
         if projection_id is None:  # down_proj splits the input columns.
             return load_shard(parameter[expert_id], value, tp=get_tp_info(), dim=1)
-        return load_gate_up_shard(parameter[expert_id], value, projection_id)
+        # This expert's packed rows are [gate | up], each of width I on this rank.
+        destination = parameter[expert_id].chunk(2)[projection_id]
+        return load_shard(destination, value, tp=get_tp_info())
 
     @torch.cuda.nvtx.range("MLP")
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

@@ -159,7 +159,7 @@ def _pil_rgb(image):
 
 def _decode_image(source, pixels_left):
     """Read the header and check the decoded pixel count before allocating RGB."""
-    from torchvision.io import decode_image
+    from transformers.image_utils import load_image_as_tensor
 
     is_pil_image = isinstance(source, Image.Image)
     image = source if is_pil_image else Image.open(source, formats=["PNG", "JPEG", "WEBP"])
@@ -169,11 +169,11 @@ def _decode_image(source, pixels_left):
     if is_pil_image:
         return _pil_rgb(ImageOps.exif_transpose(image)), pixels_left
 
-    # View the compressed file as [bytes] without copying. The checkpoint's
-    # loader decodes [3, height, width] in file order, ignoring EXIF rotation.
-    encoded_bytes = torch.frombuffer(source.getbuffer(), dtype=torch.uint8)
+    # Feed the verified bytes to the checkpoint's own decoder. Its EXIF
+    # behavior differs across the two supported Transformers releases.
+    encoded = base64.b64encode(source.getbuffer()).decode("ascii")
     try:
-        pixels = decode_image(encoded_bytes, mode="RGB")
+        pixels = load_image_as_tensor(f"data:image/{image.format.lower()};base64,{encoded}")
         if pixels.dtype == torch.uint16:
             # The processor divides by 255. Scale all 16 bits before normalization.
             from torchvision.transforms.v2.functional import to_dtype

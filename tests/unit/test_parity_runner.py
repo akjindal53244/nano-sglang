@@ -3,6 +3,7 @@
 import base64
 import gzip
 import json
+import math
 import os
 import sys
 from copy import deepcopy
@@ -16,6 +17,8 @@ from tests import build_parity_report, parity
 from tests.replay import runner, sglang
 from tests.replay.inputs import (
     EXAMPLES,
+    INKLING_MODEL,
+    MODEL,
     prepare_generation_request,
     prepare_input_messages,
     thinking_config,
@@ -23,8 +26,10 @@ from tests.replay.inputs import (
 from tests.replay.scores import compare_with_transformers, exact_parity
 
 
-def test_published_html_matches_comparisons(tmp_path):
-    directory = build_parity_report.REPORT / "qwen3.8-27b"
+@pytest.mark.parametrize("checkpoint,vocab_size", [(MODEL, 248320), (INKLING_MODEL, 200058)])
+def test_published_html_matches_comparisons(tmp_path, checkpoint, vocab_size):
+    model = checkpoint.split("/")[-1].lower()
+    directory = build_parity_report.REPORT / model
     script = (directory / "evidence.js").read_text()
     encoded = script.split('"')[1]
     evidence = json.loads(gzip.decompress(base64.b64decode(encoded, validate=True)))
@@ -32,7 +37,7 @@ def test_published_html_matches_comparisons(tmp_path):
     measured = {row["example_name"] for row in evidence["comparisons"]["greedy"]}
     assert measured == EXAMPLES.keys()
     assert evidence["execution_mode"] == "reference"
-    # Enforce the published Qwen claim without loading the checkpoint in CI.
+    # Enforce the published Transformers result without loading the checkpoint in CI.
     for mode, seeds in (("greedy", [None]), ("sampling", parity.DEFAULT_SEEDS)):
         rows = evidence["comparisons"][mode]
         assert [(row["example_name"], row["seed"]) for row in rows] == [
@@ -40,8 +45,11 @@ def test_published_html_matches_comparisons(tmp_path):
         ]
         for row in rows:
             assert exact_parity(row) and not row["replayed"]
-            assert row["vocab_size"] == 248320 and row["positions"] == row["exact_vocab_rows"]
+            assert row["vocab_size"] == vocab_size and row["positions"] == row["exact_vocab_rows"]
             assert row["full_kl_mean"] == row["full_kl_max"] == 0
+            if checkpoint == INKLING_MODEL:
+                assert row["raw_logits"] == row["exact_logits"] == row["positions"] * vocab_size
+                assert row["logit_max"] == 0
             # The bundle stores equal blocks once. Equal block indices therefore
             # compare the underlying raw traces without expanding the whole report.
             suffix = "greedy" if row["seed"] is None else f"sample-{row['seed']}"
@@ -49,6 +57,12 @@ def test_published_html_matches_comparisons(tmp_path):
                 evidence["runs"][f"{row['example_name']}/{library}-{suffix}"]
                 for library in ("transformers", "nanosgl")
             )
+            if checkpoint == INKLING_MODEL:
+                native = evidence["runs"][f"{row['example_name']}/sglang-{suffix}"]
+                assert native["request"] == reference["request"]
+                assert native.get("replay", native)["generated_ids"] == reference["generated_ids"]
+                assert len(native["reply_kl"]) == row["transformers_tokens"]
+                assert all(math.isfinite(kl) and kl >= 0 for kl in native["reply_kl"])
             for field in (
                 "prompt_ids",
                 "generated_ids",
@@ -64,17 +78,20 @@ def test_published_html_matches_comparisons(tmp_path):
         request = trace["request"]
         assert request["example_name"] in measured
         assert request == prepare_generation_request(
-            request["example_name"], request["max_new_tokens"], request["seed"]
+            request["example_name"], request["max_new_tokens"], request["seed"], model=checkpoint
         )
+        if "video_frame_indices" in request:
+            assert list(map(int, evidence["frames"])) == request["video_frame_indices"]
         for scores in [trace, trace["replay"]] if "replay" in trace else [trace]:
             lengths = [
                 sum(len(evidence["chunks"][index]) for index in scores[key])
-                for key in ("logprobs", "top5")
+                for key in ("logprobs", "top5", "full_kl")
+                if key in scores
             ]
-            assert lengths[0] == lengths[1] > 0
+            assert len(set(lengths)) == 1 and lengths[0] > 0
 
     output = tmp_path / "report.html"
-    build_parity_report.write_standalone_report(script, output)
+    build_parity_report.write_standalone_report(script, output, model)
     html = output.read_text()
     assert script in html and "<script src=" not in html
     assert "data:video/mp4;base64," in html and "data:image/jpeg;base64," in html
@@ -524,18 +541,64 @@ def test_live_suite_checks_real_trace_pairs_and_escapes_answers(tmp_path, change
     assert "</script><em>" not in page and "/* RUN_DATA */" not in page
 
 
-def test_text_checkpoint_skips_media_and_rejects_mixed_references(tmp_path):
+def test_full_kl_requires_fresh_comparison():
     from tests import run_parity
 
-    model = "Qwen/Qwen3-0.6B"
-    request = prepare_generation_request("france", 8192, None, model=model)
-    assert isinstance(request["messages"][-1]["content"], str)
-    assert request["thinking_config"] == {"enable_thinking": True}
-    with pytest.raises(SystemExit):
-        parity.parse_arguments(["--model", model, "--examples", "candy"])
-    args = ["--models", model, "--examples", "candy", "--output-root", str(tmp_path)]
-    assert run_parity.main(args) == 1
-    (result,) = tmp_path.glob("*/results.json")
-    assert all(job["status"] == "Skipped" for job in json.loads(result.read_text())["jobs"])
     with pytest.raises(SystemExit):
         run_parity.parse_arguments(["--full-kl", "--libraries", "nanosgl"])
+
+
+def test_full_kl_detects_a_change_below_the_top_five(tmp_path):
+    import numpy as np
+
+    from tests.replay.scores import compare_full_distributions
+
+    # Swap two tail values. Neither the normalization constant nor any of the
+    # top five probabilities changes, yet KL over the entire vocabulary is positive.
+    reference = np.array([[8, 7, 6, 5, 4, 3, 2], [7, 6, 5, 4, 3, 2, 1]], dtype=np.float32)
+    candidate = reference.copy()
+    candidate[1, -2:] = reference[1, -2:][::-1]
+    left, right = tmp_path / "left", tmp_path / "right"
+    reference.tofile(left)
+    candidate.tofile(right)
+    result = compare_full_distributions(left, right, 2, raw=True)
+    json.dumps(result, allow_nan=False)  # The full trace is exported verbatim.
+    p = torch.tensor(reference[1], dtype=torch.float64).softmax(-1)
+    assert result["full_kl"] == pytest.approx([0, (p[-2] - p[-1]).item()])
+    assert (result["exact_logits"], result["raw_logits"], result["logit_max"]) == (12, 14, 1)
+    with pytest.raises(ValueError, match="Unexpected full-vocabulary"):
+        compare_full_distributions(left, right, 3, raw=True)
+    np.array([30, -30], dtype=np.float32).tofile(left)
+    np.array([30, -29], dtype=np.float32).tofile(right)
+    tiny_kl = compare_full_distributions(left, right, 1, raw=True)["full_kl"][0]
+    assert tiny_kl == pytest.approx(np.exp(-60) * (np.e - 2), abs=1e-36)
+    reference.tofile(left)
+    candidate[0, 0] = np.nan
+    candidate.tofile(right)
+    with pytest.raises(ValueError, match="Nonfinite"):
+        compare_full_distributions(left, right, 2, raw=True)
+
+
+def test_inkling_counts_only_reasoning_content():
+    from tests.replay.scores import reasoning_token_count
+
+    reply = {"request": {"model": INKLING_MODEL}, "generated_ids": [200001, 200008, 12, 13]}
+    assert reasoning_token_count(reply) is None
+    reply["generated_ids"] += [200010, 200001, 200004, 14, 200010, 200006]
+    assert reasoning_token_count(reply) == 2
+
+
+def test_inkling_reuses_the_six_inputs_and_replaces_only_the_video():
+    from tests.replay.inputs import render_messages
+
+    for name in EXAMPLES:
+        request = prepare_generation_request(name, 8192, None, model=INKLING_MODEL)
+        assert request["messages"] == prepare_input_messages(name, relative_paths=True)
+        assert request["thinking_config"] == {"reasoning_effort": "xhigh"}
+        content = render_messages(request)[-1]["content"]
+        assert content[-1]["text"] == EXAMPLES[name]["question"]
+        if name == "border-collie":
+            assert len(content) == 9 and all(item["type"] == "image" for item in content[:-1])
+            assert request["video_frame_indices"] == [0, 43, 85, 128, 171, 214, 256, 299]
+        elif name == "candy":
+            assert content[0]["image"].height > content[0]["image"].width

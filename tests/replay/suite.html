@@ -120,7 +120,6 @@ function render(){
     if(job.rows.length && !visible.length)return "";
     return `<section><div class="row"><h2>${job.model} &nbsp; <small>${job.temperature?"Temperature 1":"Greedy"}</small></h2>
       <div>${job.log && job.status!=="Skipped" ? `<a href="${job.log}">Run log ↗</a> &nbsp;`:""}${badge(job.status)}</div></div>
-      ${job.skipped.length?`<p>Text model · skipped media inputs &nbsp; ${job.skipped.join(", ")}</p>`:""}
       ${job.error?`<p class="Error">${escapeHTML(job.error)}</p>`:""}
       ${visible.length?`<div class="scroll"><table><thead><tr><th>Result</th><th>Input</th><th>Seed</th><th>Engines</th>
       <th>Same IDs</th><th>Exact log probs</th><th>Exact top 5</th><th>Max |Δ|</th><th>KL bound</th><th>Full KL</th></tr></thead>

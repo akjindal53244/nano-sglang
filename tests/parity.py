@@ -21,10 +21,22 @@ from tempfile import TemporaryDirectory
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tests.replay.inputs import EXAMPLES, MODEL, MODELS, prepare_generation_request, trace_path
+from tests.replay.inputs import (
+    EXAMPLES,
+    INKLING_MODEL,
+    MODEL,
+    MODELS,
+    prepare_generation_request,
+    trace_path,
+)
 from tests.replay.runner import run_nanosgl, run_transformers
-from tests.replay.scores import write_parity_report, write_reasoning_report
-from tests.replay.sglang import run_sglang, write_sglang_report
+from tests.replay.scores import (
+    INKLING_VOCAB_SIZE,
+    compare_full_distributions,
+    write_parity_report,
+    write_reasoning_report,
+)
+from tests.replay.sglang import measure_inkling_reply_kl, run_sglang, write_sglang_report
 
 LIBRARIES = ("transformers", "nanosgl", "sglang")
 DEFAULT_SEEDS = [42, 123, 456, 789, 1024]
@@ -69,15 +81,20 @@ def parse_arguments(argv):
     parser.add_argument(
         "--full-kl",
         action="store_true",
-        help="Compare every vocab score from fresh Transformers and nanosgl runs. Allow 55 GiB scratch for Qwen3.8 greedy.",
+        help="Compare full distributions. For Inkling with SGLang, also score the Transformers reply over the entire vocabulary. Allow 55 GiB scratch for Qwen3.8 greedy.",
     )
     args = parser.parse_args(argv)
-    if args.model != MODEL:
-        args.serving = True  # Only the hybrid decoder has a reference mode.
-        if args.output_dir is None:
-            args.output_dir = Path(".parity") / args.model.split("/")[-1].lower()
+    if args.model == INKLING_MODEL and args.serving:
+        parser.error("--serving is only available for Qwen3.8")
     if args.output_dir is None:
-        args.output_dir = Path(".parity/qwen38-serving" if args.serving else ".parity/qwen38")
+        folder = (
+            "inkling"
+            if args.model == INKLING_MODEL
+            else "qwen38-serving"
+            if args.serving
+            else "qwen38"
+        )
+        args.output_dir = Path(".parity") / folder
     if args.command and not args.example_name:
         parser.error("Choose an example or list")
     if len(set(args.seeds)) != len(args.seeds):
@@ -87,25 +104,22 @@ def parse_arguments(argv):
 
     if args.examples and args.example_name:
         parser.error("Choose either example NAME or --examples")
-    available = [
-        name
-        for name, example in EXAMPLES.items()
-        if MODELS[args.model]["media"] or "media" not in example
-    ]
     args.example_names = (
         [args.example_name]
         if args.example_name and args.example_name != "list"
-        else args.examples or available
+        else args.examples or list(EXAMPLES)
     )
-    if not set(args.example_names) <= set(available):
-        parser.error(f"{args.model} accepts only {', '.join(available)}")
     if len(set(args.example_names)) != len(args.example_names):
         parser.error("Choose each example only once")
     if not args.temperature:
         args.seeds = [None]  # Greedy generation runs once, without a random seed.
 
-    if args.full_kl and (
-        args.resume or not {"transformers", "nanosgl"} <= set(args.libraries) - set(args.reuse)
+    if (
+        args.model != INKLING_MODEL
+        and args.full_kl
+        and (
+            args.resume or not {"transformers", "nanosgl"} <= set(args.libraries) - set(args.reuse)
+        )
     ):
         parser.error("--full-kl needs fresh transformers and nanosgl runs")
     args.libraries = set(args.libraries) | set(args.reuse)
@@ -136,6 +150,13 @@ def prepare_runs(args):
                 raise SystemExit(f"Different nanosgl execution mode in {path}")
             if result.get("request") != request:
                 raise SystemExit(f"Different request in {path}")
+            if args.model == INKLING_MODEL and library != "sglang":
+                raw = path.with_suffix(".f32")
+                expected = len(result["logprobs"]) * INKLING_VOCAB_SIZE * 4
+                if not raw.exists() or raw.stat().st_size != expected:
+                    raise SystemExit(
+                        f"Missing or incomplete {raw}. Rerun {library} without --reuse."
+                    )
             if library == "sglang" and seed is not None:
                 if result["example_order"] != args.example_names:
                     raise SystemExit(f"Different SGLang sample order in {path}")
@@ -191,6 +212,9 @@ def run_models(args, score_dir=None):
             run_nanosgl(nanosgl_runs, reference=not args.serving, score_dir=score_dir)
 
     if "sglang" in args.libraries:
+        for _, paths in runs:
+            if "transformers" in paths and paths["transformers"] not in saved_results:
+                saved_results[paths["transformers"]] = json.loads(paths["transformers"].read_text())
         for seed in args.seeds:
             runs_for_seed = [
                 (request, output_paths["sglang"])
@@ -198,7 +222,14 @@ def run_models(args, score_dir=None):
                 if request["seed"] == seed
             ]
             run_sglang(runs_for_seed, saved_results)
-    return [paths for _, paths in runs]
+    result_paths = [paths for _, paths in runs]
+    if (
+        args.full_kl
+        and args.model == INKLING_MODEL
+        and {"transformers", "sglang"} <= args.libraries
+    ):
+        measure_inkling_reply_kl(result_paths)
+    return result_paths
 
 
 def write_reports(args, result_paths):
@@ -210,6 +241,28 @@ def write_reports(args, result_paths):
         {library: json.loads(path.read_text()) for library, path in output_paths.items()}
         for output_paths in result_paths
     ]
+    if args.model == INKLING_MODEL and {"transformers", "nanosgl"} <= args.libraries:
+        for run, paths in zip(results, result_paths, strict=True):
+            reference, result = run["transformers"], run["nanosgl"]
+            if reference["prompt_ids"] != result["prompt_ids"]:
+                continue
+            replay = reference["generated_ids"] != result["generated_ids"]
+            if not replay:
+                result.pop("replay", None)
+            trace = result["replay"] if replay else result
+            if trace["generated_ids"] != reference["generated_ids"]:
+                raise ValueError("Full-vocabulary KL needs identical histories")
+            trace.update(
+                compare_full_distributions(
+                    paths["transformers"].with_suffix(".f32"),
+                    paths["nanosgl"].with_suffix(".replay.f32" if replay else ".f32"),
+                    len(reference["logprobs"]),
+                    raw=True,
+                )
+            )
+            paths["nanosgl"].write_text(
+                json.dumps(result, allow_nan=False, separators=(",", ":")) + "\n"
+            )
     if args.temperature:
         write_reasoning_report(results, output_dir)
     if "sglang" in args.libraries and len(args.libraries) > 1:
@@ -236,7 +289,7 @@ def main(argv=None):
     )
     if "nanosgl" in args.libraries:
         print("nanosgl mode:", "serving" if args.serving else "reference", flush=True)
-    if args.full_kl:
+    if args.full_kl and args.model != INKLING_MODEL:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=args.output_dir) as scratch:
             result_paths = run_models(args, Path(scratch))

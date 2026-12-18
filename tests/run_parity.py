@@ -23,7 +23,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests import parity
-from tests.replay.inputs import EXAMPLES, MODEL, MODELS, trace_path
+from tests.replay.inputs import EXAMPLES, INKLING_MODEL, MODEL, MODELS, trace_path
 from tests.replay.scores import exact_parity
 
 
@@ -69,7 +69,7 @@ def parse_arguments(argv, *, batch=False):
     parser.add_argument("--reuse", nargs="+", choices=parity.LIBRARIES, default=[])
     args = parser.parse_args(argv)
     args.batch = batch or args.mixed or args.batch_sizes is not None
-    args.models = args.models or ([MODEL] if args.batch else list(MODELS))
+    args.models = args.models or [MODEL]
     args.libraries = args.libraries or (parity.LIBRARIES[:2] if args.batch else parity.LIBRARIES)
     args.examples = args.examples or (["france", "kv-cache"] if args.batch else list(EXAMPLES))
     args.temperatures = args.temperatures or ([0] if args.batch else [0, 1])
@@ -119,7 +119,7 @@ def collect_results(folder, mode, libraries, examples, seeds, require_full_kl):
             )
     if "sglang" in libraries and len(libraries) > 1:
         for row in json.loads((folder / f"sglang-{mode}-comparison.json").read_text()):
-            # SGLang hides visual inputs and has no forced sampling replay.
+            # Only pairs with comparable targets can receive an exact score verdict.
             status = "Unverified"
             if "positions" in row:
                 status = "Pass" if exact_parity(row, require_full_kl=False) else "Fail"
@@ -167,6 +167,11 @@ def run_job(args, directory, job):
                 relative = Path(job["folder"]) / trace_path(name, library, seed)
                 (directory / relative).parent.mkdir(exist_ok=True)
                 shutil.copyfile(args.reuse_from / relative, directory / relative)
+                if job["model"] == INKLING_MODEL and library != "sglang":
+                    for suffix in (".f32", ".replay.f32"):
+                        source = args.reuse_from / relative.with_suffix(suffix)
+                        if source.exists():
+                            shutil.copyfile(source, directory / relative.with_suffix(suffix))
 
     command = [
         sys.executable,
@@ -232,28 +237,20 @@ def main(argv=None, *, batch=False):
     }
     for model in args.models:
         folder = "." if args.batch else model.split("/")[-1]
-        examples = [
-            name
-            for name in args.examples
-            if MODELS[model]["media"] or "media" not in EXAMPLES[name]
-        ]
         for temperature in args.temperatures:
             report["jobs"].append(
                 {
                     "model": model,
                     "folder": folder,
                     "temperature": temperature,
-                    "examples": examples,
-                    "skipped": [name for name in args.examples if name not in examples],
+                    "examples": args.examples,
                     "log": None if args.batch else f"{folder}/temperature-{temperature}.log",
-                    "status": "Queued" if examples else "Skipped",
+                    "status": "Queued",
                     "rows": [],
                 }
             )
     print(f"Live report: {(directory / 'report.html').resolve()}", flush=True)
     for job in report["jobs"]:
-        if not job["examples"]:
-            continue
         job["status"] = "Running"
         write_dashboard(directory, report)
         print(f"{job['model']} · temperature {job['temperature']}", flush=True)
@@ -280,20 +277,23 @@ def main(argv=None, *, batch=False):
             print(f"Error: {error}. See {directory / job['log']}", file=sys.stderr)
         write_dashboard(directory, report)
 
-    # Only the complete three-library Qwen run has the inputs for the token explorer.
+    # The token explorer needs all inputs for both temperatures.
     if (
-        MODEL in args.models
+        not args.batch
+        and len(args.models) == 1
         and args.examples == list(EXAMPLES)
-        and set(args.libraries) == set(parity.LIBRARIES)
+        and {"transformers", "nanosgl"} <= set(args.libraries)
         and len(args.temperatures) == 2
     ):
-        jobs = [job for job in report["jobs"] if job["model"] == MODEL]
+        jobs = report["jobs"]
         if all(job["status"] == "Done" for job in jobs):
             folder = directory / jobs[0]["folder"]
             result = subprocess.run(
                 [
                     sys.executable,
                     str(Path(__file__).with_name("build_parity_report.py")),
+                    "--model",
+                    args.models[0].split("/")[-1].lower(),
                     "--output-dir",
                     str(folder),
                 ]

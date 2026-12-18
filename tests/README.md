@@ -1,14 +1,15 @@
 # Testing nanosgl
 
 Run commands from the repository root in the [shared environment](../README.md#run-it).
-Use the `dev` extra for tests and the `sglang` extra for the third engine.
+Use the `dev` extra for tests. The SGLang version depends on the model.
 The Transformers video processor needs FFmpeg shared libraries.
 
 | What you want to check | Where to start |
 |---|---|
 | A layer, scheduler change or media conversion | [Unit tests](unit/README.md) |
 | Request batching, cache reuse or cancellation on a GPU | [Scheduler smoke tests](#scheduler-smoke-tests) |
-| Matching a Transformers or SGLang generation | [Parity runs](#parity-runs) |
+| Inkling logits, replies and KL against Transformers and SGLang | [Inkling comparison](#inkling-checkpoint-comparison) |
+| Matching a Qwen generation from Transformers or SGLang | [Parity runs](#parity-runs) |
 | Every row of a Qwen3.8 batch against Transformers | [Batch parity](#batch-parity) |
 | The saved measurements without downloading weights | [Offline report](../docs/parity/README.md#interactive-report) |
 
@@ -20,33 +21,122 @@ python -m pytest -q -rs
 CUDA_VISIBLE_DEVICES="" python -m pytest -q -rs
 ```
 
-The second command runs the CPU subset. Pytest skips GPU checks and any
+Setting `CUDA_VISIBLE_DEVICES=""` runs the CPU subset. Pytest skips GPU checks and any
 checks that need an unavailable local processor. Neither command launches
 the full 27B generation suite.
 
-## Scheduler smoke tests
+## Inkling checkpoint comparison
 
-These commands compare output IDs on Qwen3-0.6B. Save the baseline first.
-The second run turns off overlap and graphs and changes the page size.
-The third exercises FlashInfer prefill and TRT-LLM decode on SM120.
+Start with the [Inkling installation](../README.md#install-inkling-support).
+The small test builds eight layers locally. The full comparison uses the
+[official checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c)
+on one GPU. Keep Hub access enabled for convolution kernels. The allocator
+setting below helps limit fragmentation during long prompts.
 
 ```bash
-python tests/smoke.py --report /tmp/nanosgl-reference.json
-python tests/smoke.py --serial --no-graph --page-size 16 --compare /tmp/nanosgl-reference.json
-python tests/smoke.py --attn fi,trtllm --compare /tmp/nanosgl-reference.json
+python -m pytest -q tests/unit/test_inkling*.py
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+export NANOSGL_INKLING_PATH="$(hf download thinkingmachines/Inkling-2-Mini \
+    --revision 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c --exclude mtp.safetensors --format quiet)"
+python tests/parity.py --model thinkingmachines/Inkling-2-Mini
+python tests/parity.py --model thinkingmachines/Inkling-2-Mini --temperature 1
+python tests/build_parity_report.py --model inkling-2-mini
 ```
 
-[smoke.py](smoke.py) reports the logit change after prefix reuse. This check
-allows BF16 rounding differences. The Qwen3.8 default uses private recurrent
-state and eager SDPA. Both smoke runs check cancellation and row reuse.
-Reference mode compares each prompt alone and in a batch.
+Open `.parity/inkling/report.html`. Both temperatures use the same
+[six conversations](replay/inputs.py) and `xhigh` reasoning. The border
+collie example sends eight evenly spaced frames in chronological order.
+Each library sees the same upright photos, including the EXIF rotation
+for Candy. The [scoring guide](replay/README.md#inkling-scores) explains
+the target scores, top-five predictions and KL divergence.
+
+The Alice chapters produce 16,378 prompt tokens. An unchunked Transformers
+prefill ran out of memory on the 96 GB card during attention. For Inkling
+text longer than 4,096 tokens the runner uses the public Transformers
+`generate(prefill_chunk_size=4096)` option and nanosgl's
+`LLM(max_extend_tokens=4096)`. Both traces record `prefill_chunk_size`.
+All other prompts use one prefill. SGLang chooses its own chunk size.
+
+Add `--resume` to finish missing requests after an interruption. To
+run only nanosgl against saved Transformers replies, use
+`--libraries nanosgl --reuse transformers`. For a single input, try
 
 ```bash
-python tests/smoke.py --model Qwen/Qwen3.8-27B
-python tests/smoke.py --model Qwen/Qwen3.8-27B --attn sdpa,fi
+python tests/parity.py example candy --model thinkingmachines/Inkling-2-Mini
+python tests/build_parity_report.py --model inkling-2-mini --output-dir .parity/inkling/candy
+```
+
+Each engine's FP32 logits take about 0.8 MB per scored token. Keep
+`.f32` files alongside the traces while running comparisons. The
+[published HTML](../docs/parity/inkling.html) can be read without a GPU
+or raw score files.
+
+### Compare Inkling with SGLang
+
+The released SGLang 1.0.0 package lacks the Inkling model. Use the
+[Inkling implementation](https://github.com/sgl-project/sglang/pull/51926)
+at the measured commit and its two changed dependencies. These commands use
+the same project `.venv`. The first command restores the SGLang dependency
+versions, including Transformers 5.19.0. The source build stays in an ignored
+folder on the import path of the SGLang commands only. Keep the checkpoint
+variable and the saved traces from the previous section. The first run
+compiles FlashInfer kernels for SM120. On our 64 GB host, allowing Ninja
+to compile one file per CPU exhausted system RAM. `MAX_JOBS` bounds the
+number of compiler processes without changing inference.
+
+```bash
+uv pip install -e '.[dev,benchmark,sglang]' -c constraints.txt
+export MAX_JOBS=3
+SGLANG_BUILD_RUST_EXTS=none uv pip install --target .parity/inkling-sglang/site --no-deps \
+  'sglang @ git+https://github.com/sgl-project/sglang.git@ffc106df9d1c59cc5e950f26fb728d363344e635#subdirectory=python' \
+  sgl-deep-ep==0.1.3 tml-renderers==0.4.2
+for temperature in 0 1; do
+  PYTHONPATH="$PWD/.parity/inkling-sglang/site:$PWD/python:$PWD" python tests/parity.py \
+    --model thinkingmachines/Inkling-2-Mini --libraries sglang \
+    --reuse transformers nanosgl --temperature "$temperature" --full-kl
+done
+python tests/build_parity_report.py --model inkling-2-mini
+```
+
+SGLang seeds a whole engine. Run all six inputs in the saved order for each
+seed. It generates the free replies before any extra calls to score a reference
+continuation. `--full-kl` starts a separate scoring pass after generation.
+If all three libraries already ran, replace `--libraries sglang --reuse transformers nanosgl`
+with `--reuse transformers nanosgl sglang` to add full reply KL without new draws.
+Return to the [Inkling installation](../README.md#install-inkling-support)
+for new Transformers or nanosgl runs.
+
+## Scheduler smoke tests
+
+[smoke.py](smoke.py) defaults to Qwen3.8-27B with private recurrent state
+and eager SDPA. It compares each prompt alone and in a batch, checks
+cancellation and reuses the same request slots. Save the baseline first.
+The second run disables overlap and changes the page size. The third runs
+the experimental paged decode path separately.
+
+```bash
+python tests/smoke.py --report /tmp/nanosgl-qwen38.json
+python tests/smoke.py --serial --page-size 16 --compare /tmp/nanosgl-qwen38.json
+python tests/smoke.py --attn sdpa,fi
+```
+
+Use Qwen3-30B-A3B to test radix prefix reuse and graph padding. The script
+checks that a cache hit reduces prefill work and reports the logit change
+from recomputing only the suffix. This check allows BF16 rounding differences.
+The second command compares greedy output IDs with graphs disabled. The
+third uses FlashInfer prefill and TRT-LLM decode on SM120.
+
+```bash
+python tests/smoke.py --model Qwen/Qwen3-30B-A3B --report /tmp/nanosgl-moe.json
+python tests/smoke.py --model Qwen/Qwen3-30B-A3B --no-graph --compare /tmp/nanosgl-moe.json
+python tests/smoke.py --model Qwen/Qwen3-30B-A3B --attn fi,trtllm
 ```
 
 ## Run the parity suite
+
+These commands use the [Qwen environment](../README.md#run-it). The
+[Inkling comparison](#inkling-checkpoint-comparison) uses different
+Transformers and SGLang versions.
 
 [run_parity.py](run_parity.py) starts a fresh directory under `.parity/runs/`
 with a UTC timestamp. Open the printed `report.html` while it runs. It refreshes
@@ -55,18 +145,18 @@ and individual traces. A complete three-library Qwen3.8 run adds an offline
 token explorer in `Qwen3.8-27B/report.html`.
 
 ```bash
-# All configured models, compatible examples and libraries at both temperatures
-python tests/run_parity.py
+# All six Qwen3.8 inputs and all three libraries at both temperatures
+python tests/run_parity.py --models Qwen/Qwen3.8-27B
 
-# Qwen3.8 only. Compare all 248,320 scores per row against Transformers.
+# Compare all 248,320 scores per row against Transformers.
 python tests/run_parity.py --models Qwen/Qwen3.8-27B --libraries transformers nanosgl
 
-# Two checkpoints, two text prompts and a single library
-python tests/run_parity.py --models Qwen/Qwen3.8-27B Qwen/Qwen3-0.6B \
+# Two text prompts and a single library
+python tests/run_parity.py --models Qwen/Qwen3.8-27B \
   --examples france kv-cache --libraries transformers --temperatures 0
 
 # Reuse the previous suite's Transformers runs on these same two prompts
-python tests/run_parity.py --models Qwen/Qwen3.8-27B Qwen/Qwen3-0.6B \
+python tests/run_parity.py --models Qwen/Qwen3.8-27B \
   --examples france kv-cache --libraries transformers nanosgl --temperatures 0 \
   --reuse-from ".parity/runs/<timestamp>" --reuse transformers
 ```
@@ -79,9 +169,7 @@ filesystem for the six greedy inputs. The runner deletes temporary FP32 scores.
 Use `--no-full-kl` to compare only target scores and the ordered top five
 with a KL lower bound. Single-library and reused runs skip the full calculation.
 
-Qwen3-0.6B supports text only. Its test disables nanosgl prefix reuse to score
-every prompt row. Selecting a single library records replies without a parity
-verdict. SGLang comparisons without comparable histories are marked unverified.
+Selecting a single library records replies without a parity verdict. SGLang comparisons without comparable histories are marked unverified.
 Failed comparisons, execution errors and selections with no results exit nonzero.
 
 ## Batch parity
@@ -122,9 +210,9 @@ for timing, since collecting scores adds overhead.
 ## Parity runs
 
 [parity.py](parity.py) runs one conversation at a time. Start with the
-[six inputs](../docs/parity/inputs/README.md). The default pair is Transformers
-and nanosgl in reference mode. Each loads the same BF16 checkpoint and generates independently
-with thinking enabled, `xhigh` effort and EOS stopping.
+[six inputs](../docs/parity/inputs/README.md). The default Qwen pair is Transformers
+and nanosgl in reference mode. Each loads the same BF16 checkpoint and generates
+independently with thinking enabled, `xhigh` effort and EOS stopping.
 
 ```bash
 python tests/parity.py --help
@@ -174,7 +262,7 @@ python tests/parity.py --libraries nanosgl --reuse transformers sglang --tempera
 python tests/build_parity_report.py
 ```
 
-Open `.parity/qwen38/report.html`. The builder needs all six inputs in both
-modes, all three libraries and the checkpoint tokenizer. For a different
+Open `.parity/qwen38/report.html`. The published Qwen run includes all six
+inputs in both modes, all three libraries and the checkpoint tokenizer. For a different
 directory, pass the same `--output-dir` to every command. See
 [reuse rules](../docs/parity/README.md#inspect-or-reuse-results) before mixing runs.

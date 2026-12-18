@@ -1,5 +1,9 @@
 # Qwen3.8-27B parity
 
+For Inkling-2-Mini, see its [results and diagnostics](inkling-2-mini/README.md),
+[interactive report](inkling.html) and [reproduction commands](../../tests/README.md#inkling-checkpoint-comparison).
+Both models use the [same six conversations](inputs/README.md).
+
 [Run a single example](#run-the-candy-example) · [Reproduce the full table](../../README.md#reproduce-the-full-table-and-html-report)
 · [Run only nanosgl again](../../tests/README.md#resume-or-compare-all-three-libraries)
 · [Trace a score](../../tests/replay/README.md)

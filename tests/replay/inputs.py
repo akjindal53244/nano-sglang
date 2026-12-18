@@ -4,6 +4,8 @@ from pathlib import Path
 
 MODEL = "Qwen/Qwen3.8-27B"
 REVISION = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+INKLING_MODEL = "thinkingmachines/Inkling-2-Mini"
+INKLING_REVISION = "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c"
 ROOT = Path(__file__).resolve().parents[2]
 INPUTS = ROOT / "docs/parity/inputs"
 
@@ -12,16 +14,13 @@ MODELS = {
     MODEL: {
         "revision": REVISION,
         "thinking": thinking_config,
-        "media": True,
         "eos_ids": (248046, 248044),
         "end_thinking_id": 248069,
     },
-    "Qwen/Qwen3-0.6B": {
-        "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
-        "thinking": {"enable_thinking": True},
-        "media": False,
-        "eos_ids": (151645, 151643),
-        "end_thinking_id": 151668,
+    INKLING_MODEL: {
+        "revision": INKLING_REVISION,
+        "thinking": {"reasoning_effort": "xhigh"},
+        "eos_ids": (200006,),
     },
 }
 
@@ -70,12 +69,10 @@ EXAMPLES = {
 }
 
 
-def prepare_input_messages(example_name, *, model=MODEL, relative_paths=False):
+def prepare_input_messages(example_name, *, relative_paths=False):
     """Build the chat turns, using relative media paths in saved requests."""
     example = EXAMPLES[example_name]
     user_content = []
-    if "media" in example and not MODELS[model]["media"]:
-        raise ValueError(f"{model} does not accept {example_name}")
     if "media" in example:
         media_path = example["media"]
         if relative_paths:
@@ -87,10 +84,36 @@ def prepare_input_messages(example_name, *, model=MODEL, relative_paths=False):
     input_messages = []
     if "system" in example:
         input_messages.append({"role": "system", "content": example["system"]})
-    input_messages.append(
-        {"role": "user", "content": user_content if MODELS[model]["media"] else example["question"]}
-    )
+    input_messages.append({"role": "user", "content": user_content})
     return input_messages
+
+
+def render_messages(request):
+    """Expand the same local assets for every library. Inkling accepts still images."""
+    messages = prepare_input_messages(request["example_name"])
+    if "video_frame_indices" in request:
+        import av
+
+        content = messages[-1]["content"]
+        indices = request["video_frame_indices"]
+        with av.open(content[0]["video"]) as video:
+            frames = [
+                {"type": "image", "image": frame.to_image()}
+                for index, frame in enumerate(video.decode(video=0))
+                if index in indices
+            ]
+        if len(frames) != len(indices):
+            raise ValueError("Incomplete border collie clip")
+        content[:1] = frames
+    elif request["model"] == INKLING_MODEL and "media" in EXAMPLES[request["example_name"]]:
+        from PIL import Image, ImageOps
+
+        # candy.JPG stores its rotation in EXIF. Hand each processor the
+        # same upright pixels, even if its path loader ignores EXIF.
+        photo = messages[-1]["content"][0]
+        with Image.open(photo["image"]) as image:
+            photo["image"] = ImageOps.exif_transpose(image).convert("RGB")
+    return messages
 
 
 def trace_path(example_name: str, library: str, seed: int | None) -> Path:
@@ -101,13 +124,17 @@ def trace_path(example_name: str, library: str, seed: int | None) -> Path:
 
 def prepare_generation_request(example_name, max_new_tokens, seed, *, model=MODEL):
     """Describe the exact conversation and decoding parameters for this run."""
-    return {
+    request = {
         "model": model,
         "revision": MODELS[model]["revision"],
         "example_name": example_name,
         "thinking_config": MODELS[model]["thinking"],
-        "messages": prepare_input_messages(example_name, model=model, relative_paths=True),
+        "messages": prepare_input_messages(example_name, relative_paths=True),
         "max_new_tokens": max_new_tokens,
         "seed": seed,
         "sampling": SAMPLING_PARAMETERS if seed is not None else {"temperature": 0},
     }
+    if model == INKLING_MODEL and example_name == "border-collie":
+        # Inkling accepts still images. Include both endpoints of the 300-frame clip.
+        request["video_frame_indices"] = [round(i * 299 / 7) for i in range(8)]
+    return request

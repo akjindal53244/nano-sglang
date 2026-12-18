@@ -1,4 +1,4 @@
-"""Dense and hybrid decoders, their building blocks, and the checkpoint loader.
+"""Qwen3.5 hybrid and Qwen3 MoE decoders, their building blocks, and the checkpoint loader.
 
 Start at DecoderForCausalLM.forward, then follow DecoderLayer into GatedDeltaNet or RotaryAttention.
 T counts new token rows across the batch. Each decode request contributes one.
@@ -20,7 +20,6 @@ layout is the one that loads it.
 from __future__ import annotations
 
 import json
-import math
 import re
 from functools import partial
 from pathlib import Path
@@ -48,59 +47,8 @@ if TYPE_CHECKING:
 
 
 # ---------------------------------------------------------------------------
-# Building blocks: Qwen3.5 uses PyTorch for RoPE and RMSNorm, other decoders use FlashInfer.
+# Building blocks: Qwen3.5 uses PyTorch for RoPE and RMSNorm, Qwen3 MoE uses FlashInfer.
 # ---------------------------------------------------------------------------
-
-
-def compute_rope_frequencies(config: ModelConfig) -> tuple[torch.Tensor, float]:
-    """Return one frequency per rotated pair, plus the Q/K amplitude."""
-    dim, base = config.rotary_dim, config.rope_theta
-    inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-    scaling = config.rope_parameters or {"rope_type": "default"}
-    match scaling.get("rope_type", scaling.get("type")):  # "type" is the older key.
-        case "default":
-            return inv_freq, 1.0
-
-        case "llama3":  # Slow down only the low frequencies, with a smooth transition band.
-            factor, old_context = scaling["factor"], scaling["original_max_position_embeddings"]
-            low, high = scaling["low_freq_factor"], scaling["high_freq_factor"]
-            wave_len = 2 * math.pi / inv_freq
-            if low == high:  # No transition band, and no 0/0 where a wave fits it exactly.
-                return torch.where(wave_len < old_context / high, inv_freq, inv_freq / factor), 1.0
-            smooth = torch.clamp((old_context / wave_len - low) / (high - low), 0, 1)
-            return ((1 - smooth) / factor + smooth) * inv_freq, 1.0
-
-        case "yarn":  # Interpolate low frequencies, keep high ones, and scale attention.
-            factor = scaling["factor"]
-            old_context = scaling.get("original_max_position_embeddings") or config.max_position
-
-            def mscale(multiplier: float = 1.0) -> float:
-                """YaRN's amplitude for a scaling factor: 1 + 0.1 * multiplier * ln(factor)."""
-                return 1.0 if factor <= 1 else 1.0 + 0.1 * multiplier * math.log(factor)
-
-            amplitude = scaling.get("attention_factor")
-            if amplitude is None:
-                m, m_all = scaling.get("mscale"), scaling.get("mscale_all_dim")
-                amplitude = mscale(m) / mscale(m_all) if m and m_all else mscale()
-
-            def correction_dim(rotations: float) -> float:
-                """The dimension whose wave turns this many times over the original context."""
-                return (
-                    dim * math.log(old_context / (rotations * 2 * math.pi)) / (2 * math.log(base))
-                )
-
-            low = correction_dim(scaling.get("beta_fast") or 32.0)
-            high = correction_dim(scaling.get("beta_slow") or 1.0)
-            if scaling.get("truncate", True):
-                low, high = math.floor(low), math.ceil(high)
-            low, high = max(low, 0), min(high, dim - 1)
-            ramp = (torch.arange(dim // 2, dtype=torch.float32) - low) / (
-                high - low if high != low else 1e-3
-            )
-            ramp = torch.clamp(ramp, 0, 1)
-            return (inv_freq / factor) * ramp + inv_freq * (1 - ramp), amplitude
-
-    raise ValueError(f"Unsupported rope_parameters: {scaling}")
 
 
 class RotaryEmbedding:
@@ -110,14 +58,15 @@ class RotaryEmbedding:
         """Cache only the positions the engine serves and the coordinates it rotates."""
         assert config.head_dim in (64, 128, 256, 512), "FlashInfer RoPE head sizes"
         self.head_dim = config.head_dim
-        self.mrope_sections = config.rope_parameters["mrope_section"] if config.is_qwen3_5 else None
-        inv_freq, amplitude = compute_rope_frequencies(config)
+        self.mrope_sections = config.mrope_sections
+        # Qwen3 MoE rotates full heads. Qwen3.8 rotates only the leading 64 of 256 features.
+        rotary_dim = config.rotary_dim
+        pairs = torch.arange(0, rotary_dim, 2, dtype=torch.float)
+        inv_freq = 1.0 / (config.rope_theta ** (pairs / rotary_dim))
         positions = torch.arange(max_seq_len or config.max_position, dtype=torch.float)
         # Each position multiplies every frequency, one per pair of rotated features.
         angles = torch.outer(positions, inv_freq)  # [max_seq_len, rotary_dim // 2]
-        # Cos, then sin, for each frequency. YaRN scales Q and K through this table:
-        # omitting its amplitude changes attention scores even at position zero.
-        self.cos_sin_cache = torch.cat((angles.cos(), angles.sin()), dim=-1) * amplitude
+        self.cos_sin_cache = torch.cat((angles.cos(), angles.sin()), dim=-1)
 
     def rotate(
         self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor
@@ -256,13 +205,6 @@ def load_shard(
     return destination.numel()
 
 
-def load_gate_up_shard(parameter: torch.Tensor, value: torch.Tensor, projection: int) -> int:
-    """Place this rank's gate or up rows in the matching half of [gate, up]."""
-    if projection not in (0, 1):
-        raise ValueError("Expected separate gate_proj and up_proj tensors")
-    return load_shard(parameter.chunk(2)[projection], value, tp=get_tp_info())
-
-
 def get_shard_range(rows: int) -> tuple[int, int, int]:
     """Return (rows per rank, first owned row, exclusive end). The last shard can be short."""
     tp = get_tp_info()
@@ -385,28 +327,19 @@ class GatedFeedForward(nn.Module):
         """Qwen keeps HF's two GEMM shapes because fusing can change BF16 rounding."""
         super().__init__()
         local_size = div_even(config.intermediate_size, get_tp_info().size)
-        self.gate_up_proj = None
-        if config.is_qwen3_5:
-            self.gate_proj = ColumnParallelLinear(
-                config.hidden_size, local_size, reference=config.reference
-            )
-            self.up_proj = ColumnParallelLinear(
-                config.hidden_size, local_size, reference=config.reference
-            )
-        else:
-            self.gate_up_proj = nn.Linear(config.hidden_size, 2 * local_size, bias=False)
-            self.gate_up_proj.weight.weight_loader = load_gate_up_shard
+        self.gate_proj = ColumnParallelLinear(
+            config.hidden_size, local_size, reference=config.reference
+        )
+        self.up_proj = ColumnParallelLinear(
+            config.hidden_size, local_size, reference=config.reference
+        )
         projection = GatheredLinear if config.reference else RowParallelLinear
         self.down_proj = projection(config.intermediate_size, config.hidden_size)
 
     @torch.cuda.nvtx.range("MLP")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Multiply the gate and up activations in [T, intermediate / TP], then return [T, H]."""
-        if self.gate_up_proj is None:
-            return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
-        from flashinfer import silu_and_mul
-
-        return self.down_proj(silu_and_mul(self.gate_up_proj(x)))
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
 class RotaryAttention(nn.Module):
@@ -453,16 +386,13 @@ class RotaryAttention(nn.Module):
                 total_heads=config.num_kv_heads if config.reference else None,
             )
         else:
+            # Qwen3 MoE packs the three projections into a single matrix multiply.
             self.qkv_proj = nn.Linear(
-                config.hidden_size,
-                self.q_width + 2 * self.kv_width,
-                bias=config.architecture == "Qwen2ForCausalLM",
+                config.hidden_size, self.q_width + 2 * self.kv_width, bias=False
             )
-            for parameter in self.qkv_proj.parameters():
-                parameter.weight_loader = self._load_qkv
-            qk_norm = config.architecture in ("Qwen3ForCausalLM", "Qwen3MoeForCausalLM")
-            self.q_norm = nn.RMSNorm(self.head_dim, config.rms_norm_eps) if qk_norm else None
-            self.k_norm = nn.RMSNorm(self.head_dim, config.rms_norm_eps) if qk_norm else None
+            self.qkv_proj.weight.weight_loader = self._load_qkv
+            self.q_norm = nn.RMSNorm(self.head_dim, config.rms_norm_eps)
+            self.k_norm = nn.RMSNorm(self.head_dim, config.rms_norm_eps)
         projection = GatheredLinear if config.reference else RowParallelLinear
         self.o_proj = projection(config.num_qo_heads * self.head_dim, config.hidden_size)
 
@@ -495,15 +425,14 @@ class RotaryAttention(nn.Module):
             q = apply_per_request(self.q_norm, q.contiguous(), batch.request_splits).flatten(1)
             k = apply_per_request(self.k_norm, k, batch.request_splits).flatten(1)
         else:
+            from flashinfer import rmsnorm
+
             sizes = [self.q_width, self.kv_width, self.kv_width]
             q, k, v = self.qkv_proj(x).split(sizes, dim=-1)
-            if self.q_norm is not None:
-                from flashinfer import rmsnorm
-
-                # Normalize Q and K directly in their views of the packed projection.
-                for tensor, norm in ((q, self.q_norm), (k, self.k_norm)):
-                    heads = tensor.view(len(x), -1, self.head_dim)
-                    rmsnorm(heads, norm.weight, norm.eps, out=heads)
+            # Normalize Q and K directly in their views of the packed projection.
+            for tensor, norm in ((q, self.q_norm), (k, self.k_norm)):
+                heads = tensor.view(len(x), -1, self.head_dim)
+                rmsnorm(heads, norm.weight, norm.eps, out=heads)
         # [3,T] for media, [B] shifted by rope_delta after media, otherwise [T].
         positions = (
             batch.rotary_positions if batch.rotary_positions is not None else batch.positions
@@ -535,7 +464,7 @@ class DecoderLayer(nn.Module):
             self.linear_attn = GatedDeltaNet(config, cache_id)
         else:
             self.self_attn = RotaryAttention(config, cache_id)
-        if config.architecture == "Qwen3MoeForCausalLM":
+        if config.num_experts:
             from nanosgl.moe import MoEFeedForward
 
             self.mlp = MoEFeedForward(config)
@@ -572,16 +501,6 @@ class DecoderForCausalLM(nn.Module):
     ):
         """Build only this stage's layers and share one RoPE table across them."""
         super().__init__()
-        if config.architecture not in (
-            "LlamaForCausalLM",
-            "Qwen2ForCausalLM",
-            "Qwen3ForCausalLM",
-            "Qwen3MoeForCausalLM",
-            "Qwen3_5ForConditionalGeneration",
-            "MistralForCausalLM",
-            "Mistral3ForConditionalGeneration",
-        ):
-            raise ValueError(f"Unsupported model architecture: {config.architecture}")
         self.reference = config.reference
         self.pp = pp
         self.fp32_decoder = config.fp32_decoder
@@ -734,14 +653,6 @@ class DecoderForCausalLM(nn.Module):
 # Checkpoint loading. Keys follow Transformers; this decoder packs some of them.
 # ---------------------------------------------------------------------------
 
-# Checkpoint projections that this decoder packs into one parameter.
-_PACKED = {
-    "q_proj": ("qkv_proj", "q"),
-    "k_proj": ("qkv_proj", "k"),
-    "v_proj": ("qkv_proj", "v"),
-    "gate_proj": ("gate_up_proj", 0),
-    "up_proj": ("gate_up_proj", 1),
-}
 _EXPERT_PATTERN = re.compile(
     r"^(?P<prefix>.+\.experts)\.(?P<idx>\d+)\.(?P<projection>gate|up|down)_proj\.weight$"
 )
@@ -757,10 +668,6 @@ def _map_key_to_stage(key: str, config: ModelConfig, pp: DistributedInfo) -> str
             key = "model." + key.removeprefix("model.language_model.")
         elif not key.startswith("model.visual.") and key != "lm_head.weight":
             raise KeyError(f"Unexpected Qwen checkpoint tensor {key}")
-    else:
-        if key.startswith(("vision_tower.", "multi_modal_projector.")):
-            return None
-        key = key.removeprefix("language_model.")
 
     if (match := _LAYER_PATTERN.match(key)) is not None:
         layers = get_stage_layers(config.num_layers, pp)
@@ -792,9 +699,9 @@ def _resolve_packed_parameter(key: str) -> tuple[str, object]:
         if projection == "down":
             return f"{match.group('prefix')}.down_proj", (expert, None)
         return f"{match.group('prefix')}.gate_up_proj", (expert, 0 if projection == "gate" else 1)
-    for part, (packed, projection) in _PACKED.items():
-        if f".{part}." in key:
-            return key.replace(f".{part}.", f".{packed}."), projection
+    for projection in ("q", "k", "v"):
+        if key.endswith(f".{projection}_proj.weight"):
+            return key.replace(f".{projection}_proj.", ".qkv_proj."), projection
     return key, None
 
 
@@ -806,13 +713,9 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def _list_checkpoint_files(folder: Path, config: ModelConfig) -> dict[Path, set[str] | None]:
+def _list_checkpoint_files(folder: Path) -> dict[Path, set[str] | None]:
     """Expected keys per file. Check each header while the loader has the shard open."""
     files = sorted(folder.glob("*.safetensors"))
-    if not config.is_qwen3_5:
-        # Mistral's consolidated.safetensors repeats weights under other names.
-        return {path: None for path in files if not path.name.startswith("consolidated")}
-
     index = folder / "model.safetensors.index.json"
     if not index.exists():
         if len(files) != 1:
@@ -833,7 +736,7 @@ def _list_checkpoint_files(folder: Path, config: ModelConfig) -> dict[Path, set[
 
 def load_weights(model: nn.Module, model_path: str, config: ModelConfig, pp: DistributedInfo):
     """Copy each checkpoint tensor's shard into its parameter, then check none was missed."""
-    files = _list_checkpoint_files(Path(resolve_model_path(model_path)), config)
+    files = _list_checkpoint_files(Path(resolve_model_path(model_path)))
     parameters = dict(model.named_parameters())
     loaded_elements, loaded_projections = dict.fromkeys(parameters, 0), set()
     device = str(next(model.parameters()).device)

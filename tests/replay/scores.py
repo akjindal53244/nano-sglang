@@ -6,7 +6,9 @@ Only collection needs PyTorch. Comparing saved traces uses the standard library.
 import math
 import statistics
 
-from .inputs import EXAMPLES, MODELS
+from .inputs import EXAMPLES, INKLING_MODEL, MODELS
+
+INKLING_VOCAB_SIZE = 200_058  # Excludes the padded embedding rows.
 
 TOP_PREDICTIONS = 5
 
@@ -29,7 +31,7 @@ def inside_historical_bounds(row):
 SCORE_TILE_ROWS = 64  # Up to 64 token rows × 248,320 vocabulary columns per log-softmax.
 
 
-def record_token_scores(logits, targets, target_logprobs, top_five, full_scores=None):
+def record_token_scores(logits, targets, target_logprobs, top_five, full_scores=None, *, raw=False):
     """Score raw logits before any sampling masks, temperature or top-k filters."""
     import torch
 
@@ -39,7 +41,7 @@ def record_token_scores(logits, targets, target_logprobs, top_five, full_scores=
         raise ValueError("Nonfinite raw logits in the parity run")
     logprobs = logits.float().log_softmax(-1)
     if full_scores is not None:
-        logprobs.detach().cpu().numpy().tofile(full_scores)
+        (logits.float() if raw else logprobs).detach().cpu().numpy().tofile(full_scores)
     # For N predictions, gather one column per row from [N, vocab].
     # The index [N, 1] produces [N, 1]. Drop only the last axis, even when N = 1.
     target_logprobs.extend(logprobs.gather(1, targets.long()[:, None])[:, 0].tolist())
@@ -48,17 +50,38 @@ def record_token_scores(logits, targets, target_logprobs, top_five, full_scores=
     top_five.extend(zip(tokens.tolist(), values.tolist(), strict=True))
 
 
-def score_prompt_tokens(head, hidden, targets, target_logprobs, top_five, full_scores=None):
+def score_prompt_tokens(
+    head, hidden, targets, target_logprobs, top_five, full_scores=None, *, softcap=None
+):
     """Project prompt rows in tiles, including a chunk's last row if it predicts more input."""
     for start in range(0, len(targets), SCORE_TILE_ROWS):
         tile = slice(start, start + SCORE_TILE_ROWS)
         # Keep only one tile of [tokens, vocab] scores on the GPU at a time.
+        logits = head(hidden[tile])
+        if softcap is not None:
+            logits = softcap(logits.float())
         record_token_scores(
-            head(hidden[tile]), targets[tile], target_logprobs, top_five, full_scores
+            logits, targets[tile], target_logprobs, top_five, full_scores, raw=softcap is not None
         )
 
 
-def compare_full_distributions(reference_path, candidate_path, positions):
+def full_vocabulary_kl(reference, candidate):
+    """Return KL(reference ‖ candidate) for each [position, vocabulary] row."""
+    import numpy as np
+
+    # Normalize raw logits or log probabilities in FP64. A constant shift
+    # in a row changes neither the normalized distribution nor its KL.
+    log_p, log_q = reference.astype(np.float64), candidate.astype(np.float64)
+    for values in (log_p, log_q):
+        values -= values.max(axis=1, keepdims=True)
+        values -= np.log(np.exp(values).sum(axis=1, keepdims=True))
+    # Adding q - p to each KL term leaves the sum unchanged. expm1 avoids
+    # cancellation when two tiny probabilities nearly agree.
+    delta = log_q - log_p
+    return (np.exp(log_p) * (np.expm1(delta) - delta)).sum(axis=1)
+
+
+def compare_full_distributions(reference_path, candidate_path, positions, *, raw=False):
     """Compare the whole vocabulary in bounded CPU tiles, including scores outside the top five."""
     import numpy as np
 
@@ -76,24 +99,35 @@ def compare_full_distributions(reference_path, candidate_path, positions):
     reference = np.memmap(reference_path, np.float32, "r", shape=shape)
     candidate = np.memmap(candidate_path, np.float32, "r", shape=shape)
     divergence = np.zeros(positions)
-    identical = 0
+    identical = exact_logits = 0
+    maximum = 0.0
     for start in range(0, positions, SCORE_TILE_ROWS):
         tile = slice(start, start + SCORE_TILE_ROWS)
         left, right = reference[tile], candidate[tile]
-        same = (left == right).all(axis=1)
+        if not np.isfinite(left).all() or not np.isfinite(right).all():
+            raise ValueError("Nonfinite full-vocabulary scores")
+        equal = left == right
+        same = equal.all(axis=1)
         identical += int(same.sum())
+        if raw:
+            exact_logits += int(equal.sum())
+            maximum = max(maximum, float(np.abs(left - right).max()))
         if not same.all():
-            # Renormalize FP32 log-probabilities in FP64 before summing KL(P || Q).
-            log_p, log_q = left.astype(np.float64), right.astype(np.float64)
-            for values in (log_p, log_q):
-                values -= np.log(np.exp(values).sum(axis=1, keepdims=True))
-            divergence[tile] = (np.exp(log_p) * (log_p - log_q)).sum(axis=1).clip(min=0)
-    return {
+            divergence[tile] = full_vocabulary_kl(left, right)
+    result = {
         "vocab_size": shape[1],
         "exact_vocab_rows": identical,
         "full_kl_mean": float(divergence.mean()),
         "full_kl_max": float(divergence.max()),
     }
+    if raw:
+        result.update(
+            raw_logits=positions * shape[1],
+            exact_logits=exact_logits,
+            logit_max=maximum,
+            full_kl=divergence.tolist(),
+        )
+    return result
 
 
 def validate_token_scores(targets, target_logprobs, top_five):
@@ -239,20 +273,61 @@ def compare_with_transformers(reference, result):
     if trace["generated_ids"] != reference["generated_ids"]:
         return dict(row, scores_match=False, error="Different generated token IDs")
 
+    inkling = reference["request"]["model"] == INKLING_MODEL
+    eos_ids = MODELS[reference["request"]["model"]]["eos_ids"]
     for run in (reference, result):
         tokens = run["generated_ids"]
-        if not tokens or (tokens[-1] in MODELS[run["request"]["model"]]["eos_ids"]) != (
-            run["stop_reason"] == "eos"
+        if (
+            not tokens
+            or any(t in eos_ids for t in tokens[:-1])
+            or (tokens[-1] in eos_ids) != (run["stop_reason"] == "eos")
         ):
             raise ValueError("Inconsistent end of generation")
         validate_token_scores(prompt_targets + tokens, run["logprobs"], run["top5"])
+        # Inkling samples from the full vocabulary. With ties, either maximal
+        # ID is valid even when topk and argmax order the tied IDs differently.
+        if (
+            inkling
+            and greedy
+            and any(
+                run["logprobs"][i] != run["top5"][i][1][0]
+                for i in range(len(prompt_targets), len(run["logprobs"]))
+            )
+        ):
+            raise ValueError("Greedy reply contains a non-maximal prediction")
     if row["replayed"]:
         validate_token_scores(
             prompt_targets + trace["generated_ids"], trace["logprobs"], trace["top5"]
         )
     # The final prompt row predicts the first generated token.
     row.update(summarize_scores(reference, trace, prefill=len(prompt_targets) + 1))
-    if reference.get("score_run") and reference["score_run"] == trace.get("score_run"):
+    if inkling:
+        total = row["positions"] * INKLING_VOCAB_SIZE
+        exact, maximum = trace["exact_logits"], trace["logit_max"]
+        if (
+            trace["raw_logits"] != total
+            or not 0 <= exact <= total
+            or not math.isfinite(maximum)
+            or maximum < 0
+            or (maximum == 0) != (exact == total)
+        ):
+            raise ValueError("Inconsistent full-vocabulary score counts")
+        divergences = trace["full_kl"]
+        if len(divergences) != row["positions"] or not all(
+            math.isfinite(x) and x >= 0 for x in divergences
+        ):
+            raise ValueError("Incomplete or nonfinite full-vocabulary KL")
+        row.update(
+            full_kl_mean=statistics.fmean(divergences),
+            full_kl_max=max(divergences),
+            vocab_size=INKLING_VOCAB_SIZE,
+            exact_vocab_rows=trace["exact_vocab_rows"],
+            raw_logits=total,
+            exact_logits=exact,
+            logit_max=maximum,
+        )
+        row["scores_match"] &= row["raw_logits"] == row["exact_logits"] and row["full_kl_max"] == 0
+    elif reference.get("score_run") and reference["score_run"] == trace.get("score_run"):
         row.update(trace.get("full_vocabulary", {}))
     return row
 
@@ -321,12 +396,13 @@ def write_parity_report(results, output_dir, mode, *, serving=False, require_ful
     model = request["model"]
     effort = request["thinking_config"].get("reasoning_effort", "thinking")
     execution_mode = "serving" if serving else "reference"
+    precision = "Expanded NVFP4 and MXFP8 weights in BF16" if model == INKLING_MODEL else "BF16"
     print(f"Comparing {model} · {mode} · {effort} · {execution_mode}")
     rows = [compare_with_transformers(run["transformers"], run["nanosgl"]) for run in results]
     lines = [
         f"# {model} · {mode} · {effort}",
         "",
-        f"BF16 · {request['revision']} · Transformers vs nanosgl {execution_mode}",
+        f"{precision} · {request['revision']} · Transformers vs nanosgl {execution_mode}",
         "",
         "Scores include EOS. Log-probability errors are absolute differences in nats.",
         "When free replies differ, scores use a separate replay of the Transformers tokens.",
@@ -349,8 +425,24 @@ def write_parity_report(results, output_dir, mode, *, serving=False, require_ful
             f"{row['prefill_max']:.7g} | {row['decode_max']:.7g} | {row['top5_exact']} | "
             f"{inside_historical_bounds(row)} | {row['same_ids']} | {row['same_answer']} |"
         )
+    if model == INKLING_MODEL:
+        table += [
+            "",
+            "All vocabulary columns before sampling, including the EOS prediction.",
+            "",
+            "| Input | Seed | Exact logits | Max logit error | Mean KL | Max KL | Replayed |",
+            "|---|---:|---:|---:|---:|---:|---|",
+        ]
+        for row in rows:
+            if "error" not in row:
+                seed = row["seed"] if row["seed"] is not None else "–"
+                table.append(
+                    f"| {row['example_name']} | {seed} | {row['exact_logits']}/{row['raw_logits']} | "
+                    f"{row['logit_max']:.7g} | {row['full_kl_mean']:.7g} | {row['full_kl_max']:.7g} | "
+                    f"{row['replayed']} |"
+                )
     lines.extend(table)
-    if any("full_kl_max" in row for row in rows):
+    if model != INKLING_MODEL and any("full_kl_max" in row for row in rows):
         lines += [
             "",
             "## Full vocabulary",
@@ -397,26 +489,43 @@ def write_parity_report(results, output_dir, mode, *, serving=False, require_ful
     return int(not all(exact_parity(row, require_full_kl=require_full_kl) for row in rows))
 
 
+def reasoning_token_count(result):
+    """Exclude the delimiters and any final answer from the reasoning length."""
+    tokens = result["generated_ids"]
+    if result["request"]["model"] != INKLING_MODEL:
+        # Qwen opens the thinking block in the prompt.
+        marker = MODELS[result["request"]["model"]]["end_thinking_id"]
+        return tokens.index(marker) if marker in tokens else None
+
+    # Inkling opens each thinking message with <|content_thinking|> and
+    # closes it with <|end_message|>. Count only tokens inside these spans.
+    count = 0
+    thinking = False
+    for token in tokens:
+        if token == 200008:
+            thinking = True
+        elif token == 200010:
+            thinking = False
+        elif thinking:
+            count += 1
+    return None if thinking else count
+
+
 def write_reasoning_report(results, output_dir):
     """Count only independently sampled reasoning, never the forced replay."""
-    # Qwen provides the opening tag in the prompt, so only </think> is generated.
     counts = {}
     for run in results:
         for library, result in run.items():
             request = result["request"]
-            generated_ids = result["generated_ids"]
-            end_thinking_id = MODELS[request["model"]]["end_thinking_id"]
-            count = (
-                generated_ids.index(end_thinking_id) if end_thinking_id in generated_ids else None
-            )
+            count = reasoning_token_count(result)
             counts.setdefault((request["example_name"], library), {})[request["seed"]] = count
 
     seeds = list(next(iter(counts.values())))
     lines = [
-        f"# Generated reasoning tokens · temperature 1 · {request['thinking_config'].get('reasoning_effort', 'thinking')}",
+        f"# Generated reasoning tokens · temperature 1 · {request['thinking_config']['reasoning_effort']}",
         "",
-        "Each column counts generated IDs before the first `</think>`, excluding the marker.",
-        "The opening marker is part of the prompt. Only independent replies count.",
+        "Each column counts tokens inside reasoning blocks, excluding delimiters.",
+        "Only independent replies count.",
         "An unclosed block is marked incomplete and excluded from the mean and range.",
         "",
     ]

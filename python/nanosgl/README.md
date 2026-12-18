@@ -5,17 +5,18 @@ in a browser from your checkout. Follow the Candy request into the source at
 each step, from visual embeddings to the last predicted token.
 
 From the repository root, activate the [project environment](../../README.md#run-it).
-Start with the small text model to follow a request through the engine.
+Follow one text request through Qwen3.8 with CPU/GPU overlap disabled.
 
 ```bash
 python -m nanosgl --help
-python -m nanosgl --model Qwen/Qwen3-0.6B --shell --disable-overlap --cuda-graph-max-bs 0
+python -m nanosgl --model Qwen/Qwen3.8-27B --shell --disable-overlap --enable-thinking false
 ```
 
-Enter `What is 2+2? /no_think`, then `/exit`. Follow `Scheduler.step` to
+Enter `What is 2+2?`, then `/exit`. Follow `Scheduler.step` to
 `Engine.forward_batch` and `DecoderForCausalLM.forward`. The
 [worked example](../../docs/learning-guide.md#keep-logical-positions-token-slots-and-pages-separate)
-maps two requests to five token rows.
+maps two requests to five token rows. Switch to `--model Qwen/Qwen3-30B-A3B`
+to trace a radix cache hit and the route from one token to eight experts.
 
 | File | What it owns |
 |---|---|
@@ -27,10 +28,24 @@ maps two requests to five token rows.
 | [gdn.py](gdn.py) | How a recurrent matrix and convolution history summarize the prefix |
 | [attention.py](attention.py) | SDPA gathers resumed prefixes. FlashInfer reads paged KV directly. |
 | [kvcache.py](kvcache.py) | KV storage, page allocation, the radix prefix cache |
+| [inkling.py](inkling.py) | [Inkling's repeated layers](../../docs/learning-guide.md#how-inkling-turns-24-layers-into-48-steps), image features, per-pass caches and generation |
+| [inkling_moe.py](inkling_moe.py) | FP32 router scores, top-eight selection and mixing weights |
 | [moe.py](moe.py) | Routed experts (Qwen3-MoE) |
 | [media.py](media.py) | Chat templates, image patches, video frames and visual positions |
 | [server.py](server.py) | HTTP and shell, streaming text, one scheduler process per rank |
 | [core.py](core.py), [config.py](config.py), [distributed.py](distributed.py), [utils.py](utils.py) | Request and batch state, settings, ranks, helpers |
+
+## Follow Inkling through the code
+
+[Trace the mallard photo through the loop](../../docs/inkling-2-mini.html),
+then run [the image example](../../README.md#inkling-2-mini).
+`LLM` recognizes the checkpoint's `inkling2_loop` model type. It runs
+one request at a time without the Qwen scheduler. Follow
+[`Inkling.forward`](inkling.py) for the 48 decoder visits,
+[`InklingMoE.route_tokens`](inkling_moe.py) for expert selection and
+[`sample_with_torch`](engine.py) for the draw from a single logit row.
+[Compare with Transformers and SGLang](../../tests/README.md#inkling-checkpoint-comparison)
+to check one change against the same six conversations.
 
 ## What Qwen3.8 reuses
 

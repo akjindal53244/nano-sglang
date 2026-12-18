@@ -15,7 +15,7 @@ dependencies = [
     "torchvision>=0.29.1,<0.30",
     "pillow>=11,<13",
     "av>=15",
-    "transformers==5.19.0",
+    "transformers>=5.19,<=5.27.1",
     "jinja2>=3.1.6",
     "fla-core==0.6.1",
     "flashinfer-python[cu13]==0.7.4",
@@ -33,10 +33,21 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["accelerate>=1,<2", "torchcodec==0.17.0", "pytest>=9,<10", "ruff>=0.17,<0.18"]
 benchmark = ["openai", "pyarrow"]
+inkling = [
+    "transformers==5.27.1",
+    "tokenizers==0.23.3",
+    "huggingface-hub==2.7.0",
+    "kernels==0.19.1",
+    "accelerate>=1,<2",
+]
 sglang = ["sglang==1.0.0", "torchaudio==2.11.0", "cuda-toolkit[nvcc,cccl]"]
 
 [project.urls]
 Repository = "https://github.com/akjindal53244/nano-sglang"
+
+# SGLang 1.0.0 pins a Transformers release from before Inkling-2-Mini.
+[tool.uv]
+conflicts = [[{extra = "inkling"}, {extra = "sglang"}]]
 
 # Use the same CUDA build for inference, image loading and video decoding.
 [tool.uv.sources]

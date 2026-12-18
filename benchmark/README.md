@@ -66,10 +66,11 @@ and streaming latency are separate workloads.
 
 ## Other offline workloads
 
-Record the small model’s workload and environment before measuring throughput.
+The workloads below use Qwen3-30B-A3B so you can measure prefix reuse.
+Record the model’s smoke test and environment before measuring throughput.
 
 ```bash
-python tests/smoke.py --report /tmp/nanosgl-reference.json
+python tests/smoke.py --model Qwen/Qwen3-30B-A3B --report /tmp/nanosgl-moe.json
 ```
 
 ```bash
@@ -77,11 +78,11 @@ python benchmark/offline/bench.py
 python benchmark/offline/bench_wildchat.py
 ```
 
-The first generates synthetic token IDs for Qwen3-0.6B. The second downloads the
+`bench.py` generates synthetic token IDs. `bench_wildchat.py` downloads the
 first WildChat-4.8M Parquet shard and selects English/Chinese prompts. Review the
 constants in each script to choose request counts and lengths. Throughput counts
-returned output IDs; EOS that terminates generation is excluded. Warmup is outside
-the timed region; the WildChat run can reuse its warmup prompt's prefix.
+returned output IDs and excludes a stopping EOS. Warmup is outside
+the timed region. The WildChat run can reuse its warmup prompt’s prefix.
 
 ## Online workloads
 
@@ -89,7 +90,7 @@ In the first terminal, start a server on port 1919. The Qwen trace client
 uses synthetic shared prefixes, so this example disables prefix reuse.
 
 ```bash
-python -m nanosgl --model Qwen/Qwen3-0.6B --cache naive
+python -m nanosgl --model Qwen/Qwen3-30B-A3B --cache naive
 ```
 
 In a second terminal, activate the same environment. Run the synthetic batch

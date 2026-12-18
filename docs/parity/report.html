@@ -9,31 +9,10 @@
   <link rel="stylesheet" href="report.css">
 </head>
 <body>
-  <header>
-    <div class="wrap">
-      <a class="brand" href="#overview" aria-label="nanosgl overview">
-        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 27V10l6-4v17zm10 0V6l6 4v13zm10-4V6l6 4v17z" fill="currentColor"/></svg>
-        nanosgl
-      </a>
-      <nav aria-label="Report">
-        <a href="#overview">Overview</a>
-        <a href="#inputs">Inputs &amp; replies</a>
-        <a href="#tokens">Token explorer</a>
-        <a href="#method">Method &amp; data</a>
-      </nav>
-      <button id="export" disabled>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
-        Export
-      </button>
-    </div>
-  </header>
   <main class="wrap" id="main">
     <p role="status">Opening the saved Qwen3.8-27B runs…</p>
     <noscript>Enable JavaScript to explore the offline measurements.</noscript>
   </main>
-  <footer class="wrap"><span>nanosgl &nbsp; / &nbsp; Qwen3.8-27B</span><a href="#method">How to reproduce these results ↗</a></footer>
-  <dialog id="downloads" aria-label="Export report data"></dialog>
-  <dialog id="photo" aria-label="Original image"></dialog>
   <script src="qwen3.8-27b/evidence.js"></script>
   <script src="report.js"></script>
 </body>

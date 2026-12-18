@@ -259,6 +259,17 @@ to inspect each reply, target log probability and top-five prediction. The
 the border collie question, all three libraries receive eight ordered
 frames from the original video. This measures a sequence of still images.
 
+| nanosgl vs Transformers 5.27.1 | Identical replies | Exact target log-probs and ordered top five | Exact logits | Maximum full KL |
+|---|---:|---:|---:|---:|
+| [Greedy](docs/parity/inkling-2-mini/greedy.json) | 6/6 | 30,622/30,622 | 6,126,176,076/6,126,176,076 | 0 |
+| [Temperature 1, five seeds](docs/parity/inkling-2-mini/sampling.json) | 30/30 | 8,387/8,387 | 1,677,886,446/1,677,886,446 | 0 |
+
+The two libraries generated independently. Every reply matched through
+reasoning and EOS. Greedy scores include the prompt. Sampled scores cover
+the reply only. The candy answer was lowercase `turtle` twice, so both
+libraries scored 28/30 on the case-sensitive questions. The KV cache
+explanation has no single correct wording.
+
 After [installing Inkling support](#install-inkling-support), run both
 temperatures against Transformers, then open `.parity/inkling/report.html`.
 

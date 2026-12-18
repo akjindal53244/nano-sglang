@@ -3,6 +3,7 @@
 import base64
 import gzip
 import json
+import math
 import os
 import sys
 from copy import deepcopy
@@ -56,6 +57,12 @@ def test_published_html_matches_comparisons(tmp_path, checkpoint, vocab_size):
                 evidence["runs"][f"{row['example_name']}/{library}-{suffix}"]
                 for library in ("transformers", "nanosgl")
             )
+            if checkpoint == INKLING_MODEL:
+                native = evidence["runs"][f"{row['example_name']}/sglang-{suffix}"]
+                assert native["request"] == reference["request"]
+                assert native.get("replay", native)["generated_ids"] == reference["generated_ids"]
+                assert len(native["reply_kl"]) == row["transformers_tokens"]
+                assert all(math.isfinite(kl) and kl >= 0 for kl in native["reply_kl"])
             for field in (
                 "prompt_ids",
                 "generated_ids",

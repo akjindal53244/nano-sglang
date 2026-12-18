@@ -1,4 +1,4 @@
-# The six Qwen3.8-27B inputs
+# Six shared inputs for Qwen3.8-27B and Inkling-2-Mini
 
 [inputs.py](../../../tests/replay/inputs.py) holds the exact messages, including
 the three system instructions, alongside the expected answers. All libraries
@@ -19,8 +19,16 @@ after drinking from the bottle. In chapter V, the upright Caterpillar measures
 three inches. The difference is seven inches. In the video the dog runs toward
 the camera, getting larger as it approaches.
 
-List the prompts without loading weights. The next two commands compare each
-new example with Transformers on a GPU.
+Qwen receives the video. Inkling accepts still images, so all three
+Inkling runs use frames 0, 43, 85, 128, 171, 214, 256 and 299 from the
+same file in that order. Each library applies its own image processor.
+For the candy photograph, the runner applies the file's EXIF rotation
+before passing the image to each Inkling processor.
+
+List the prompts without loading weights. The next two commands compare
+Qwen with Transformers on a GPU. For Inkling, follow the
+[setup instructions](../../../tests/README.md#inkling-checkpoint-comparison)
+and add `--model thinkingmachines/Inkling-2-Mini` to the example command.
 
 ```bash
 python tests/parity.py example list

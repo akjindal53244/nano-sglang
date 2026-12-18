@@ -139,7 +139,8 @@ def parse_arguments():
         "--page-size", type=int, choices=[1, 16, 32, 64], help="Default: 1, or 64 with TRT-LLM"
     )
     parser.add_argument("--serial", action="store_true", help="Disable CPU/GPU overlap")
-    parser.add_argument("--attn", default="auto", help="Use sdpa,fi to test paged Qwen3.8 decode")
+    parser.add_argument("--attn", default="auto", help="Override the model attention policy")
+    parser.add_argument("--reference", action="store_true", help="Check Qwen BF16 batch invariance")
     parser.add_argument("--cache", choices=["naive", "radix"], help="Default: model policy")
     parser.add_argument("--max-seq-len", type=int, default=2048)
     parser.add_argument("--max-prefill-length", type=int, default=128)
@@ -155,26 +156,28 @@ def parse_arguments():
 
 
 def create_engine(args):
-    from nanosgl.config import Config
     from nanosgl.llm import LLM
 
     # Keep a small KV pool so this check does not reserve most of a large GPU: 16384
     # tokens, whatever the page size. TRT-LLM kernels need pages of 16, 32, or 64.
     # A 128-token prefill budget forces the long prompt into multiple chunks.
     backend = args.attn
-    if backend == "auto":
-        backend = "sdpa" if Config(args.model).model_config.is_qwen3_5 else "fi"
+    if backend == "auto" and not args.reference:
+        from transformers import AutoConfig
+
+        backend = "sdpa" if AutoConfig.from_pretrained(args.model).model_type == "qwen3_5" else "fi"
     page_size = args.page_size or (64 if "trtllm" in backend else 1)
     return LLM(
         args.model,
         attention_backend=backend,
+        reference=args.reference or None,
         overlap=not args.serial,
         page_size=page_size,
         num_page_override=16384 // page_size,
         max_running_req=4,
         max_seq_len_override=args.max_seq_len,
         max_extend_tokens=args.max_prefill_length,
-        cuda_graph_bs=[] if args.no_graph or backend == "sdpa" else [1, 4],
+        cuda_graph_bs=[] if args.no_graph or args.reference or backend == "sdpa" else [1, 4],
         cache_type=args.cache,
     )
 
@@ -227,7 +230,7 @@ def check_generation(llm, prompts, sampling_params):
     worst_mean, worst_max, worst_cosine = assert_same_distribution(runs[0], runs[1], exact=hybrid)
     if hybrid:
         assert_same_distribution(runs[1], runs[2], exact=True)
-        if llm.scheduler.config.attention_backend == "sdpa":
+        if llm.scheduler.config.reference:
             check_batch_invariance(llm, prompts, sampling_params, runs[0])
     # The second and third runs recompute the same suffix from the same KV.
     assert outputs[1] == outputs[2], "Identical repeated runs diverged"
@@ -271,10 +274,11 @@ def describe_environment(llm, args):
                 "apache-tvm-ffi",
             ]
         },
-        "max_seq_len": llm.scheduler.engine.max_seq_len,
+        "max_seq_len": llm.scheduler.engine.max_context_len,
         "max_extend_tokens": args.max_prefill_length,
         "page_size": llm.scheduler.config.page_size,
         "attention_backend": llm.scheduler.config.attention_backend,
+        "reference": llm.scheduler.config.reference,
         "cuda_graph_bs": llm.scheduler.config.cuda_graph_bs,
         "serial": args.serial,
     }

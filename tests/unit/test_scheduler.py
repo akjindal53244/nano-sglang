@@ -4,6 +4,7 @@ A real page table and KV allocator keep rows, locks, and frees observable. Only 
 GPU forward is replaced: simulate_forward() below does what it does to a request's state.
 """
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -25,7 +26,9 @@ EOS = 99
 def scheduler():
     """Eight request rows over four pages of four tokens, and a 16-token context."""
     scheduler = object.__new__(Scheduler)
-    scheduler.config = Config("unused", page_size=4, max_running_req=8, max_extend_tokens=16)
+    scheduler.config = Config(
+        "unused", page_size=4, max_running_req=8, max_extend_tokens=16, offline_batching=True
+    )
     object.__setattr__(scheduler.config, "model_config", SimpleNamespace(vocab_size=100))
     table = torch.zeros((9, 32), dtype=torch.int32)  # The last row feeds graph padding.
     scheduler.device = torch.device("cpu")
@@ -34,8 +37,10 @@ def scheduler():
     runner.padding_request = Request(-1, [0], SamplingParams(max_tokens=1), table_row=8)
     table[8].fill_(16)  # Slot 16 is one past the four real pages of four tokens.
     scheduler.engine = SimpleNamespace(
+        config=scheduler.config,
         page_table=table,
-        max_seq_len=16,
+        max_context_len=16,
+        max_visual_tokens=16,
         stream=None,
         graph_runner=runner,
         attention={"prefill": Mock(), "decode": Mock()},
@@ -90,10 +95,10 @@ def test_admission_reserves_whole_pages_for_short_requests(scheduler):
     assert len(batch.requests) == 4  # Four physical pages, not sixteen one-token slots.
     assert len(scheduler.pending) == 3
     scheduler.cache_manager.allocate_paged(batch.requests)
-    assert scheduler.cache_manager.free_pages.numel() == 0
+    assert scheduler.cache_manager.free_page_starts.numel() == 0
     for request in batch.requests:
         request.advance_after_forward()
-        scheduler._free_request(request)
+        scheduler._retire_request(request)
     scheduler.cache_manager.check_integrity()
 
 
@@ -113,7 +118,7 @@ def test_prepared_batch_owns_its_flattened_inputs_kv_slots_and_sampling_tensors(
         4,
         5,
     ]  # Each request writes KV to its own page.
-    assert batch.request_rows.tolist() == [request.table_row for request in batch.requests]
+    assert batch.table_rows.tolist() == [request.table_row for request in batch.requests]
     # An overlapped forward samples after step() returns, so the batch keeps these alive.
     assert batch.sampling_args.temperatures.tolist() == [0.5, 1.0]
     assert batch.sampling_args.greedy_mask.tolist() == [False, True]
@@ -122,7 +127,7 @@ def test_prepared_batch_owns_its_flattened_inputs_kv_slots_and_sampling_tensors(
 def test_mixed_batch_keeps_logical_and_rotary_positions_separate(scheduler):
     """A visual prefix shortens only its own rotary coordinates on the next step."""
     visual_positions = torch.tensor([[0, 0, 0, 0], [0, 0, 1, 1], [0, 1, 0, 1]])
-    media = SimpleNamespace(positions=visual_positions, delta=-2)
+    media = SimpleNamespace(rotary_positions=visual_positions, rope_delta=-2)
     visual = Request(0, [5] * 4, SamplingParams(), table_row=0, media=media)
     text = Request(1, [8, 9], SamplingParams(), table_row=1)
     batch = Batch([visual, text], "prefill")
@@ -154,7 +159,7 @@ def test_graph_padding_rows_write_only_to_the_dummy_page(scheduler):
 
     batch = Batch([first, second], "decode")
     scheduler._prepare_batch(batch)
-    assert batch.request_rows.tolist() == [first.table_row, second.table_row, 8, 8]
+    assert batch.table_rows.tolist() == [first.table_row, second.table_row, 8, 8]
     assert batch.positions.tolist() == [3, 2, 0, 0]  # Each request's next position.
     live_slots = [int(table[first.table_row, 3]), int(table[second.table_row, 2])]
     assert batch.kv_write_slots.tolist() == [*live_slots, 16, 16]
@@ -173,13 +178,13 @@ def test_chunked_prefill_splits_the_prompt_and_keeps_one_row(scheduler):
         simulate_forward(scheduler, request)
     assert len(rows) == 1
     assert not scheduler.pending
-    scheduler._free_request(request)
+    scheduler._retire_request(request)
     assert_everything_is_released(scheduler)
 
 
 def test_hybrid_prefill_keeps_chunk_boundaries_independent_of_neighbours(scheduler):
     """Two short prompts share a batch. A long one keeps its own 5 + 1 split."""
-    object.__setattr__(scheduler.config, "attention_backend", "sdpa")
+    object.__setattr__(scheduler.config, "reference", True)
     object.__setattr__(scheduler.config, "max_extend_tokens", 5)
     for uid, length in enumerate([2, 1, 6, 2]):
         scheduler.submit(uid, [uid] * length, SamplingParams(max_tokens=1))
@@ -190,8 +195,152 @@ def test_hybrid_prefill_keeps_chunk_boundaries_independent_of_neighbours(schedul
         for request in batch.requests:
             simulate_forward(scheduler, request)
             if not request.is_intermediate_prefill:
-                scheduler._free_request(request)
+                scheduler._retire_request(request)
     assert_everything_is_released(scheduler)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize(("max_tokens", "abort_after_eos"), [(3, False), (5, False), (5, True)])
+def test_offline_batch_keeps_rows_through_chunking_and_early_eos(
+    scheduler, monkeypatch, overlap, max_tokens, abort_after_eos
+):
+    """Two 67-token prompts keep both rows, even after one has stopped emitting tokens."""
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    object.__setattr__(scheduler.config, "reference", True)
+    object.__setattr__(scheduler.config, "overlap", overlap)
+    object.__setattr__(scheduler.config, "max_extend_tokens", 130)
+    # 65 tokens per request round down to 64 for FLA. Each row needs at most
+    # 67 + 5 - 1 = 71 KV slots, rounded up to 18 pages of four.
+    table = torch.zeros((9, 144), dtype=torch.int32)
+    scheduler.engine.page_table = table
+    scheduler.engine.max_context_len = 144
+    scheduler.engine.stream = Mock()
+    scheduler.cache_manager = KVCacheManager(36, 4, table, "naive")
+    for uid in range(2):
+        scheduler.submit(uid, [uid + 1] * 67, SamplingParams(max_tokens=max_tokens))
+    scheduler.plan_offline_batch()
+    requests = list(scheduler.pending)
+    row_orders = set()
+    forwards = []
+    last_token = EOS if max_tokens == 5 else 12
+    # The intermediate chunk's EOS and any speculative lookahead must be ignored.
+    predictions = iter([[EOS, EOS], [EOS, 10], [20, 11], [21, last_token], [22, 23]])
+
+    def forward(batch):
+        assert batch.uniform and batch.requests == requests
+        row_orders.add(tuple(batch.table_rows.tolist()))
+        assert len(batch.kv_write_slots.unique()) == len(batch.positions)
+        forwards.append((batch.phase, len(batch.positions), batch.prefill_padding))
+        for request in batch.requests:
+            request.advance_after_forward()
+        batch.next_tokens_cpu = torch.tensor(next(predictions))
+        batch.copy_done_event = Mock()
+
+    scheduler.engine.forward_batch = forward
+    outputs = []
+    for _ in range(6):  # Two prefills, two decodes, at most one lookahead and its drain.
+        delivered = scheduler.step()
+        outputs.extend(delivered)
+        if abort_after_eos and Output(0, EOS, "stop") in delivered:
+            # A disconnect racing with EOS must not retire the still-live second request.
+            scheduler.abort(0)
+        if scheduler.idle:
+            break
+    assert forwards[:2] == [("prefill", 128, 0), ("prefill", 6, 122)]
+    assert len(row_orders) == 1
+    decode_steps = 3 if overlap and max_tokens == 5 else 2
+    assert forwards[2:] == [("decode", 2, 0)] * decode_steps
+    assert outputs == [
+        Output(0, EOS, "stop"),
+        Output(1, 10),
+        Output(1, 11),
+        Output(1, last_token, "stop" if last_token == EOS else "length"),
+    ]
+    assert [request.num_output_tokens for request in requests] == [1, 3]
+    assert scheduler.idle and scheduler.stopped_ids is None
+    assert sorted(scheduler.free_rows) == list(range(8))
+    scheduler.cache_manager.check_integrity()
+
+
+def test_offline_left_padding_masks_keys_and_preserves_visual_coordinates(scheduler):
+    """KV counts two extra slots, but the model sees the original four image positions."""
+    object.__setattr__(scheduler.config, "reference", True)
+    object.__setattr__(
+        scheduler.config,
+        "hf_config",
+        SimpleNamespace(
+            image_token_id=5, video_token_id=6, vision_start_token_id=7, vision_end_token_id=8
+        ),
+    )
+    scheduler.cache_manager = KVCacheManager(4, 4, scheduler.engine.page_table, "naive")
+    grid = torch.tensor([[0, 0, 0, 0], [0, 0, 1, 1], [0, 1, 0, 1]])
+    media = MediaPrompt(
+        [5] * 4, grid, -2, {"mm_token_type_ids": torch.ones(1, 4, dtype=torch.long)}
+    )
+    scheduler.submit(0, media, SamplingParams(max_tokens=2))
+    scheduler.submit(1, [1] * 6, SamplingParams(max_tokens=2))
+    scheduler.plan_offline_batch()
+    assert media.input_ids == [5] * 4
+    prefill = scheduler._build_prefill_batch()
+    prefill.uniform = True
+    scheduler._prepare_batch(prefill)
+    assert torch.equal(prefill.rotary_positions[:, 2:6], grid)
+    assert prefill.rotary_positions[:, 6:].tolist() == [list(range(6))] * 3
+    causal = torch.ones(6, 6, dtype=torch.bool).tril()
+    assert torch.equal(prefill.attention_mask[1, 0], causal)
+    causal[:, :2] = False
+    assert torch.equal(prefill.attention_mask[0, 0], causal)
+    for request in prefill.requests:
+        request.advance_after_forward()
+    decode = Batch(prefill.requests, "decode")
+    decode.uniform = True
+    scheduler._prepare_batch(decode)
+    assert decode.positions.tolist() == [6, 6]
+    assert decode.rotary_positions.tolist() == [2, 6]
+    assert decode.attention_mask[:, 0, 0].tolist() == [[False] * 2 + [True] * 5, [True] * 7]
+
+
+def test_continuous_scheduler_cannot_group_histories_without_memory_for_them(scheduler):
+    object.__setattr__(scheduler.config, "reference", True)
+    object.__setattr__(scheduler.config, "offline_batching", False)
+    for uid in range(2):
+        scheduler.submit(uid, [1, 2], SamplingParams(max_tokens=2))
+    scheduler.plan_offline_batch()
+    assert scheduler.stopped_ids is None
+
+
+def test_context_clipping_keeps_different_output_budgets(scheduler, monkeypatch):
+    """A short prompt can generate longer than one which nearly fills the context."""
+    object.__setattr__(scheduler.config, "reference", True)
+    debug = Mock()
+    monkeypatch.setattr("nanosgl.scheduler.logger.debug", debug)
+    for uid, length in enumerate([2, 14]):
+        scheduler.submit(uid, [1] * length, SamplingParams(max_tokens=4))
+    scheduler.plan_offline_batch()
+    assert scheduler.stopped_ids is None
+    assert [r.sampling_params.max_tokens for r in scheduler.pending] == [4, 2]
+    assert "context limit" in debug.call_args.args[0]
+
+
+def test_offline_batch_reserves_whole_pages_after_padding(scheduler):
+    """Two requests fit the KV pool before left padding, but not after it."""
+    object.__setattr__(scheduler.config, "reference", True)
+    scheduler.cache_manager = KVCacheManager(3, 4, scheduler.engine.page_table, "naive")
+    # With two outputs, the prompts need 4 + 6 slots. Three pages suffice.
+    # Padding both prompts to five would require two pages apiece.
+    for uid, length in enumerate([3, 5]):
+        scheduler.submit(uid, [uid + 1] * length, SamplingParams(max_tokens=2))
+    scheduler.plan_offline_batch()
+    batch = scheduler._build_prefill_batch()
+    assert [request.num_new_tokens for request in batch.requests] == [3, 5]
+    assert scheduler.stopped_ids is None
+    for request in batch.requests:
+        simulate_forward(scheduler, request)
+        simulate_forward(scheduler, request)
+    assert scheduler.cache_manager.available_tokens == 0
+    for request in batch.requests:
+        scheduler._retire_request(request)
+    scheduler.cache_manager.check_integrity()
 
 
 def test_matching_prefix_is_locked_and_mapped_before_the_row_is_used(scheduler):
@@ -337,7 +486,7 @@ def make_scripted_llm(steps):
     """An LLM whose scheduler replays scripted step results."""
     llm = object.__new__(LLM)
     llm.tokenizer = SimpleNamespace(encode=lambda text: [1], decode=lambda ids: f"text{ids}")
-    llm.scheduler = SimpleNamespace(submitted=[], idle=True)
+    llm.scheduler = SimpleNamespace(submitted=[], idle=True, plan_offline_batch=Mock())
 
     def submit(*request):
         """Record the request, where Scheduler.submit would queue it."""
@@ -411,7 +560,7 @@ def test_stop_tokens_come_from_every_config(tmp_path):
 def test_text_token_policy_distinguishes_eos_media_and_padding(scheduler):
     """An added EOS is usable even when the model has spare logits past the tokenizer."""
     from nanosgl.engine import BatchSamplingArgs, sample
-    from nanosgl.scheduler import get_unsupported_text_ids
+    from nanosgl.scheduler import get_excluded_token_ids
 
     hf_config = SimpleNamespace(text_config=SimpleNamespace(vocab_size=8), image_token_id=3)
     tokenizer = SimpleNamespace(
@@ -423,7 +572,7 @@ def test_text_token_policy_distinguishes_eos_media_and_padding(scheduler):
             "<end>": 5,
         }
     )
-    excluded_ids = get_unsupported_text_ids(hf_config, tokenizer)
+    excluded_ids = get_excluded_token_ids(hf_config, tokenizer)
     assert excluded_ids == {2, 3, 4, 6, 7}
     scheduler.excluded_ids = frozenset(excluded_ids)
     for uid, token in enumerate(sorted(excluded_ids)):
@@ -452,3 +601,19 @@ def test_visual_memory_rejection_happens_before_admission(scheduler):
     scheduler.engine.max_visual_tokens = 3
     scheduler.submit(1, prompt, SamplingParams())
     assert scheduler.pending[0].media is prompt
+
+
+@pytest.mark.parametrize("visual", [True, False])
+def test_resumed_media_releases_features_before_another_large_image(scheduler, visual):
+    """A text continuation leaves room for more work. Vision holds features until forward ends."""
+    object.__setattr__(scheduler.config, "max_extend_tokens", 5)
+    scheduler.cache_manager = KVCacheManager(4, 4, scheduler.engine.page_table, "naive")
+    for uid in range(2):
+        scheduler.submit(uid, [uid] * 6, SamplingParams(max_tokens=1))
+        if visual:
+            scheduler.pending[-1].media = SimpleNamespace(rope_delta=0)
+    (first,) = scheduler._build_prefill_batch().requests
+    simulate_forward(scheduler, first)
+    batch = scheduler._build_prefill_batch()
+    assert [r.num_new_tokens for r in batch.requests] == ([1] if visual else [1, 4])
+    assert batch.prefill_padding == 0

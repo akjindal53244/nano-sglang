@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from nanosgl import engine
+from nanosgl import engine, model
+from nanosgl.core import Batch, Request
 from nanosgl.media import MediaPrompt
 
 from tests import smoke
@@ -31,7 +32,7 @@ def test_prompt_scoring_in_tiles_keeps_all_targets(monkeypatch):
     """The last small tile still includes a target outside the top five."""
     logits = torch.arange(18).view(3, 6).bfloat16()
     targets = torch.tensor([5, 2, 0])
-    monkeypatch.setattr(scores, "SCORING_BATCH_SIZE", 2)
+    monkeypatch.setattr(scores, "SCORE_TILE_ROWS", 2)
     actual, top_five = [], []
     scores.score_prompt_tokens(torch.nn.Identity(), logits, targets, actual, top_five)
     expected = logits.float().log_softmax(-1)
@@ -139,7 +140,7 @@ def test_kl_handles_rounded_probabilities():
 @pytest.mark.parametrize("chunks", [[4], [2, 2], [3, 1]])
 @pytest.mark.parametrize("visual", [True, False])
 @pytest.mark.parametrize("mode", ["greedy", "eos", "replay"])
-def test_nanosgl_scores_each_prediction_once(chunks, visual, mode):
+def test_nanosgl_scores_each_prediction_once(chunks, visual, mode, monkeypatch):
     """Chunk tails predict the next prompt token. Only the last predicts generated output."""
     prompt_ids = [2, 6, 6, 3]
     targets = [4, 1] if mode == "eos" else [4, 7, 5]
@@ -153,28 +154,28 @@ def test_nanosgl_scores_each_prediction_once(chunks, visual, mode):
         logits[-1, 7] = 9  # The forced token must still be 5.
     sampling = engine.BatchSamplingArgs(None, excluded=torch.arange(8) == 0)
 
-    class Decoder(torch.nn.Module):
-        def forward(self, batch):
-            return batch.token_logits
+    decoder = SimpleNamespace(norm=torch.nn.Identity(), lm_head=torch.nn.Identity())
+    monkeypatch.setattr(model, "add_and_normalize", lambda norm, x: (norm(x), x))
 
-    decoder = Decoder()
+    def forward_batch(batch):
+        # Graph decode replays logits without calling the Python model hook.
+        chunk = batch.requests[0]
+        rows = logits[chunk.cached_len : chunk.scheduled_len]
+        if batch.is_prefill:
+            rows, _ = model.add_and_normalize(decoder.norm, rows)
+        return engine.sample(rows[-1:], sampling).item()
 
-    def generate(_, params):
+    def generate(prompts, params):
+        assert list(prompts) == [prompt]
         emitted = []
+        chunk = Request(0, prompt_ids, params)
         start = 0
         for width in chunks + [1] * (len(targets) - 1):
-            end = start + width
-            request = SimpleNamespace(input_ids=prompt_ids, cached_len=start, scheduled_len=end)
-            batch = SimpleNamespace(
-                is_prefill=start < len(prompt),
-                requests=[request],
-                token_logits=logits[start:end],
-                emits_token=[end >= len(prompt)],
-            )
-            # Graph decode replays logits without calling the Python model hook.
-            rows = decoder(batch) if batch.is_prefill else batch.token_logits
-            token = engine.sample(rows[-1:], sampling).item()
-            start = end
+            chunk.cached_len, chunk.scheduled_len = start, start + width
+            batch = Batch([chunk], "prefill" if start < len(prompt_ids) else "decode")
+            batch.emits_token = [not chunk.is_intermediate_prefill]
+            token = scheduler.engine.forward_batch(batch)
+            start += width
             if not batch.emits_token[0]:
                 continue
             if not params.ignore_eos and token == 1:
@@ -184,14 +185,14 @@ def test_nanosgl_scores_each_prediction_once(chunks, visual, mode):
             emitted.append(token)
         return [{"token_ids": emitted}]
 
-    include_prompt = mode != "replay"
-    model = SimpleNamespace(model=decoder, lm_head=torch.nn.Identity())
-    scheduler = SimpleNamespace(engine=SimpleNamespace(model=model))
+    scheduler = SimpleNamespace(
+        engine=SimpleNamespace(model=decoder, forward_batch=forward_batch), eos_token_ids={1}
+    )
     tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda _: 248069)
     llm = SimpleNamespace(generate=generate, scheduler=scheduler, tokenizer=tokenizer)
     request = prepare_generation_request("france", 3, None)
-    result = runner.generate_with_nanosgl(
-        llm, prompt, request, replay_ids=targets if mode == "replay" else None
+    (result,) = runner.generate_with_nanosgl(
+        llm, [request], [prompt], [None], replay_ids=targets if mode == "replay" else None
     )
     assert result["generated_ids"] == targets
     if mode == "replay":
@@ -201,8 +202,6 @@ def test_nanosgl_scores_each_prediction_once(chunks, visual, mode):
         assert result["stop_reason"] == ("eos" if mode == "eos" else "length")
     actual, top_rows = result["logprobs"], result["top5"]
     expected = logits.log_softmax(-1)[range(len(logits)), next_tokens]
-    if not include_prompt:
-        expected = expected[len(prompt) - 1 :]
     torch.testing.assert_close(torch.tensor(actual), expected)
     assert len(top_rows) == len(actual)
     assert all(tokens[0] == 0 for tokens, _ in top_rows)
@@ -228,3 +227,23 @@ def test_hybrid_smoke_compares_single_and_batched_logits(monkeypatch):
     smoke.assert_same_distribution(record_logits(llm, prompts, sampling_params), batch)
     with pytest.raises(AssertionError, match="uid=1"):
         smoke.check_batch_invariance(llm, prompts, sampling_params, batch)
+
+
+def test_full_kl_detects_a_change_outside_the_top_five(tmp_path):
+    import numpy as np
+
+    reference, candidate = tmp_path / "reference", tmp_path / "candidate"
+    probabilities = np.array([[0.32, 0.22, 0.17, 0.14, 0.10, 0.04, 0.01]], dtype=np.float32)
+    np.log(probabilities).tofile(reference)
+    # Overlap can append one unused row after EOS.
+    np.log(np.repeat(probabilities, 2, axis=0)).tofile(candidate)
+    row = scores.compare_full_distributions(reference, candidate, 1)
+    assert row["exact_vocab_rows"] == 1 and row["full_kl_max"] == 0
+    probabilities[:, [5, 6]] = probabilities[:, [6, 5]]
+    np.log(probabilities).tofile(candidate)
+    row = scores.compare_full_distributions(reference, candidate, 1)
+    assert row["exact_vocab_rows"] == 0
+    assert row["full_kl_max"] == pytest.approx(0.03 * math.log(4))
+    candidate.write_bytes(b"")
+    with pytest.raises(ValueError, match="trace length"):
+        scores.compare_full_distributions(reference, candidate, 1)

@@ -7,13 +7,14 @@ import pytest
 import torch
 from nanosgl.core import Batch
 from nanosgl.distributed import DistributedInfo
-from nanosgl.gdn import GatedDeltaNet, RecurrentStatePool, apply_gated_delta
+from nanosgl.gdn import GatedDeltaNet, RecurrentStatePool, run_conv_and_delta_rule
 from nanosgl.model import load_shard
 from nanosgl.utils import use_default_dtype
 from torch.nn import functional as F
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 CONFIG = SimpleNamespace(
+    reference=False,
     hidden_size=32,
     linear_num_key_heads=4,
     linear_num_value_heads=12,
@@ -28,11 +29,17 @@ def make_recurrent_batch(slots, starts=None, resume=None, device="cpu"):
     """Only the fields read by GDN. Decode has one row per request."""
     if starts is None:
         batch = Batch([], "decode")
-        batch.request_rows = torch.tensor(slots, device=device)
+        batch.table_rows = torch.tensor(slots, device=device)
     else:
         batch = Batch([], "prefill")
-        batch.prefill_chunks = [
-            (slot, slice(starts[i], starts[i + 1]), resume[i]) for i, slot in enumerate(slots)
+        batch.requests = [
+            SimpleNamespace(
+                table_row=slot,
+                num_new_tokens=starts[i + 1] - starts[i],
+                prompt_len=starts[i + 1] - starts[i],
+                cached_len=int(resume[i]),
+            )
+            for i, slot in enumerate(slots)
         ]
     return batch
 
@@ -48,11 +55,11 @@ def test_state_budget(monkeypatch):
         linear_conv_kernel_dim=4,
     )
     pool = RecurrentStatePool(config, 48, 32, "meta", torch.bfloat16)
-    assert pool.conv.shape == (48, 32, 10240, 3)
-    assert pool.ssm.shape == (48, 32, 48, 128, 128)
-    assert pool.conv.dtype == torch.bfloat16
-    assert pool.ssm.dtype == torch.float32
-    assert (pool.conv.nbytes + pool.ssm.nbytes) // 32 == 153944064
+    assert pool.conv_states.shape == (48, 32, 10240, 3)
+    assert pool.recurrent_states.shape == (48, 32, 48, 128, 128)
+    assert pool.conv_states.dtype == torch.bfloat16
+    assert pool.recurrent_states.dtype == torch.float32
+    assert (pool.conv_states.nbytes + pool.recurrent_states.nbytes) // 32 == 153944064
 
 
 def test_decay_and_beta_match_transformers(monkeypatch):
@@ -80,7 +87,7 @@ def test_decay_and_beta_match_transformers(monkeypatch):
         assert not torch.equal(beta.float(), ref.sigmoid())
         return packed_qkv.new_zeros(1, 12, 32)
 
-    monkeypatch.setattr("nanosgl.gdn.apply_gated_delta", inspect)
+    monkeypatch.setattr("nanosgl.gdn.run_conv_and_delta_rule", inspect)
     assert layer(x, batch).dtype == torch.bfloat16
 
 
@@ -104,6 +111,8 @@ def test_tensor_parallel_shards(monkeypatch, size):
             assert load(param, src, None) == param.numel()
             if name in ("conv1d.weight", "in_proj_qkv.weight"):
                 expected = torch.cat([p.chunk(size)[rank] for p in src.split([64, 64, 384])])
+            elif name == "out_proj.weight":
+                expected = src.chunk(size, dim=1)[rank]
             elif name == "norm.weight":
                 expected = src
             else:
@@ -123,14 +132,14 @@ def test_layer_matches_fp64_loop(monkeypatch):
     for p in layer.parameters():
         p.normal_(0, 0.2)
     pool = RecurrentStatePool(CONFIG, 2, 3, "cpu", torch.float32)
-    pool.conv.normal_()
-    pool.ssm.normal_()
-    state = pool.ssm[1, 2].double()
+    pool.conv_states.normal_()
+    pool.recurrent_states.normal_()
+    state = pool.recurrent_states[1, 2].double()
     x = torch.randn(7, 32)
     batch = make_recurrent_batch([2], [0, 7], [True])
     batch.state_pool = pool
     packed_qkv = F.linear(x.double(), layer.in_proj_qkv.weight.double())
-    window = torch.cat([pool.conv[1, 2].double(), packed_qkv.T], 1)
+    window = torch.cat([pool.conv_states[1, 2].double(), packed_qkv.T], 1)
     convolved_qkv = F.conv1d(window, layer.conv1d.weight.double(), groups=len(window))
     q, k, v = F.silu(convolved_qkv.T).split([64, 64, 384], -1)
     z = F.linear(x.double(), layer.in_proj_z.weight.double()).reshape(7, 12, 32)
@@ -152,8 +161,8 @@ def test_layer_matches_fp64_loop(monkeypatch):
             expected[t, h] = y * layer.norm.weight * F.silu(z[t, h])
     expected = F.linear(expected.flatten(1), layer.out_proj.weight.double())
     torch.testing.assert_close(layer(x, batch), expected.float(), atol=1e-5, rtol=1e-5)
-    torch.testing.assert_close(pool.ssm[1, 2], state.float(), atol=1e-5, rtol=1e-5)
-    torch.testing.assert_close(pool.conv[1, 2], packed_qkv[-3:].T.float())
+    torch.testing.assert_close(pool.recurrent_states[1, 2], state.float(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(pool.conv_states[1, 2], packed_qkv[-3:].T.float())
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=CUDA)])
@@ -169,12 +178,12 @@ def test_ragged_isolation_and_reset(device):
     decay.neg_()
     tensors = [x.clone().to(device) for x in (packed_qkv, weight, decay, beta, history, state)]
     starts, slots = [0, 5, 78, 79], [3, 2, 0]
-    output = apply_gated_delta(
+    output = run_conv_and_delta_rule(
         *tensors, make_recurrent_batch(slots, starts, [True, False, True], device)
     )
     for i, slot in enumerate(slots):
         rows = slice(starts[i], starts[i + 1])
-        expected = apply_gated_delta(
+        expected = run_conv_and_delta_rule(
             packed_qkv[rows],
             weight,
             decay[rows],
@@ -196,6 +205,7 @@ def test_split_gdn_matches_whole_bf16_prompt(monkeypatch, tokens):
     """Compare every output and both states for a one-token tail and a longer uneven tail."""
     monkeypatch.setattr("nanosgl.distributed._TP_INFO", DistributedInfo(0, 1))
     config = SimpleNamespace(
+        reference=True,
         hidden_size=5120,
         linear_num_key_heads=16,
         linear_num_value_heads=48,
@@ -219,11 +229,11 @@ def test_split_gdn_matches_whole_bf16_prompt(monkeypatch, tokens):
             chunk = x[start : start + budget]
             batch = make_recurrent_batch([0], [0, len(chunk)], [start > 0])
             if budget < tokens:
-                batch.split_prompt_len = tokens
+                batch.requests[0].prompt_len = tokens
             batch.state_pool = pool
             padded = F.pad(chunk, (0, 0, 0, budget - len(chunk)))
             outputs.append(layer(padded, batch)[: len(chunk)])
-        return torch.cat(outputs), pool.conv, pool.ssm
+        return torch.cat(outputs), pool.conv_states, pool.recurrent_states
 
     whole = run(tokens)
     split = run(2048)
@@ -253,7 +263,7 @@ def test_real_geometry_chunk_and_decode(dtype):
             if end in prefill_ends:
                 batch = make_recurrent_batch([0], [0, end - start], [start > 0], "cuda")
             outputs.append(
-                apply_gated_delta(
+                run_conv_and_delta_rule(
                     packed_qkv[rows],
                     weight,
                     decay[rows],
@@ -292,7 +302,7 @@ def test_real_geometry_chunk_and_decode(dtype):
         output, history, state = run(ends)
         expected, matrix, start = [], None, 0
         for end in ends + list(range(ends[-1] + 1, 201)):
-            rule = decode if end == start + 1 else prefill
+            rule = prefill if end in ends else decode
             rows = slice(start, end)
             y, matrix = rule(
                 q[:, rows],
@@ -322,7 +332,7 @@ def test_real_geometry_chunk_and_decode(dtype):
 @CUDA
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_graph_replay_slots(dtype):
-    """Capture only padding, replay with changing live rows, and preserve the last slot."""
+    """Capture only padding, replay with changing live rows, and check that padding never touches a live row."""
     torch.manual_seed(41)
     packed_qkv = torch.randn(4, 512, device="cuda")
     weight = torch.randn(512, 1, 4, device="cuda")
@@ -334,19 +344,19 @@ def test_graph_replay_slots(dtype):
     # Check FP32 against the CPU loop, and captured BF16 FLA against eager FLA.
     device = "cpu" if dtype == torch.float32 else "cuda"
     reference = [t.to(device, copy=True) for t in args]
-    batch = make_recurrent_batch([-1] * 4, device="cuda")
-    apply_gated_delta(*args, batch)
+    batch = make_recurrent_batch([4] * 4, device="cuda")
+    run_conv_and_delta_rule(*args, batch)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output = apply_gated_delta(*args, batch)
-    for slots in ([1, 3, 2, 0], [0, -1, -1, -1], [-1] * 4):
-        batch.request_rows.copy_(torch.tensor(slots, device="cuda"))
+        output = run_conv_and_delta_rule(*args, batch)
+    for slots in ([1, 3, 2, 0], [0, 4, 4, 4], [4] * 4):
+        batch.table_rows.copy_(torch.tensor(slots, device="cuda"))
         graph.replay()
-        expected = apply_gated_delta(*reference, make_recurrent_batch(slots, device=device))
-        torch.testing.assert_close(output.cpu(), expected.cpu(), atol=1e-5, rtol=1e-5)
-        assert torch.equal(history.cpu(), reference[-2].cpu())
-        assert torch.equal(state[-1].cpu(), reference[-1][-1].cpu())
-        torch.testing.assert_close(state.cpu(), reference[-1].cpu(), atol=1e-5, rtol=1e-5)
+        expected = run_conv_and_delta_rule(*reference, make_recurrent_batch(slots, device=device))
+        live = [i for i, row in enumerate(slots) if row != 4]
+        torch.testing.assert_close(output.cpu()[live], expected.cpu()[live], atol=1e-5, rtol=1e-5)
+        assert torch.equal(history[:4].cpu(), reference[-2][:4].cpu())
+        torch.testing.assert_close(state[:4].cpu(), reference[-1][:4].cpu(), atol=1e-5, rtol=1e-5)
 
 
 @CUDA
@@ -365,7 +375,7 @@ def test_tensor_parallel_prefill_matches_all_48_heads():
     inputs = (query, key, value, decay, strength)
     output, state = apply_delta_rule(*inputs, None)
     tail = [tensor[:, -1:].contiguous() for tensor in inputs]
-    resumed, final_state = apply_delta_rule(*tail, state, split_prompt_len=258)
+    resumed, final_state = apply_delta_rule(*tail, state, is_prefill=True)
     for rank in range(2):
         shard = [tensor.chunk(2, 2)[rank].contiguous() for tensor in inputs]
         local_output, local_state = apply_delta_rule(*shard, None, tp_size=2)
@@ -373,7 +383,30 @@ def test_tensor_parallel_prefill_matches_all_48_heads():
         assert torch.equal(local_state, state.chunk(2, 1)[rank])
         local_tail = [tensor[:, -1:].contiguous() for tensor in shard]
         local_output, local_state = apply_delta_rule(
-            *local_tail, local_state, split_prompt_len=258, tp_size=2
+            *local_tail, local_state, is_prefill=True, tp_size=2
         )
         assert torch.equal(local_output, resumed.chunk(2, 2)[rank])
         assert torch.equal(local_state, final_state.chunk(2, 1)[rank])
+
+
+@CUDA
+@torch.inference_mode()
+def test_contiguous_decode_updates_only_the_selected_state_rows():
+    """The same FLA recurrence can write a fresh state or update its input in place."""
+    from nanosgl.gdn import apply_delta_rule
+
+    # The Q, K and V slices share a wider tensor. A wrong stride can read the
+    # next request's channels, even though the first request looks correct.
+    packed = torch.randn(3, 1, 10, 128, device="cuda", dtype=torch.bfloat16)
+    q, k, v = packed.split([2, 2, 6], dim=2)
+    log_decay = -torch.rand(3, 1, 6, device="cuda")
+    beta = torch.rand(3, 1, 6, device="cuda", dtype=torch.bfloat16)
+    pool = torch.randn(5, 6, 128, 128, device="cuda")
+    before = pool.clone()
+    view = pool[1:4]
+    expected, next_state = apply_delta_rule(q, k, v, log_decay, beta, view)
+    actual, updated = apply_delta_rule(q, k, v, log_decay, beta, view, inplace=True)
+    assert updated is view
+    assert torch.equal(actual, expected)
+    assert torch.equal(view, next_state)
+    assert torch.equal(pool[[0, 4]], before[[0, 4]])

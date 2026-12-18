@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parity runs · Nano-SGLang</title>
+<style>
+:root{font:15px/1.5 system-ui,sans-serif;color:#142f37;background:#f3f6f6;font-variant-numeric:tabular-nums;--line:#dbe4e5;--muted:#526970}
+*{box-sizing:border-box}
+body,h1,h2,p{margin:0}
+header{background:#102f37;color:#fff}
+main,.head{width:min(1380px,93%);margin:auto}
+.head{padding:25px 0 70px}
+nav,.row,.controls{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+nav{color:#b6d8d7;font-size:14px}
+nav b{color:#81ebcd}
+h1{font-size:clamp(30px,4vw,46px);letter-spacing:-.05em;margin:24px 0 2px;line-height:1.15}
+.head p{color:#c4dadd;margin-top:10px}
+a{color:#006b61;font-weight:600;text-underline-offset:3px}
+.head a{color:#91efdb}
+.stats,section,article{background:white;border-radius:12px;border:1px solid var(--line);margin-bottom:20px}
+.stats{margin-top:-42px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));overflow:hidden}
+.stats div{padding:15px 23px;border-right:1px solid var(--line);font-weight:600}
+.stats div:last-child{border:0}
+.stats b{display:block;letter-spacing:-.04em;font-size:32px}
+.Pass{color:#00694e;--wash:#e4f6ef}
+.Fail,.Error{color:#af2736;--wash:#fce9eb}
+.Unverified,.Skipped{color:#91520a;--wash:#fff0d9}
+.Recorded,.Queued,.Done{color:#4a6067;--wash:#edf2f4}
+.Running{color:#2456bc;--wash:#e6f1fe}
+mark{display:inline-block;color:inherit;background:var(--wash);font-size:13px;font-weight:650;border-radius:5px;padding:3px 9px}
+.row,article{padding:17px 20px}
+h2{font-size:19px;letter-spacing:-.035em}
+p,small{color:var(--muted)}
+.controls{justify-content:flex-start;margin:22px 0 14px}
+label{font-size:13px;font-weight:600}
+select{font:inherit;color:inherit;padding:6px 10px;border:1px solid #bccecf;background:white;border-radius:6px;margin-left:6px}
+.scroll{overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:14px;white-space:nowrap}
+td,th{padding:11px 14px;border-top:1px solid var(--line);text-align:right}
+:is(th,td):nth-child(-n+4){text-align:left}
+th{color:#50686e;background:#f4f8f9;font-size:12px;font-weight:600}
+tr:hover{background:#f1faf8}
+summary{cursor:pointer;font-weight:600}
+details p{max-width:500px;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0;font-weight:400}
+article p,section>p{font-size:14px}
+article p+p{margin-top:8px}
+section>p{padding:0 20px 16px}
+footer{padding-bottom:44px}
+@media(max-width:640px){.stats{grid-template-columns:1fr 1fr}.stats div{padding:10px 15px}.stats b{font-size:24px}}
+</style>
+<header><div class="head">
+<nav><b>Nano-SGLang</b><span id="date"></span></nav>
+<div class="row"><h1>Parity runs</h1><a id="explorer" hidden>Explore token scores ↗</a></div>
+<p id="description"></p>
+</div></header>
+<main>
+<div class="stats" id="stats"></div>
+<div id="notice"></div>
+<div class="controls">
+<label>Model<select id="model"></select></label>
+<label>Comparison<select id="comparison"></select></label>
+<label>Result<select id="status"></select></label>
+</div>
+<div id="jobs"></div>
+<article>
+<h2>How to read the results</h2>
+<p><b>Pass</b> requires matching prompt IDs, independently generated token IDs through EOS, the same final answer and identical target log probabilities and ordered top five. Full KL runs additionally require equality across every vocabulary column. Open the input name to compare answers. A replay measures the same continuation after a difference and cannot turn it into a pass.</p>
+<p>Greedy scores include prompt targets. Temperature 1 measures generated targets. SGLang covers shared greedy text histories only. Visual inputs and independent samples without a shared score comparison are <b>unverified</b>. A single library can record a completed reply but cannot establish parity.</p>
+<p>Δ is the largest absolute target log-probability difference in nats. KL is the maximum divergence across positions. When two engines choose different tokens without a replay, the score comparison stops at the end of the shared history. Rankings and KL include that first differing choice. Target log probabilities stop just before it. The bound uses shared top-five entries and the remaining mass. The full value uses every token.</p>
+</article>
+<footer><a href="results.json">Open results JSON ↗</a></footer>
+</main>
+<script>
+const report = /* RUN_DATA */;
+const byId = id => document.getElementById(id);
+const rows = report.jobs.flatMap(job => job.rows);
+const escapeHTML = value => String(value).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+const badge = status => `<span class="${status}"><mark>${status}</mark></span>`;
+const metric = value => value == null ? "—" : Number(value.toPrecision(4)).toString();
+const count = n => n.toLocaleString("en-US");
+const ratio = (n,total) => n == null || !total ? "—" : `${count(n)} / ${count(total)}`;
+const finished = report.jobs.filter(job => !["Running","Queued"].includes(job.status)).length;
+byId("date").textContent = new Date(report.started).toISOString().slice(0,19).replace("T"," ") + " UTC";
+byId("description").textContent = [report.finished ? "Finished" : "Running", `${finished}/${report.jobs.length} jobs`,
+  report.libraries.join(" / "), report.serving ? "Experimental paged decode" : "Default execution",
+  report.reused.length && "Reused " + report.reused.join(", "), report.seeds.length && "Seeds " + report.seeds.join(", ")].filter(Boolean).join("   ·   ");
+if(report.explorer){byId("explorer").href=report.explorer;byId("explorer").hidden=false;}
+if(!report.finished) setTimeout(()=>location.reload(),30000);
+byId("stats").innerHTML = ["Pass","Fail","Unverified","Recorded"].map(status =>
+  `<div class="${status}"><b>${rows.filter(row => row.status===status).length}</b>${status}</div>`).join("");
+const errors = report.jobs.filter(job => job.status === "Error").length;
+if(errors || report.error) byId("notice").innerHTML = `<article class="Error">${errors} job errors. ${escapeHTML(report.error || "Inspect the job logs below.")}</article>`;
+for(const [id, values] of [["model",report.jobs.map(job=>job.model)],["comparison",rows.map(row=>row.pair)],["status",rows.map(row=>row.status)]]){
+  byId(id).add(new Option("All",""));
+  for(const label of new Set(values)) byId(id).add(new Option(label,label));
+  byId(id).onchange=render;
+}
+function renderRow(row){
+  const engines = row.pair.split(" / ");
+  const answers = engines.map((name,index)=>{
+    const prefix = engines.length===1 ? "" : (row.reference && !index ? "reference" : name.toLowerCase()) + "_";
+    const reasoning = row[prefix+"reasoning"];
+    const length = reasoning == null ? "" : ` (${reasoning} reasoning)`;
+    return `<p><b>${name}</b> · ${row[prefix+"tokens"]} tokens${length} · ${escapeHTML(row[prefix+"stop"])}<br>${escapeHTML(row[prefix+"answer"]||"No answer")}</p>`;
+  }).join("");
+  const incomplete = row.complete === false ? "A reply ended without EOS or a final answer." : "";
+  const detail = row.error || row.unavailable || incomplete || (row.replayed ? "Scored on a separate replay" : "");
+  const batch = row.batch_size ? ` · row ${row.index+1}/${row.batch_size} · ${row.batch_layout}` : "";
+  return `<tr><td>${badge(row.status)}</td><td><details><summary>${row.example_name}${batch}</summary>${answers}
+    <p>${escapeHTML(detail)}</p></details></td><td>${row.seed ?? "—"}</td><td>${row.pair}</td>
+    <td>${row.same_ids==null?"—":row.same_ids?"Yes":"No"}</td>
+    <td>${ratio(row.exact_logprobs,row.positions)}</td><td>${ratio(row.top5_exact,row.distribution_positions ?? row.positions)}</td>
+    <td>${metric(row.max)}</td><td>${metric(row.kl_max)}</td><td>${metric(row.full_kl_max)}</td></tr>`;
+}
+function render(){
+  const model=byId("model").value, pair=byId("comparison").value, status=byId("status").value;
+  byId("jobs").innerHTML = report.jobs.map(job=>{
+    if(model && job.model!==model)return "";
+    const visible=job.rows.filter(row=>(!pair || pair===row.pair) && (!status || row.status===status));
+    if(job.rows.length && !visible.length)return "";
+    return `<section><div class="row"><h2>${job.model} &nbsp; <small>${job.temperature?"Temperature 1":"Greedy"}</small></h2>
+      <div>${job.log && job.status!=="Skipped" ? `<a href="${job.log}">Run log ↗</a> &nbsp;`:""}${badge(job.status)}</div></div>
+      ${job.error?`<p class="Error">${escapeHTML(job.error)}</p>`:""}
+      ${visible.length?`<div class="scroll"><table><thead><tr><th>Result</th><th>Input</th><th>Seed</th><th>Engines</th>
+      <th>Same IDs</th><th>Exact log probs</th><th>Exact top 5</th><th>Max |Δ|</th><th>KL bound</th><th>Full KL</th></tr></thead>
+      <tbody>${visible.map(renderRow).join("")}</tbody></table></div>`:""}</section>`;
+  }).join("") || "<article>No results match the current filters.</article>";
+}
+render();
+</script>
+</html>

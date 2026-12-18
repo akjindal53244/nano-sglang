@@ -98,7 +98,7 @@ def test_eviction_returns_whole_aligned_pages(page_size):
     # The free list holds each page's first token slot: a multiple of the page size.
     assert sorted(pages.tolist()) == [0, page_size, 2 * page_size]
     assert cache._expand_pages_to_slots(pages).sort().values.tolist() == slots.tolist()
-    assert cache.prefix_cache.total_size == 0 and len(cache.free_pages) == 0
+    assert cache.prefix_cache.total_size == 0 and len(cache.free_page_starts) == 0
 
 
 def test_duplicate_prefix_repoints_the_live_row_before_freeing_its_pages():
@@ -122,5 +122,5 @@ def test_duplicate_prefix_repoints_the_live_row_before_freeing_its_pages():
 
     # The second request now reads the first request's pages; its own are free for reallocation.
     assert page_table[1, :4].tolist() == page_table[0, :4].tolist()
-    assert not set(cache.free_pages.tolist()) & set(page_table[1, :4].tolist())
-    assert sorted(cache.free_pages.tolist()) == [4, 5, 6, 7]
+    assert not set(cache.free_page_starts.tolist()) & set(page_table[1, :4].tolist())
+    assert sorted(cache.free_page_starts.tolist()) == [4, 5, 6, 7]

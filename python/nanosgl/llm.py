@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from importlib.util import find_spec
 
 import torch
@@ -41,6 +42,7 @@ class LLM:
             self.inkling = None
             self.encoder = PromptEncoder(model_path)
             self.tokenizer = self.encoder.tokenizer
+            kwargs.setdefault("offline_batching", True)
             self.scheduler = Scheduler(Config(model_path, dtype=dtype, **kwargs), self.tokenizer)
 
     def chat(
@@ -58,7 +60,7 @@ class LLM:
 
     def generate(
         self,
-        prompts: list[str | list[int] | MediaPrompt],
+        prompts: Iterable[str | list[int] | MediaPrompt],
         sampling_params: list[SamplingParams] | SamplingParams,
     ) -> list[dict]:
         """Return one {"text", "token_ids"} dict per prompt in input order.
@@ -81,6 +83,7 @@ class LLM:
             else:
                 prompt = list(prompt)
             prepared_prompts.append(prompt)
+        prompt = prompts = None  # Release the last image as soon as prefill consumes it.
         return self._generate_batch(prepared_prompts, sampling_params)
 
     def _generate_batch(self, prepared_prompts, sampling_params):
@@ -111,6 +114,7 @@ class LLM:
         # This list belongs to chat() or generate(). Only the scheduler needs
         # the expanded images now, and it can release each one after prefill.
         prepared_prompts.clear()
+        self.scheduler.plan_offline_batch()
         # Requests can finish out of order. Each ID is the original prompt index.
         generated_ids_by_request = [[] for _ in sampling_params]
         first_error = None

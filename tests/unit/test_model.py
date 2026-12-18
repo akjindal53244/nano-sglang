@@ -189,10 +189,23 @@ def test_prefill_projects_only_the_last_token_of_each_request():
     decoder = object.__new__(DecoderForCausalLM)
     torch.nn.Module.__init__(decoder)
     decoder.rope, decoder.lm_head = None, lambda hidden: hidden
-    decoder.model = lambda batch, backend, rope, lengths: torch.arange(5.0).unsqueeze(1)
-    prefill = SimpleNamespace(is_prefill=True, last_token_indices=torch.tensor([2, 4]))
+    decoder.reference = decoder.fp32_decoder = False
+    decoder.pp = DistributedInfo(0, 1)
+    decoder.visual, decoder.layers = None, []
+    decoder.embed_tokens = torch.nn.Identity()
+    from nanosgl.model import GemmaRMSNorm
+
+    decoder.norm = GemmaRMSNorm(1, 1e-6)
+    decoder.norm.forward = lambda x: x
+    prefill = SimpleNamespace(
+        is_prefill=True,
+        last_token_indices=torch.tensor([2, 4]),
+        prefill_padding=0,
+        input_ids=torch.arange(5.0).unsqueeze(1),
+    )
     assert decoder.forward(prefill, None).flatten().tolist() == [2, 4]  # Two prompts: 3 + 2.
-    assert decoder.forward(SimpleNamespace(is_prefill=False), None).shape == (5, 1)  # Decode.
+    prefill.is_prefill = False
+    assert decoder.forward(prefill, None).shape == (5, 1)  # Decode.
 
 
 @pytest.mark.parametrize("num_layers,stages", [(28, 2), (28, 3), (7, 3), (4, 4)])
@@ -262,10 +275,10 @@ def test_weight_loading_fills_every_parameter_or_fails(
     load_weights(model, str(tmp_path), config, rank)
     assert not model.training
     assert all(not parameter.requires_grad for parameter in model.parameters())
-    assert (model.lm_head.weight is model.model.embed_tokens.weight) == tie
-    expected = reference.state_dict()
+    assert (model.lm_head.weight is model.embed_tokens.weight) == tie
+    expected = {key.removeprefix("model."): value for key, value in reference.state_dict().items()}
     # Transformers keeps Q, K and V separate in memory. Each expert is already packed.
-    prefix = "model.layers.0.self_attn."
+    prefix = "layers.0.self_attn."
     expected[prefix + "qkv_proj.weight"] = torch.cat(
         [expected.pop(prefix + name + "_proj.weight") for name in ("q", "k", "v")]
     )

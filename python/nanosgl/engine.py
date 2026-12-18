@@ -11,6 +11,7 @@ import gc
 import os
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from itertools import accumulate, chain
 from math import isqrt
 
 import torch
@@ -24,7 +25,7 @@ from nanosgl.distributed import (
     set_parallel_info,
 )
 from nanosgl.gdn import RecurrentStatePool
-from nanosgl.kvcache import MHAKVCache
+from nanosgl.kvcache import PagedKVCache
 from nanosgl.model import DecoderForCausalLM, load_weights
 from nanosgl.utils import (
     align_ceil,
@@ -47,25 +48,40 @@ class BatchSamplingArgs:
     A missing tensor means the whole batch can skip that operation.
     """
 
-    temperatures: torch.Tensor | None  # None: every request is greedy.
+    temperatures: torch.Tensor | None  # Only used by the FlashInfer sampler.
     top_k: torch.Tensor | None = None
     top_p: torch.Tensor | None = None
     greedy_mask: torch.Tensor | None = None
     excluded: torch.Tensor | None = None  # [vocab] unusable tokens for this model.
+    per_request_params: list[SamplingParams] | None = None
 
 
 def make_device_tensor(data: list, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     """Send a list to the GPU without waiting: pinned memory makes the copy asynchronous."""
-    return torch.tensor(data, dtype=dtype, pin_memory=True).to(device, non_blocking=True)
+    return torch.tensor(data, dtype=dtype, pin_memory=device.type == "cuda").to(
+        device, non_blocking=True
+    )
 
 
 def prepare_sampling_args(
-    sampling_params: list[SamplingParams], device: torch.device, vocab_size: int
+    batch: Batch, device: torch.device, vocab_size: int, *, reference=False
 ) -> BatchSamplingArgs:
     """Collect the batch's sampling settings as tensors, leaving out filters nobody uses."""
+    # A partial prompt emits nothing. Treat its unused prediction as greedy
+    # so chunking a request that runs alone consumes no extra draws. In a
+    # batch, the sampled rows share a generator and draw in request order.
+    sampling_params = [
+        SamplingParams()
+        if batch.is_prefill and request.is_intermediate_prefill
+        else request.sampling_params
+        for request in batch.requests
+    ]
     greedy_flags = [param.is_greedy for param in sampling_params]
     if all(greedy_flags):
         return BatchSamplingArgs(temperatures=None)
+
+    if reference:
+        return BatchSamplingArgs(temperatures=None, per_request_params=sampling_params)
 
     MIN_TOP_P = MIN_TEMPERATURE = 1e-6
     temperature_values = [
@@ -90,6 +106,25 @@ def prepare_sampling_args(
     return BatchSamplingArgs(temperatures, top_k=top_k, top_p=top_p, greedy_mask=greedy_mask)
 
 
+def sample_with_torch(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
+    """Filter [B, vocab] logits in logit space and draw in vocabulary order."""
+    if params.is_greedy:
+        return logits.argmax(dim=-1)
+    scores = logits.float() / max(params.temperature, 1e-6)
+    if 0 < params.top_k < scores.size(-1):
+        # Keep ties at the kth logit, including those outside the topk indices.
+        threshold = scores.topk(params.top_k).values[:, -1:]
+        scores = scores.masked_fill(scores < threshold, -torch.inf)
+    if params.top_p < 1:
+        # For a single sample, multinomial draws one exponential per token.
+        # Restore ID order so the same seed pairs each token with the same noise.
+        ordered, ids = scores.sort()
+        discard = ordered.softmax(-1).cumsum(-1) <= 1 - params.top_p
+        discard[:, -1] = False
+        scores = scores.masked_fill(discard.scatter(1, ids, discard), -torch.inf)
+    return torch.multinomial(scores.softmax(-1), 1).squeeze(1)
+
+
 @torch.cuda.nvtx.range("Sampler")
 def sample(logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
     """logits [B, vocab] -> token IDs [B]."""
@@ -97,6 +132,16 @@ def sample(logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
         # Broadcast [vocab] across all B rows. The out-of-place mask keeps the
         # raw scores intact for parity checks and reusable graph buffers.
         logits = logits.masked_fill(args.excluded, -torch.inf)
+    if args.per_request_params is not None:
+        params = args.per_request_params[0]
+        if all(p == params for p in args.per_request_params):
+            return sample_with_torch(logits, params)
+        return torch.cat(
+            [
+                sample_with_torch(row, params)
+                for row, params in zip(logits.split(1), args.per_request_params, strict=True)
+            ]
+        )
     if args.temperatures is None:
         return logits.argmax(dim=-1)
     import flashinfer.sampling as sampling
@@ -118,6 +163,85 @@ def sample(logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
         # maximum, while stochastic rows keep their sampled token.
         sampled_ids = torch.where(args.greedy_mask, logits.argmax(dim=-1), sampled_ids)
     return sampled_ids
+
+
+def prepare_batch(engine: Engine, batch: Batch) -> None:
+    """Build model inputs from the same page-table rows for warm-up and serving."""
+    device = engine.page_table.device
+    requests = batch.padded_requests
+    # Flatten in request order. If row 7 resumes at position 4 with three
+    # tokens and row 2 starts with two, the paired indices are
+    # rows [7, 7, 7, 2, 2] and positions [4, 5, 6, 0, 1].
+    positions = list(
+        chain(*(range(request.cached_len, request.scheduled_len) for request in requests))
+    )
+    table_rows_per_token = list(
+        chain(*([request.table_row] * request.num_new_tokens for request in requests))
+    )
+    batch.positions = make_device_tensor(positions, torch.int32, device)
+    if batch.uniform and batch.is_decode:
+        start = requests[0].table_row
+        if all(r.table_row == start + i for i, r in enumerate(requests)):
+            batch.state_slice = slice(start, start + batch.size)
+    if batch.uniform and any(r.left_padding for r in requests):
+        # [B, 1, L, S]: query i sees only real keys up to its own position.
+        left = make_device_tensor([r.left_padding for r in requests], torch.int32, device)
+        keys = torch.arange(requests[0].scheduled_len, device=device)
+        queries = batch.positions.view(batch.size, -1)
+        batch.attention_mask = (keys >= left[:, None, None, None]) & (
+            keys <= queries[:, None, :, None]
+        )
+        if batch.is_prefill:
+            batch.rotary_positions = (queries - left[:, None]).clamp_min(0).flatten()
+    if batch.is_prefill and any(request.media is not None for request in requests):
+        # Slice the full grid, even inside an image. expand broadcasts
+        # text positions [length] to [3, length] without copying them.
+        rotary_positions = []
+        for request in requests:
+            start, end = request.cached_len, request.scheduled_len - request.left_padding
+            coordinates = (
+                request.media.rotary_positions[:, start:end]
+                if request.media is not None
+                else torch.arange(start, end).expand(3, -1)
+            )
+            if request.left_padding:
+                coordinates = torch.nn.functional.pad(coordinates, (request.left_padding, 0))
+            rotary_positions.append(coordinates)
+        cpu_rotary_positions = torch.empty(
+            3, len(positions), dtype=torch.long, pin_memory=device.type == "cuda"
+        )
+        # Concatenate along the token axis, keeping time, height and width separate.
+        torch.cat(rotary_positions, dim=1, out=cpu_rotary_positions)  # [3, T]
+        batch.rotary_positions = cpu_rotary_positions.to(device, non_blocking=True)
+    elif batch.is_decode and any(request.rope_delta for request in requests):
+        batch.rotary_positions = make_device_tensor(
+            [request.cached_len + request.rope_delta for request in requests],
+            torch.int32,
+            device,
+        )
+    token_rows = make_device_tensor(table_rows_per_token, torch.int64, device)
+    # Two [T] index tensors select T pairs from [request slots, context length].
+    batch.kv_write_slots = engine.page_table[token_rows, batch.positions.long()]
+    batch.table_rows = make_device_tensor(
+        [request.table_row for request in requests], torch.int64, device
+    )
+    if batch.is_prefill:  # Prompt tokens come from CPU; decode reads next_tokens instead.
+        prompt_chunks = (
+            request.input_ids[request.cached_len : request.scheduled_len]
+            for request in batch.requests
+        )
+        batch.input_ids = make_device_tensor(list(chain(*prompt_chunks)), torch.int32, device)
+        # For lengths [3, 2], the last hidden states are rows [2, 4].
+        # Selecting those rows before the LM head reduces [T, H] to [B, H].
+        chunk_ends = accumulate(request.num_new_tokens for request in batch.requests)
+        batch.last_token_indices = make_device_tensor(
+            [end - 1 for end in chunk_ends], torch.int64, device
+        )
+    engine.attention[batch.phase].prepare_metadata(batch)
+    batch.state_pool = getattr(engine, "state_pool", None)
+    batch.sampling_args = prepare_sampling_args(
+        batch, device, engine.config.model_config.vocab_size, reference=engine.config.reference
+    )
 
 
 class GraphRunner:
@@ -153,9 +277,11 @@ class GraphRunner:
         self.input_ids = torch.zeros(capacity, dtype=torch.int32, device=device)
         self.positions = torch.zeros_like(self.input_ids)
         self.kv_write_slots = torch.full_like(self.input_ids, padding_slot)
-        self.state_slots = None
+        self.table_rows = None
         if state_pool is not None:
-            self.state_slots = torch.full((capacity,), -1, dtype=torch.int64, device=device)
+            self.table_rows = torch.full(
+                (capacity,), self.padding_request.table_row, dtype=torch.int64, device=device
+            )
         self.logits = None  # Only the last pipeline stage has a vocabulary head.
         if model.lm_head is not None:
             dtype = model.lm_head.weight.dtype
@@ -163,7 +289,7 @@ class GraphRunner:
             self.logits = torch.empty(capacity, vocab_size, dtype=dtype, device=device)
 
         self.decode_backend.init_capture_graph(
-            max_seq_len=engine.max_seq_len, max_batch_size=capacity
+            max_seq_len=engine.max_context_len, max_batch_size=capacity
         )
         torch.cuda.synchronize(device)
         torch.cuda.empty_cache()
@@ -178,9 +304,9 @@ class GraphRunner:
         ):
             batch = Batch(requests=[self.padding_request] * batch_size, phase="decode")
             batch.padded_requests = batch.requests
-            if self.state_slots is not None:
+            if self.table_rows is not None:
                 batch.state_pool = state_pool
-                batch.request_rows = self.state_slots[:batch_size]
+                batch.table_rows = self.table_rows[:batch_size]
             self.decode_backend.prepare_for_capture(batch)
             batch.input_ids, batch.positions = (
                 self.input_ids[:batch_size],
@@ -226,11 +352,8 @@ class GraphRunner:
             batch.rotary_positions if batch.rotary_positions is not None else batch.positions
         )
         self.kv_write_slots[:padded_size] = batch.kv_write_slots
-        if self.state_slots is not None:
-            # The scheduler uses a spare KV row for padding. GDN has no spare
-            # state, so replace those rows with -1 even after a full batch.
-            self.state_slots[: batch.size].copy_(batch.request_rows[: batch.size])
-            self.state_slots[batch.size : padded_size].fill_(-1)
+        if self.table_rows is not None:
+            self.table_rows[:padded_size].copy_(batch.table_rows)
         self.decode_backend.prepare_for_replay(batch)
         self.graphs[padded_size].replay()
         return None if self.logits is None else self.logits[: batch.size]
@@ -278,13 +401,10 @@ def assign_warmup_slots(config: Config, lengths: list[int]) -> list[int]:
     return slots
 
 
-def compute_page_table_width(config: Config) -> int:
-    """Token slots in one request's page-table row.
-
-    Allocation fills a row one whole page at a time, so the last page of the longest
-    request may pass the context limit.
-    """
-    return align_ceil(config.max_seq_len, config.page_size)
+def allocate_page_table(config: Config, device: torch.device) -> torch.Tensor:
+    """Each row holds token slots through the last whole page. Graph padding owns the extra row."""
+    width = align_ceil(config.max_seq_len, config.page_size)
+    return torch.zeros((config.max_running_req + 1, width), dtype=torch.int32, device=device)
 
 
 class Engine:
@@ -305,6 +425,11 @@ class Engine:
         self.ranks_per_gpu = div_ceil(config.world.size, num_gpus)
         self.device = torch.device(f"cuda:{config.world.rank % num_gpus}")
         torch.cuda.set_device(self.device)
+        if config.reference:
+            mode = "aligned offline batches" if config.offline_batching else "one request at a time"
+            logger.info(f"Qwen reference mode runs eager SDPA over {mode}")
+        elif config.model_config.is_qwen3_5 and not config.fp32_decoder:
+            logger.warning("Experimental batched Qwen execution can change BF16 scores and replies")
         torch.manual_seed(42)
         self.stream = torch.cuda.Stream()
         torch.cuda.set_stream(self.stream)
@@ -319,37 +444,31 @@ class Engine:
                 config.model_config,
                 pp=config.pp_info,
                 max_seq_len=config.max_seq_len,
-                fp32_decoder=config.fp32_decoder,
             )
         load_weights(self.model, config.model_path, config.model_config, config.pp_info)
         self.state_pool = None
-        if self.model.model.num_linear_layers:
+        if self.model.num_linear_layers:
             self.state_pool = RecurrentStatePool(
                 config.model_config,
-                self.model.model.num_linear_layers,
-                config.max_running_req,
+                self.model.num_linear_layers,
+                config.max_running_req + 1,  # The same spare row as the page table.
                 self.device,
                 config.decoder_dtype,
             )
             pool = self.state_pool
-            logger.info(f"Recurrent state uses {format_memory(pool.conv.nbytes + pool.ssm.nbytes)}")
+            logger.info(
+                f"Recurrent state uses {format_memory(pool.conv_states.nbytes + pool.recurrent_states.nbytes)}"
+            )
 
-        # Page-table rows cover every position the model allows; KV capacity may
-        # turn out smaller. A row holds physical token slots, not page numbers.
-        # The extra row feeds graph padding.
-        self.page_table = torch.zeros(
-            (config.max_running_req + 1, compute_page_table_width(config)),
-            dtype=torch.int32,
-            device=self.device,
-        )
+        self.page_table = allocate_page_table(config, self.device)
         # One latest sample per request row, plus a zero for graph padding.
         self.next_tokens = torch.zeros(len(self.page_table), dtype=torch.int32, device=self.device)
         # Size KV last: first run the largest prefill on a small pool and measure it.
         warmup_lengths = plan_warmup_lengths(config)
         warmup_slots = assign_warmup_slots(config, warmup_lengths)
-        self.kv_cache = MHAKVCache(
+        self.kv_cache = PagedKVCache(
             num_kv_heads=config.model_config.num_kv_heads,
-            num_layers=self.model.model.num_full_layers,
+            num_layers=self.model.num_full_layers,
             head_dim=config.model_config.head_dim,
             num_pages=div_ceil(warmup_slots[-1] + 1, config.page_size),
             page_size=config.page_size,
@@ -364,23 +483,47 @@ class Engine:
             config.page_size,
         )
         activation_memory = self._measure_prefill_memory(warmup_lengths, warmup_slots)
+        # A single long request can need more MLP/attention scratch than many short ones.
+        single_length = min(config.max_seq_len - 1, config.max_extend_tokens, sum(warmup_lengths))
+        if single_length > warmup_lengths[0]:
+            activation_memory = max(
+                activation_memory,
+                self._measure_prefill_memory([single_length], list(range(single_length))),
+            )
         self.kv_cache.resize(0)  # Release the warm-up pool before measuring what is left.
-        self.vision_bytes_per_token = 0
-        self.num_pages = self._compute_kv_page_count(initial_free_memory, activation_memory, config)
-        self.kv_cache.resize(self.num_pages + 1)  # +1 for the dummy page
-        kv_capacity = self.num_pages * config.page_size
-        self.max_seq_len = min(config.max_seq_len, kv_capacity)
+        self._allocate_kv_cache(initial_free_memory, activation_memory, sum(warmup_lengths))
 
+    def _allocate_kv_cache(
+        self, initial_free_memory: int, text_peak: int, prefill_tokens: int
+    ) -> None:
+        """Reserve text and vision workspace before sizing KV. Check what fits after graph capture."""
+        config = self.config
+        reserved_per_rank = text_peak
+        if config.model_config.vision_config is not None:
+            # Only the first PP stage embeds images. TP replicates the vision tower.
+            towers = 1 if config.pp_info.size > 1 else self.ranks_per_gpu
+            token_limit = min(config.max_visual_tokens_per_item, config.max_seq_len)
+            if config.num_page_override:
+                token_limit = min(token_limit, config.num_page_override * config.page_size)
+            bytes_per_token = self._measure_vision_bytes_per_token(token_limit)
+            # Source and merged embeddings can coexist during placeholder replacement.
+            embedding_bytes = (
+                2 * prefill_tokens * config.model_config.hidden_size * config.dtype.itemsize
+            )
+            vision_peak = towers * (embedding_bytes + token_limit * bytes_per_token)
+            reserved_per_rank += div_ceil(vision_peak, self.ranks_per_gpu)
+
+        self.num_pages = self._compute_kv_page_count(initial_free_memory, reserved_per_rank, config)
+        self.kv_cache.resize(self.num_pages + 1)  # One private page for graph padding.
+        self.max_context_len = min(config.max_seq_len, self.num_pages * config.page_size)
         self.graph_runner = GraphRunner(self)
 
         free_memory = self._get_min_free_memory()
         logger.info(f"Free memory after initialization: {format_memory(free_memory)}")
-        if self.vision_bytes_per_token:
-            # A fixed KV pool or many attachments can leave less space than
-            # one full image needs. Reject such a request before its forward.
-            self.max_visual_tokens = self._estimate_visual_token_capacity(
-                free_memory, activation_memory
-            )
+        if config.model_config.vision_config is not None:
+            # Explicit page counts can leave less than one full image's worth of space.
+            free_per_tower = (free_memory - text_peak * self.ranks_per_gpu) // towers
+            self.max_visual_tokens = max(0, free_per_tower - embedding_bytes) // bytes_per_token
             logger.info(f"Estimated GPU capacity for {self.max_visual_tokens} visual tokens")
 
     def _initialize_communication(self, config: Config) -> torch.distributed.ProcessGroup | None:
@@ -414,28 +557,22 @@ class Engine:
             "prefill",
         )
         batch.padded_requests = batch.requests
-        # Flatten all prompts into T rows. For lengths [3, 2] each row has a
-        # distinct physical slot, but logical positions restart as [0, 1, 2, 0, 1].
-        batch.kv_write_slots = torch.tensor(slots, dtype=torch.int32, device=self.device)
-        for row, kv_slots in enumerate(batch.kv_write_slots.split(lengths)):
-            self.page_table[row, : len(kv_slots)] = kv_slots
-        positions = torch.cat([torch.arange(length, dtype=torch.int32) for length in lengths])
-        batch.positions = positions.to(self.device)
-        batch.input_ids = torch.zeros_like(batch.positions)
-        # The cumulative ends [3, 5] become [2, 4], the B rows that produce logits.
-        batch.last_token_indices = torch.tensor(lengths).cumsum(0).sub(1).to(self.device)
-        self.attention["prefill"].prepare_metadata(batch)
-        if self.state_pool is not None:
-            batch.bind_recurrent_state(self.state_pool)
-        sampling_args = prepare_sampling_args(
-            [sampling_params] * batch.size, self.device, self.config.model_config.vocab_size
+        batch.uniform = (
+            self.config.offline_batching
+            and self.config.reference
+            and len(lengths) > 1
+            and len(set(lengths)) == 1
         )
+        kv_slots = torch.tensor(slots, dtype=torch.int32, device=self.device)
+        for row, row_slots in enumerate(kv_slots.split(lengths)):
+            self.page_table[row, : len(row_slots)] = row_slots
+        prepare_batch(self, batch)
         torch.cuda.synchronize(self.device)
         allocated_before = torch.cuda.memory_allocated(self.device)
         torch.cuda.reset_peak_memory_stats(self.device)
         logits = self.model(batch, self.attention[batch.phase])
         if logits is not None:  # Only the last pipeline stage samples.
-            sample(logits, sampling_args)
+            sample(logits, batch.sampling_args)
         torch.cuda.synchronize(self.device)
         peak_bytes = self._get_max_bytes_across_ranks(
             torch.cuda.max_memory_allocated(self.device) - allocated_before
@@ -447,13 +584,11 @@ class Engine:
         return peak_bytes
 
     @torch.inference_mode()
-    def _measure_vision_memory(self, config: Config) -> int:
-        """Estimate vision workspace from the checkpoint and a small SDPA pass."""
-        vision_encoder = self.model.model.visual
+    def _measure_vision_bytes_per_token(self, token_limit: int) -> int:
+        """Estimate peak activation and retained feature bytes for one merged token."""
+        vision_encoder = self.model.visual
+        config = self.config
         bytes_per_visual_token = 0
-        max_visual_tokens = min(config.vision_tokens_per_item, config.max_seq_len)
-        if config.num_page_override:
-            max_visual_tokens = min(max_visual_tokens, config.num_page_override * config.page_size)
         if vision_encoder is not None:  # Only the first pipeline stage embeds prompts.
             vision_config = config.model_config.vision_config
             values_per_patch = (
@@ -465,7 +600,7 @@ class Engine:
             # SDPA does not materialize a square attention matrix. Measure
             # bytes per merged token without encoding a giant photo at startup.
             # This grid is used only for profiling, never to resize user media.
-            merged_grid_side = min(32, isqrt(max_visual_tokens))
+            merged_grid_side = min(32, isqrt(token_limit))
             patch_grid_side = merged_grid_side * merge_size
             allocated_before = torch.cuda.memory_allocated(self.device)
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -486,24 +621,7 @@ class Engine:
                 div_ceil(peak_bytes, len(visual_features)) + visual_features[0].nbytes
             )
 
-        # The scheduler finishes a split prompt before starting the next.
-        # Short prompts in the batch share one prefill token budget. Their
-        # merged features and the input embeddings can coexist with the tower.
-        self.vision_bytes_per_token = self._get_max_bytes_across_ranks(bytes_per_visual_token)
-        self.vision_batch_bytes = (
-            2
-            * sum(plan_warmup_lengths(config))
-            * config.model_config.hidden_size
-            * config.dtype.itemsize
-        )
-        vision_memory = self.vision_batch_bytes + max_visual_tokens * self.vision_bytes_per_token
-        self.towers_per_gpu = 1 if config.pp_info.size > 1 else self.ranks_per_gpu
-        return div_ceil(vision_memory * self.towers_per_gpu, self.ranks_per_gpu)
-
-    def _estimate_visual_token_capacity(self, free_memory: int, text_peak: int) -> int:
-        """All ranks need decoder space. Only pipeline stage zero owns a vision tower."""
-        bytes_per_tower = (free_memory - text_peak * self.ranks_per_gpu) // self.towers_per_gpu
-        return max(0, (bytes_per_tower - self.vision_batch_bytes) // self.vision_bytes_per_token)
+        return self._get_max_bytes_across_ranks(bytes_per_visual_token)
 
     def _get_max_bytes_across_ranks(self, local_bytes: int) -> int:
         """Reserve enough space on every rank for the busiest one."""
@@ -539,8 +657,6 @@ class Engine:
             * max_kv_layers
         )
         num_pages = config.num_page_override
-        if getattr(model_config, "vision_config", None) is not None:
-            activation_memory += self._measure_vision_memory(config)
         if num_pages is None:
             # Weights, page tables, and workspaces are allocated; activations are not.
             # Both measurements are device-wide: share usage as well as budget.
@@ -562,7 +678,7 @@ class Engine:
                 scratch_bytes_per_token += (
                     1 + config.decoder_dtype.itemsize
                 ) * config.max_extend_tokens
-                if config.decoder_dtype == torch.bfloat16:
+                if config.reference:
                     # GDN temporarily pads the input of its two narrow gates.
                     # The buffer is released before the next attention layer.
                     gate_width = (
@@ -571,12 +687,16 @@ class Engine:
                     scratch_bytes_per_token = max(
                         scratch_bytes_per_token, gate_width * config.decoder_dtype.itemsize
                     )
-                # Temporary storage grows with the longest single prefix, then
-                # stops growing once that request reaches the context limit.
+                # SDPA gathers at most the smaller of the KV pool and the
+                # histories in one call. HTTP gathers one prefix at a time.
+                # Offline groups can reach B * max_seq_len during decode.
+                max_history_tokens = config.max_seq_len
+                if config.offline_batching and config.reference:
+                    max_history_tokens *= config.max_running_req
                 num_pages = max(
                     available_bytes
                     // (bytes_per_page + config.page_size * scratch_bytes_per_token),
-                    (available_bytes - config.max_seq_len * scratch_bytes_per_token)
+                    (available_bytes - max_history_tokens * scratch_bytes_per_token)
                     // bytes_per_page,
                 )
 
@@ -611,7 +731,7 @@ class Engine:
         assert torch.cuda.current_stream() == self.stream
         if batch.is_decode:
             # The previous samples may still be on their way to the CPU.
-            batch.input_ids = self.next_tokens[batch.request_rows]  # [B] in this batch's order.
+            batch.input_ids = self.next_tokens[batch.table_rows]  # [B] in this batch's order.
         # logits: [batch.size, vocab], or None on all but the last pipeline stage.
         if batch.is_decode and batch.padded_size in self.graph_runner.graphs:
             logits = self.graph_runner.replay(batch)
@@ -634,7 +754,7 @@ class Engine:
             torch.distributed.broadcast(next_tokens_gpu, src=world.size - 1)
         # Scatter real samples to their persistent rows. A partial prompt's
         # unused sample is overwritten by its final chunk before decode.
-        self.next_tokens[batch.request_rows[: batch.size]] = next_tokens_gpu
+        self.next_tokens[batch.table_rows[: batch.size]] = next_tokens_gpu
         batch.next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         # This is also the last use of the batch's index tensors on this stream.
         # The scheduler keeps the batch alive until the event completes.

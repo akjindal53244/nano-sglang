@@ -9,38 +9,28 @@ Each question runs independently.
 |---|---|---|---|
 | `france` | Name the capital of France. | Geography tutor | Paris |
 | `kv-cache` | Explain KV caching in one sentence. | None | Open ended |
-| `financial-report` | Compute the slowdown in monthly job gains from the [report](financial-report.txt). | Financial analyst | 108000 |
+| `alice` | Compare two heights in [chapters I–V](alice.txt). | Use only the supplied chapters | 7 |
 | `mallard` | Identify the bill color in the [photo](media/mallard.jpg). | Describe visible evidence only | Yellow |
-| `PIA26811` | Track the silhouette relative to the disk in the [video](media/PIA26811.mp4). | None | DOWN |
+| `border-collie` | Does the dog run toward or away from the camera in the [video](media/border_collie_running.mp4)? | None | TOWARD |
 | `candy` | Identify the animal on the teal candy in the [photo](media/candy.JPG). | None | Turtle |
 
-From the repository root, list the questions without loading a model. The
-second command runs the financial input on a GPU with the default pair of
-Transformers and nanosgl. See [the test guide](../../../tests/README.md) for
-other libraries, seeds and reuse.
+The long question needs two facts. In chapter I, Alice measures ten inches
+after drinking from the bottle. In chapter V, the upright Caterpillar measures
+three inches. The difference is seven inches. In the video the dog runs toward
+the camera, getting larger as it approaches.
+
+List the prompts without loading weights. The next two commands compare each
+new example with Transformers on a GPU.
 
 ```bash
 python tests/parity.py example list
-python tests/parity.py example financial-report --output-dir .parity/single-input
+python tests/parity.py example alice --output-dir .parity/alice-run
+python tests/parity.py example border-collie --output-dir .parity/dog-run
 ```
 
 ## Sources
 
-The [Federal Reserve's February 7, 2025 Monetary Policy Report](https://www.federalreserve.gov/monetarypolicy/2025-02-mpr-part1.htm)
-supplies the long text. The file contains the domestic and financial developments
-sections up to the international section, with figures and footnote markers removed.
-The average monthly job gains fell from 267,000 to 159,000. The difference is 108,000.
-
-The [local candy photo](media/candy.JPG) comes from the
-[Hugging Face documentation images](https://huggingface.co/datasets/huggingface/documentation-images/blob/main/p-blog/candy.JPG)
-used in the Qwen example. The file retains the original pixels and orientation
-with location and device-name metadata removed. The question specifies the
-teal candy and requests a one-word answer.
-
-- [Mallard duck close-up](https://commons.wikimedia.org/wiki/File:Mallard_duck_close-up.jpg)
-  by Jon Sullivan, PD Photo.org. The author released this photograph into the
-  public domain. The file is unchanged apart from its name.
-- [Perseverance Captures Another Phobos Transit](https://science.nasa.gov/photojournal/perseverance-captures-another-phobos-transit/),
-  PIA26811. Credit NASA/JPL-Caltech/ASU/MSSS/SSI. The [original MP4](https://assets.science.nasa.gov/content/dam/science/psd/photojournal/pia/pia26/pia26811/animations/PIA26811.mp4)
-  shows tinted Mastcam-Z observations from Mars. See the
-  [JPL image use policy](https://www.jpl.nasa.gov/jpl-image-use-policy/).
+- [Alice’s Adventures in Wonderland](https://huggingface.co/datasets/rwcitek/gutenberg/tree/74d5a84e340611efc71b115afe0410ac8bb26352/gutenberg) by Lewis Carroll. Chapters I–V from `cache/epub/11/pg11.txt` in the Hugging Face archive. [Public domain in the US](https://www.gutenberg.org/ebooks/11).
+- [Border collie running](https://huggingface.co/datasets/linoyts/repo-to-space-example-videos/blob/86e25b33e628cb085107fa3e3f2843fa143dd84c/border_collie_running.mp4) from linoyts. The [dataset card](https://huggingface.co/datasets/linoyts/repo-to-space-example-videos) lists CC0 1.0 and the clip metadata says “free-to-use (CC0-style)”.
+- [Mallard duck close-up](https://commons.wikimedia.org/wiki/File:Mallard_duck_close-up.jpg) by Jon Sullivan, PD Photo.org. Public domain.
+- [Candy](https://huggingface.co/datasets/huggingface/documentation-images/blob/e1ea84a888f97c3a54652fc13f81f8802bf63077/p-blog/candy.JPG) from [Hugging Face documentation images](https://huggingface.co/datasets/huggingface/documentation-images). Original pixels, location and device metadata removed. [CC BY-NC-SA 4.0 (noncommercial)](https://creativecommons.org/licenses/by-nc-sa/4.0/).

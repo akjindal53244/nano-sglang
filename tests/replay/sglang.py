@@ -4,7 +4,13 @@ import os
 
 from .inputs import EXAMPLES, INKLING_MODEL, render_messages
 from .runner import decode_final_answer, save_generation_result
-from .scores import TOP_PREDICTIONS, compare_replies, summarize_scores, validate_token_scores
+from .scores import (
+    TOP_PREDICTIONS,
+    compare_replies,
+    inside_historical_bounds,
+    summarize_scores,
+    validate_token_scores,
+)
 
 INKLING_IMAGE_TOKEN = "<|unused_200054|>"
 
@@ -190,6 +196,28 @@ def run_sglang(runs, saved_results):
     reports = dict(saved_results)
     with sglang.Engine(model_path=checkpoint, **engine_options) as engine:
         tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+        # Only record inference settings. A full ServerArgs dump can include secrets.
+        resolved = engine.server_args.resolved_dict()
+        options = {
+            name: resolved[name]
+            for name in (
+                "attention_backend",
+                "prefill_attention_backend",
+                "decode_attention_backend",
+                "linear_attn_backend",
+                "linear_attn_prefill_backend",
+                "linear_attn_decode_backend",
+                "mamba_ssm_dtype",
+                "chunked_prefill_size",
+                "disable_cuda_graph",
+                "disable_radix_cache",
+                "disable_overlap_schedule",
+                "dtype",
+                "tp_size",
+                "random_seed",
+            )
+            if name in resolved
+        }
         for request, path in pending:
             print(f"Running {path.stem} · {request['example_name']}", flush=True)
             report = generate_with_sglang(engine, tokenizer, request)
@@ -199,7 +227,12 @@ def run_sglang(runs, saved_results):
                         f"SGLang sample changed at {path}. Rerun the seed without --reuse."
                     )
                 continue
-            report.update(version=sglang.__version__, request=request, example_order=example_order)
+            report.update(
+                version=sglang.__version__,
+                request=request,
+                example_order=example_order,
+                server_args=options,
+            )
             reports[path] = report
             save_generation_result(path, report)
 
@@ -252,7 +285,15 @@ def compare_with_sglang(reference, result):
         shared_count = len(prompt_targets) + shared_prefix_length
         prefill = len(prompt_targets) + 1
         if shared_count:
-            row["free_prefix"] = summarize_scores(reference, result, prefill, shared_count)
+            # Predictions still have the same history at the first disagreement.
+            predictions = shared_count + int(
+                shared_prefix_length
+                < min(len(reference["generated_ids"]), len(result["generated_ids"]))
+            )
+            row["free_prefix"] = summarize_scores(
+                reference, result, prefill, shared_count, distribution_positions=predictions
+            )
+            row["free_prefix"]["distribution_positions"] = predictions
 
         # Free replies remain unchanged. When they diverge both models can
         # separately score the same continuation, including the stop token.
@@ -264,8 +305,6 @@ def compare_with_sglang(reference, result):
             return dict(row, unavailable="No common replay")
         return row | summarize_scores(reference_trace, sglang_trace, prefill)
 
-    # Historical Qwen reports have neither explicit image token queries
-    # nor SGLang replay. Limit these scores to the verified text prefix.
     if (
         "media" in EXAMPLES[row["example_name"]]
         or not row["prompt_ids_match"]
@@ -273,13 +312,25 @@ def compare_with_sglang(reference, result):
     ):
         return row
 
-    targets = reference["prompt_ids"][1:] + reference["generated_ids"][:shared_prefix_length]
-    count = len(targets)
-    if any(value is None for key in ("logprobs", "top5") for value in result[key][:count]):
+    # At the first disagreement the histories are still identical. Compare
+    # the distributions there, but never subtract scores of different tokens.
+    prompt_targets = reference["prompt_ids"][1:]
+    count = len(prompt_targets) + shared_prefix_length
+    both_predicted = shared_prefix_length < min(
+        len(reference["generated_ids"]), len(result["generated_ids"])
+    )
+    predictions = count + int(both_predicted)
+    if any(value is None for key in ("logprobs", "top5") for value in result[key][:predictions]):
         return dict(row, unavailable="SGLang did not return all requested scores")
     for trace in (reference, result):
-        validate_token_scores(targets, trace["logprobs"][:count], trace["top5"][:count])
-    return row | summarize_scores(reference, result, row["prompt_tokens"], count)
+        targets = prompt_targets + trace["generated_ids"]
+        validate_token_scores(
+            targets[:predictions], trace["logprobs"][:predictions], trace["top5"][:predictions]
+        )
+    row["distribution_positions"] = predictions
+    return row | summarize_scores(
+        reference, result, row["prompt_tokens"], count, distribution_positions=predictions
+    )
 
 
 def write_sglang_report(results, output_dir, mode):
@@ -292,6 +343,10 @@ def write_sglang_report(results, output_dir, mode):
             if library in run:
                 row = compare_with_sglang(run[library], run["sglang"])
                 rows.append(dict(reference=library, **row))
+                if "positions" in row and run[library]["request"]["model"] != INKLING_MODEL:
+                    print(
+                        f"  Exact scores: {row['scores_match']} · shared scores inside historical dense bounds: {inside_historical_bounds(row)}"
+                    )
                 print(
                     f"SGLang vs {library} · {row['example_name']} · same answer {row['same_answer']} · same IDs {row['same_ids']}"
                 )

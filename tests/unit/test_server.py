@@ -256,6 +256,8 @@ def test_chat_options_and_assistant_reasoning_reach_the_template(monkeypatch):
         {"prompt": "raw", "preserve_thinking": True},
         {"messages": USER_MESSAGES, "enable_thinking": False, "reasoning_effort": "low"},
         {"messages": USER_MESSAGES, "enable_thinking": "off"},
+        {"messages": USER_MESSAGES, "preserve_thinking": "yes"},
+        {"messages": USER_MESSAGES, "chat_template_kwargs": {"preserve_thinking": 1}},
         {"messages": USER_MESSAGES, "chat_template_kwargs": {"enable_thinking": "false"}},
         {"messages": USER_MESSAGES, "chat_template_kwargs": {"unknown": True}},
         {
@@ -280,7 +282,7 @@ def test_invalid_chat_options_and_media_never_reach_the_scheduler(monkeypatch, b
     """Reject unsupported options and malformed messages before submitting a request."""
     frontend = make_frontend(monkeypatch, (5, "length"))
     assert post(create_app(frontend), **body)[0] in (400, 422)
-    assert not frontend.requests.sent
+    assert not frontend.request_queue.sent
 
 
 def test_structured_text_uses_the_existing_template(monkeypatch):
@@ -291,7 +293,7 @@ def test_structured_text_uses_the_existing_template(monkeypatch):
     parts = [{"type": "text", "text": text} for text in ("describe ", "this")]
     assert post(create_app(frontend), messages=[{"role": "user", "content": parts}])[0] == 200
     assert template.call_args.args[0] == [{"role": "user", "content": "describe this"}]
-    assert frontend.requests.sent[0][1] == [42]
+    assert frontend.request_queue.sent[0][1] == [42]
 
 
 def test_http_forwards_the_prepared_prompt_for_stream_and_whole_reply(monkeypatch):
@@ -310,11 +312,11 @@ def test_http_forwards_the_prepared_prompt_for_stream_and_whole_reply(monkeypatc
         assert status == 200 and b"<5>" in body
         assert encode_media.call_args.args == (messages,)
         assert encode_media.call_args.kwargs["enable_thinking"] is False
-        assert frontend.requests.sent[-1][1] is encode_media.return_value
+        assert frontend.request_queue.sent[-1][1] is encode_media.return_value
     # A corrupt video must fail before SSE sends HTTP 200 and starts its first event.
     encode_media.side_effect = ValueError("invalid MP4")
     assert post(app, messages=messages, stream=True)[0] == 400
-    assert len(frontend.requests.sent) == 2
+    assert len(frontend.request_queue.sent) == 2
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -322,13 +324,13 @@ def test_processor_failures_reach_the_server_error_handler(monkeypatch, stream):
     """FastAPI sends 500 and reraises unexpected failures before any stream starts."""
     frontend = make_frontend(monkeypatch, (5, "length"))
     encode_media = frontend.encoder._encode_media = Mock()
-    encode_media.side_effect = RuntimeError("processor bug")
+    encode_media.side_effect = OverflowError("processor bug")
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
     messages = [{"role": "user", "content": [image]}]
     app = create_app(frontend)
-    with pytest.raises(RuntimeError, match="processor bug"):
+    with pytest.raises(OverflowError, match="processor bug"):
         post(app, messages=messages, stream=stream)
-    assert not frontend.requests.sent
+    assert not frontend.request_queue.sent
     assert post(app, prompt="hi")[0] == 200
 
 
@@ -343,7 +345,7 @@ def test_queue_reserves_shared_bytes_before_http_success(monkeypatch, stream):
     """One prompt fits. A second can enter as soon as the first releases its pixels."""
     frontend = make_frontend(monkeypatch, (5,))
     app = create_app(frontend)
-    scheduler = frontend.requests
+    scheduler = frontend.request_queue
     submitted = asyncio.Event()
     mount_stats = SimpleNamespace(f_frsize=4096, f_blocks=8, f_bavail=8)
     monkeypatch.setattr("nanosgl.server.os.statvfs", lambda path: mount_stats)
@@ -362,7 +364,7 @@ def test_queue_reserves_shared_bytes_before_http_success(monkeypatch, stream):
         first_request = asyncio.create_task(send_chat_request(app, prompt="image", stream=stream))
         await submitted.wait()
         request_id, prompt, _ = scheduler.sent.pop()
-        assert prompt.positions.is_shared() and prompt.inputs["pixel_values"].is_shared()
+        assert prompt.rotary_positions.is_shared() and prompt.inputs["pixel_values"].is_shared()
         mount_stats.f_bavail -= 4
         scheduler.script = [(6, "length")]
         status, body = await send_chat_request(app, prompt="image", stream=stream)
@@ -381,7 +383,7 @@ def test_queue_reserves_shared_bytes_before_http_success(monkeypatch, stream):
         assert (await first_request)[0] == 200
 
     asyncio.run(asyncio.wait_for(check_shared_memory_limit(), timeout=5))
-    assert not frontend.pending
+    assert not frontend.streams
 
 
 @pytest.mark.parametrize(
@@ -402,7 +404,7 @@ def test_http_never_passes_file_or_network_references_to_the_processor(monkeypat
     status, _ = post(create_app(frontend), messages=[{"role": "user", "content": [block]}])
     assert status == 422
     frontend.encoder._encode_media.assert_not_called()
-    assert not frontend.requests.sent
+    assert not frontend.request_queue.sent
 
 
 def test_stream_and_whole_reply_keep_generated_thinking_markers(monkeypatch):
@@ -488,10 +490,10 @@ def test_a_request_streams_until_its_finish_reason_then_releases_its_state(monke
         assert deltas == [("<5>", None), ("<6>", "length")]
 
     asyncio.run(check())
-    assert frontend.requests.sent == [
+    assert frontend.request_queue.sent == [
         (7, [1, 2], sampling_params)
     ]  # A finished request needs no abort.
-    assert frontend.pending == {}
+    assert frontend.streams == {}
 
 
 def test_a_client_that_leaves_aborts_its_request(monkeypatch):
@@ -509,8 +511,8 @@ def test_a_client_that_leaves_aborts_its_request(monkeypatch):
             await waiting
 
     asyncio.run(check())
-    assert frontend.pending == {} and frontend.requests.sent[-1] == (7, None, None)
-    frontend.replies.inbox.append([Output(7, 6)])
+    assert frontend.streams == {} and frontend.request_queue.sent[-1] == (7, None, None)
+    frontend.reply_pipe.inbox.append([Output(7, 6)])
     frontend.receive()  # A token that was already on its way is dropped.
 
 
@@ -520,7 +522,7 @@ def test_a_client_that_leaves_before_its_whole_reply_aborts_it_too(monkeypatch, 
     frontend = make_frontend(monkeypatch, *script)
     leaving = send_chat_request(create_app(frontend), connected=False, prompt="hi")
     asyncio.run(asyncio.wait_for(leaving, timeout=1))  # Unaborted, it would wait forever.
-    assert frontend.pending == {} and frontend.requests.sent[-1] == (0, None, None)
+    assert frontend.streams == {} and frontend.request_queue.sent[-1] == (0, None, None)
 
 
 def test_chat_completion_returns_the_whole_reply(monkeypatch):
@@ -531,7 +533,7 @@ def test_chat_completion_returns_the_whole_reply(monkeypatch):
     assert json.loads(body)["choices"] == [
         {"index": 0, "message": {"role": "assistant", "content": "<5><6>"}, "finish_reason": "stop"}
     ]
-    assert frontend.requests.sent == [(0, [0], SamplingParams(temperature=0, max_tokens=8))]
+    assert frontend.request_queue.sent == [(0, [0], SamplingParams(temperature=0, max_tokens=8))]
 
 
 def test_streaming_sends_one_event_per_token_and_then_done(monkeypatch):
@@ -543,7 +545,7 @@ def test_streaming_sends_one_event_per_token_and_then_done(monkeypatch):
     assert status == 200 and done == "data: [DONE]"
     assert [choice["delta"] for choice in choices] == [{"content": "<5>", "role": "assistant"}, {"content": "<6>"}]  # fmt: skip
     assert [choice["finish_reason"] for choice in choices] == [None, "length"]
-    assert frontend.pending == {}
+    assert frontend.streams == {}
 
 
 @pytest.mark.parametrize("error", [ValueError, TemplateError])
@@ -555,7 +557,7 @@ def test_a_request_that_cannot_be_tokenized_fails_alone(monkeypatch, error):
     assert post(app, model="another-model", prompt="hi")[0] == 404
     status, body = post(app, messages=USER_MESSAGES)
     assert status == 400 and b"invalid roles" in body
-    assert frontend.requests.sent == []  # Neither request reached the scheduler.
+    assert frontend.request_queue.sent == []  # Neither request reached the scheduler.
     assert post(app, prompt="hi")[0] == 200  # And the server keeps serving.
 
 
@@ -568,8 +570,8 @@ def test_a_burst_of_streams_reaches_the_scheduler_one_request_at_a_time(monkeypa
     events = []
     tokenizer = make_tokenizer(encode=lambda text: events.append("tokenize") or [7])
     frontend = make_frontend(monkeypatch, (5, "length"), tokenizer=tokenizer)
-    put = frontend.requests.put
-    frontend.requests.put = lambda message: events.append("put") or put(message)
+    put = frontend.request_queue.put
+    frontend.request_queue.put = lambda message: events.append("put") or put(message)
     app = create_app(frontend)
 
     async def burst():
@@ -590,7 +592,9 @@ def test_a_prompt_the_scheduler_rejects_is_the_clients_error(monkeypatch, stream
     # A stream has already sent its status line when the scheduler replies.
     assert status == (200 if stream else 400)
     assert b"over the context limit" in body and b"<" not in body
-    assert frontend.pending == {} and len(frontend.requests.sent) == 1  # Nothing is left to abort.
+    assert (
+        frontend.streams == {} and len(frontend.request_queue.sent) == 1
+    )  # Nothing is left to abort.
 
 
 def test_a_dead_scheduler_stops_the_server(monkeypatch):
@@ -606,7 +610,7 @@ def test_a_dead_scheduler_stops_the_server(monkeypatch):
 def test_a_running_server_reads_the_pipe_and_watches_its_schedulers(monkeypatch):
     """The app's lifespan hands pipe outputs to their requests and starts the worker watch."""
     frontend = make_frontend(monkeypatch)
-    frontend.replies, scheduler_end = multiprocessing.Pipe(duplex=False)
+    frontend.reply_pipe, scheduler_end = multiprocessing.Pipe(duplex=False)
     frontend.workers, exit_process = [Mock(is_alive=lambda: False)], Mock()
     monkeypatch.setattr("nanosgl.server.os._exit", exit_process)
     app = create_app(frontend)
@@ -614,7 +618,7 @@ def test_a_running_server_reads_the_pipe_and_watches_its_schedulers(monkeypatch)
     async def serve():
         """Enter the lifespan as uvicorn does, and wait for one output to come through the pipe."""
         async with app.router.lifespan_context(app):  # What uvicorn runs at startup.
-            frontend.pending[3] = output_queue = asyncio.Queue()
+            frontend.streams[3] = output_queue = asyncio.Queue()
             scheduler_end.send([Output(3, 5)])
             assert await asyncio.wait_for(output_queue.get(), timeout=2) == Output(3, 5)
 
@@ -644,7 +648,7 @@ def test_every_rank_receives_the_same_requests(monkeypatch, pipeline):
     """Only the ranks that run the vision encoder need image and video patches."""
     media = make_media_prompt()
     media.inputs["pixel_values_videos"] = torch.ones(2, 3)
-    media.delta = -3
+    media.rope_delta = -3
     sampling_params = SamplingParams()
     requests = [(0, [1, 2], sampling_params), (1, None, None), (2, media, sampling_params), None]
     inbox = queue.Queue()
@@ -675,8 +679,8 @@ def test_every_rank_receives_the_same_requests(monkeypatch, pipeline):
     assert other_rank_messages[:2] == requests[:2] and other_rank_messages[3:] == [None]
     request_id, prompt, received_params = other_rank_messages[2]
     assert request_id == 2 and received_params == sampling_params
-    assert prompt.input_ids == media.input_ids and prompt.delta == -3
-    assert torch.equal(prompt.positions, media.positions)
+    assert prompt.input_ids == media.input_ids and prompt.rope_delta == -3
+    assert torch.equal(prompt.rotary_positions, media.rotary_positions)
     assert prompt.inputs == ({} if pipeline else media.inputs)
 
 
@@ -792,10 +796,11 @@ def test_shell_keeps_the_conversation_and_forgets_a_turn_that_failed(monkeypatch
     assert "<5><6>" in capsys.readouterr().out and not steps
 
 
-@pytest.mark.parametrize("marker", [["<think>\n"], ["<think>", "\n"], ["<", "think", ">\n"]])
 @pytest.mark.parametrize("closed", [False, True])
-def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch, marker, closed):
+def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch, closed):
     """A complete thought can be hidden. A truncated reply must survive the next turn."""
+    from transformers import Qwen3_5Tokenizer
+
     user_inputs = iter(["hi", "next", "/exit"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(user_inputs))
     chat_history = []
@@ -803,18 +808,13 @@ def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch, mark
     def apply_chat_template(history, **kwargs):
         """Record a snapshot before the shell appends its next reply."""
         chat_history.append((list(history), kwargs))
-        return [0, *range(3, 3 + len(marker))]
+        return [0]
 
-    pieces = {
-        0: "assistant\n",
-        1: "note</thi" if closed else "no",
-        2: "nk>answer" if closed else "te",
-    }
-    pieces.update(enumerate(marker, start=3))
-    tokenizer = make_tokenizer(
-        apply_chat_template=apply_chat_template,
-        decode=lambda ids: "".join(pieces[token_id] for token_id in ids),
-    )
+    pieces = {1: "note</thi" if closed else "no", 2: "nk>answer" if closed else "te"}
+    tokenizer = Mock(spec=Qwen3_5Tokenizer)
+    tokenizer.apply_chat_template.side_effect = apply_chat_template
+    # Decoding the input (ID 0) would fail. Only generated text needs decoding.
+    tokenizer.decode.side_effect = lambda ids: "".join(pieces[token_id] for token_id in ids)
     monkeypatch.setattr("nanosgl.media.load_tokenizer", lambda path: tokenizer)
     steps = [[Output(0, 1)], [Output(0, 2, "length")], [Output(1, EOS, "stop")]]
     config = Config("model", shell=True, reasoning_effort="medium", preserve_thinking=False)
@@ -828,7 +828,7 @@ def test_shell_keeps_qwen_reasoning_separate_for_the_next_turn(monkeypatch, mark
         template_options["reasoning_effort"] == "medium"
         and template_options["preserve_thinking"] is False
     )
-    assert "enable_thinking" not in template_options
+    assert template_options["enable_thinking"] is True
 
 
 def test_shell_attachments_are_local_and_follow_the_conversation(monkeypatch, capsys):
@@ -971,3 +971,79 @@ def test_shell_mode_runs_a_single_request_row():
     ).cuda_graph_bs == [1]
     assert parse_args(["--model", "model", "--cuda-graph-max-bs", "0"]).cuda_graph_bs == []
     assert parse_args(["--model", "model"]).cuda_graph_bs is None  # The engine picks the sizes.
+
+
+@pytest.mark.skipif(not os.getenv("NANOSGL_QWEN_PATH"), reason="requires local Qwen3.8 tokenizer")
+@pytest.mark.parametrize("preserve", [True, False])
+def test_http_reasoning_round_trip(monkeypatch, preserve):
+    tokenizer = load_tokenizer(os.environ["NANOSGL_QWEN_PATH"])
+    tokens = tokenizer.encode("Greet them.</think>\n\nHello!", add_special_tokens=False)
+    frontend = make_frontend(
+        monkeypatch, *((token,) for token in tokens), (EOS, "stop"), tokenizer=tokenizer
+    )
+    app = create_app(frontend)
+    status, body = post(app, messages=USER_MESSAGES)
+    assert status == 200
+    reply = json.loads(body)["choices"][0]["message"]
+    messages = [*USER_MESSAGES, reply, {"role": "user", "name": "Lee", "content": "Again"}]
+    options = {"enable_thinking": True, "preserve_thinking": preserve}
+    assert post(app, messages=messages, chat_template_kwargs=options)[0] == 200
+    expected = tokenizer.apply_chat_template(
+        [
+            *USER_MESSAGES,
+            {"role": "assistant", "reasoning_content": "Greet them.", "content": "\n\nHello!"},
+            messages[-1],
+        ],
+        **options,
+        reasoning_effort="medium",
+        tokenize=True,
+        add_generation_prompt=True,
+        return_dict=False,
+    )
+    assert frontend.request_queue.sent[-1][1] == expected
+
+
+def test_media_too_large_for_empty_mount_is_not_retryable(monkeypatch):
+    frontend = make_frontend(monkeypatch)
+    frontend.encoder.encode = lambda *args, **kwargs: make_media_prompt()
+    monkeypatch.setattr(
+        "nanosgl.server.os.statvfs",
+        lambda _: SimpleNamespace(f_frsize=4096, f_blocks=3, f_bavail=3),
+    )
+    assert post(create_app(frontend), prompt="image")[0] == 413
+    assert not frontend.request_queue.sent
+
+
+def test_http_body_is_bounded_before_json_parsing(monkeypatch):
+    monkeypatch.setattr("nanosgl.server.MAX_BODY_BYTES", 50)
+    frontend = make_frontend(monkeypatch)
+    assert post(create_app(frontend), prompt="x" * 51)[0] == 413
+    assert not frontend.request_queue.sent
+
+
+def test_slow_media_does_not_block_text(monkeypatch):
+    from threading import Event
+
+    frontend = make_frontend(monkeypatch)
+    started, release = Event(), Event()
+
+    def prepare(prompt, **options):
+        if isinstance(prompt, list):
+            started.set()
+            release.wait(timeout=5)
+        return [42]
+
+    frontend.encoder.encode = prepare
+
+    async def check():
+        video = [{"role": "user", "content": [{"type": "video_url"}]}]
+        task = asyncio.create_task(frontend.prepare(video))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert await asyncio.wait_for(frontend.prepare("hi"), timeout=2) == [42]
+            assert not task.done()
+        finally:
+            release.set()
+            await task
+
+    asyncio.run(check())

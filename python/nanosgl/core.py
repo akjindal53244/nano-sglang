@@ -72,17 +72,18 @@ class Request:
     uid: int
     input_ids: list[int] = field(repr=False)
     sampling_params: SamplingParams
-    table_row: int = -1  # Row in page_table and next_tokens, assigned at admission.
+    table_row: int = -1  # Shared by page_table, next_tokens and GDN state from admission.
     cached_prefix: RadixTreeNode | None = field(default=None, repr=False)
     cached_len: int = 0
+    left_padding: int = 0  # Leading, masked KV positions in a rectangular offline batch.
     prompt_len: int = field(init=False)
     scheduled_len: int = field(init=False)
     max_total_len: int = field(init=False)  # Prompt plus the whole output budget.
     is_finished: bool = field(default=False, init=False)
     media: MediaPrompt | None = field(default=None, repr=False)
     # Modality ID -> [merged visual tokens, hidden size], reused across chunks.
-    # Decode only needs the offset from a KV position to the next text coordinate.
     visual_features: dict[int, torch.Tensor] = field(default_factory=dict, repr=False)
+    # Offset from a KV position to its rotary text coordinate after media.
     rope_delta: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
@@ -90,7 +91,7 @@ class Request:
         self.prompt_len = self.scheduled_len = len(self.input_ids)
         self.max_total_len = self.prompt_len + self.sampling_params.max_tokens
         if self.media is not None:
-            self.rope_delta = self.media.delta
+            self.rope_delta = self.media.rope_delta
 
     @property
     def is_intermediate_prefill(self) -> bool:
@@ -157,39 +158,27 @@ class Batch:
     last_token_indices: torch.Tensor = field(init=False)  # [B] prefill rows for the LM head.
     kv_write_slots: torch.Tensor = field(init=False)  # [T] physical KV slots.
     padded_requests: list[Request] = field(init=False)
-    request_rows: torch.Tensor = field(init=False)  # [B] indices into page_table and next_tokens.
+    # [B] page_table, next_tokens and GDN rows, including graph padding.
+    table_rows: torch.Tensor = field(init=False)
     sampling_args: BatchSamplingArgs = field(init=False)
     # One flag per real request. Snapshot it now because overlap can advance
     # a chunked request to its next chunk before this batch completes.
     emits_token: list[bool] = field(init=False)
+    # Uniform requests form one [B, L, ...] tensor in SDPA and Gated DeltaNet.
+    uniform: bool = field(init=False, default=False)
+    # Only continuous reference batches split projections and norms by request.
+    request_splits: list[int] | None = field(init=False, default=None)
+    # Consecutive decode rows can update their large recurrent matrices in place.
+    state_slice: slice | None = field(init=False, default=None)
+    # Present only when an offline batch contains leading padding.
+    attention_mask: torch.Tensor | None = field(init=False, default=None)  # [B, 1, L, S]
     # Filled by the selected attention backend.
     attn_metadata: AttentionMetadata = field(init=False)
     state_pool: RecurrentStatePool | None = field(init=False, default=None, repr=False)
-    # GDN prefill needs each slot, its packed rows and whether it resumes a prefix.
-    # Decode already has one request_rows entry per token.
-    prefill_chunks: list[tuple[int, slice, bool]] = field(init=False)
-    split_prompt_len: int = field(init=False, default=0)
 
     # The engine fills both after sampling. Read the CPU copy only once its event completes.
     next_tokens_cpu: torch.Tensor = field(init=False)  # One ID per real request.
     copy_done_event: torch.cuda.Event = field(init=False)
-
-    def bind_recurrent_state(self, pool: RecurrentStatePool) -> None:
-        """Save prefill boundaries before overlap can advance or retire the requests."""
-        self.state_pool = pool
-        if self.is_decode:
-            return
-        self.prefill_chunks = []
-        start = 0
-        for request in self.requests:
-            end = start + request.num_new_tokens
-            self.prefill_chunks.append(
-                (request.table_row, slice(start, end), request.cached_len > 0)
-            )
-            start = end
-        # A split BF16 prompt runs alone. Preserve its original projection height.
-        if self.size == 1 and start < self.requests[0].prompt_len:
-            self.split_prompt_len = self.requests[0].prompt_len
 
     @property
     def is_prefill(self) -> bool:

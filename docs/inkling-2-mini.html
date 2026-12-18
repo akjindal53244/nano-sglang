@@ -363,10 +363,10 @@ write  = tanh(message_proj(u))</code>
   <article>
     <h2>From the last row to the next token</h2>
     <p>After layer 23, the decoder mixes block results and normalizes the hidden states. The language head reads the last row and produces <strong>200,058</strong> logits. The input embedding table includes another 966 padding rows.</p>
-    <p>The model smoothly limits each logit <code>z</code> with <code>30 × tanh(z / 30)</code> in FP32. At temperature zero, <code>sample_token</code> picks the highest logit. For sampling, it applies the temperature and any top-k and top-p filters, then draws from the resulting probabilities.</p>
+    <p>The model smoothly limits each logit <code>z</code> with <code>30 × tanh(z / 30)</code> in FP32. At temperature zero, <code>sample_with_torch</code> picks the highest logit. For sampling, it applies the temperature and any top-k and top-p filters, then draws from the resulting probabilities.</p>
     <p>The first call processes all 578 positions and the photo. Each later call takes just the previous sampled ID in a <code>[1, 1]</code> tensor, with the same 48 caches. Generation stops at token <code>200006</code> or the output limit. By default nanosgl leaves that stop token out of the returned text.</p>
     <div class="source"><a href="../python/nanosgl/inkling.py">Inkling.generate</a>
-      <a href="../python/nanosgl/inkling.py">sample_token</a><a href="../tests/replay/runner.py">Parity replay</a></div>
+      <a href="../python/nanosgl/engine.py">sample_with_torch</a><a href="../tests/replay/runner.py">Parity replay</a></div>
   </article>
   <div>
     <h3>Run the mallard prompt</h3>

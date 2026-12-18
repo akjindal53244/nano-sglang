@@ -158,26 +158,27 @@ def test_inkling_trace_covers_each_vocabulary_row_once(tiny_inkling, tmp_path, s
 
     from tests.replay.inputs import INKLING_MODEL, prepare_generation_request
     from tests.replay.runner import generate_with_nanosgl, generate_with_transformers
-    from tests.replay.scores import compare_full_vocabulary
+    from tests.replay.scores import compare_full_distributions
 
     reference, inkling = tiny_inkling
-    request = prepare_generation_request("france", 5, seed, INKLING_MODEL)
+    request = prepare_generation_request("france", 5, seed, model=INKLING_MODEL)
     prompt = BatchEncoding({"input_ids": torch.tensor([[1, 2, 3, 4]])})
     processor = Mock()
     processor.apply_chat_template.return_value = prompt
     processor.tokenizer.decode.return_value = ""
     monkeypatch.setattr(inkling, "tokenizer", processor.tokenizer)
     with (tmp_path / "transformers.f32").open("wb") as raw:
-        expected = generate_with_transformers(reference, processor, request, raw)
-    actual = generate_with_nanosgl(
-        SimpleNamespace(inkling=inkling), prompt, request, tmp_path / "nanosgl.json"
-    )
+        (expected,) = generate_with_transformers(reference, processor, [request], [raw])
+    with (tmp_path / "nanosgl.f32").open("wb") as raw:
+        (actual,) = generate_with_nanosgl(
+            SimpleNamespace(inkling=inkling), [request], [prompt], [raw]
+        )
     positions = len(expected["generated_ids"]) + (3 if seed is None else 0)
     assert len(expected["logprobs"]) == positions
     for name in ("prompt_ids", "generated_ids", "logprobs", "top5", "stop_reason"):
         assert actual[name] == expected[name]
-    comparison = compare_full_vocabulary(
-        tmp_path / "transformers.f32", tmp_path / "nanosgl.f32", positions, 67
+    comparison = compare_full_distributions(
+        tmp_path / "transformers.f32", tmp_path / "nanosgl.f32", positions, raw=True
     )
     assert comparison["exact_logits"] == positions * 67
     assert comparison["full_kl"] == [0] * positions

@@ -1,12 +1,23 @@
-"""Collect raw token scores with the same request and independent generation in each library."""
+"""Collect token scores with the same request and independent generation in each library."""
 
 import json
 import os
-from contextlib import nullcontext
+import platform
+import subprocess
+from contextlib import ExitStack, nullcontext
+from functools import cache
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from unittest.mock import patch
 
 from .inputs import INKLING_MODEL, render_messages
-from .scores import SCORING_BATCH_SIZE, record_token_scores, score_prompt_tokens
+from .scores import (
+    SCORE_TILE_ROWS,
+    compare_full_distributions,
+    reasoning_token_count,
+    record_token_scores,
+    score_prompt_tokens,
+)
 
 
 def decode_final_answer(tokenizer, token_ids, model=None):
@@ -27,103 +38,144 @@ def decode_final_answer(tokenizer, token_ids, model=None):
     ).strip()
 
 
-def generate_with_transformers(model, processor, request, raw_logits=None):
-    """Use generate's public outputs. The first hidden state tuple covers the whole prompt."""
+def new_trace(request, prompt_ids):
+    return {
+        "request": request,
+        "prompt_ids": prompt_ids,
+        "generated_ids": [],
+        "logprobs": [],
+        "top5": [],
+    }
+
+
+def finish_trace(trace, tokenizer, eos_ids):
+    tokens = trace["generated_ids"]
+    trace["answer"] = decode_final_answer(tokenizer, tokens, trace["request"]["model"])
+    trace["stop_reason"] = "eos" if tokens[-1] in eos_ids else "length"
+    trace["reasoning_tokens"] = reasoning_token_count(trace)
+
+
+def generate_with_transformers(model, processor, requests, score_files):
+    """One native generate call, then score each unpadded prompt and reply through EOS."""
     import torch
 
-    seed = request["seed"]
+    request = requests[0]  # Every row in a batch has the same generation options.
+    batched = len(requests) > 1
+    messages = [render_messages(item) for item in requests]
+    inkling = request["model"] == INKLING_MODEL
+    chat_options = dict(request["thinking_config"])
+    if batched:
+        chat_options["processor_kwargs"] = {"padding": True, "padding_side": "left"}
     inputs = processor.apply_chat_template(
-        render_messages(request),
-        **request["thinking_config"],
+        messages if batched else messages[0],
+        **chat_options,
         tokenize=True,
         add_generation_prompt=True,
         return_dict=True,
         return_tensors="pt",
-    )
-    inputs = inputs.to(model.device)
-    prompt_ids = inputs.input_ids[0]
-    generation_options = {"do_sample": False}
+    ).to(model.device)
+    seed = request["seed"]
+    options = {"do_sample": False}
     if seed is not None:
         torch.manual_seed(seed)
-        # Transformers does not implement presence_penalty. Zero is a no-op.
-        generation_options = dict(request["sampling"], do_sample=True)
-        del generation_options["presence_penalty"]
-    inkling = request["model"] == INKLING_MODEL
-    prompt_states = []
+        options = dict(request["sampling"], do_sample=True)
+        del options["presence_penalty"]  # Zero, unsupported by Transformers.
 
-    def observe_prefill(_module, _inputs, output):
-        # Read only the final decoder states. Asking generate to retain all
-        # 48 visits on a 10K prompt can exhaust a 96 GB GPU.
-        if not prompt_states:
-            prompt_states.append(output.last_hidden_state[0])
+    # Keeping all 64 hidden layers for a large batch can exhaust device memory.
+    # Observe just the final norm's first output [batch, prompt length, hidden].
+    prompt_hidden = []
+    remaining = inputs.input_ids.size(1)
 
-    with (
-        model.model.language_model.register_forward_hook(observe_prefill)
-        if inkling and seed is None
-        else nullcontext()
-    ):
+    def capture_prompt(_module, _inputs, output):
+        nonlocal remaining
+        if remaining:
+            prompt_hidden.append(output)
+            remaining -= output.size(1)
+
+    decoder = model.model.language_model
+    hook = decoder.norm.register_forward_hook(capture_prompt) if seed is None else nullcontext()
+    with hook:
         generation = model.generate(
             **inputs,
-            **generation_options,
+            **options,
             max_new_tokens=request["max_new_tokens"],
             return_dict_in_generate=True,
             output_logits=True,
-            output_hidden_states=seed is None and not inkling,
         )
-    generated_tokens = generation.sequences[0, len(prompt_ids) :]
-    hidden = None
-    if seed is None:
-        hidden = prompt_states[0] if inkling else generation.hidden_states[0][-1][0]
-    scores = score_generation(
-        model.lm_head,
-        prompt_ids,
-        hidden,
-        generated_tokens,
-        generation.logits,
-        raw_logits,
-        model.logit_softcap if inkling else None,
-    )
-    generated_ids = generated_tokens.tolist()
-    eos = model.generation_config.eos_token_id
-    stopped_at_eos = generated_ids[-1] in (eos if isinstance(eos, list) else [eos])
+
+    tokenizer = processor.tokenizer
+    eos_ids = model.generation_config.eos_token_id
+    if isinstance(eos_ids, int):
+        eos_ids = (eos_ids,)
+    traces = []
+    for index, (item, scores) in enumerate(zip(requests, score_files, strict=True)):
+        # Left padding ends at the first real prompt token. Right padding starts
+        # after this row's EOS, even if other rows continue generating.
+        ids = inputs.input_ids[index]
+        if batched:
+            ids = ids[inputs.attention_mask[index].bool()]
+        trace = new_trace(item, ids.tolist())
+        reply = generation.sequences[index, inputs.input_ids.size(1) :]
+        for token in reply.tolist():
+            trace["generated_ids"].append(token)
+            if token in eos_ids:
+                break
+        targets = trace["logprobs"], trace["top5"], scores
+        if seed is None:
+            hidden = torch.cat(prompt_hidden, dim=1)[index, -len(ids) : -1]
+            if inkling:
+                # Inkling's final norm returns FP32. The decoder casts it
+                # back to the embedding dtype before its vocabulary projection.
+                hidden = hidden.to(model.lm_head.weight.dtype)
+            score_prompt_tokens(
+                model.lm_head,
+                hidden,
+                ids[1:],
+                *targets,
+                softcap=model.logit_softcap if inkling else None,
+            )
+        count = len(trace["generated_ids"])
+        for start in range(0, count, SCORE_TILE_ROWS):
+            end = min(start + SCORE_TILE_ROWS, count)
+            # Select the same request from each [batch, vocabulary] step.
+            logits = torch.stack([step[index] for step in generation.logits[start:end]])
+            record_token_scores(logits, reply[start:end], *targets, raw=inkling)
+        finish_trace(trace, tokenizer, eos_ids)
+        traces.append(trace)
+    return traces
+
+
+@cache
+def execution_environment():
+    """Record the actual runtime without changing any library's inference options."""
+    import torch
+
+    packages = {}
+    for name in ("torch", "transformers", "fla-core", "flashinfer-python", "sglang"):
+        try:
+            packages[name] = version(name)
+        except PackageNotFoundError:
+            continue
+    try:
+        commit = subprocess.check_output(
+            ["git", "describe", "--always", "--abbrev=40", "--dirty"],
+            cwd=Path(__file__).parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        commit = None
     return {
-        "prompt_ids": prompt_ids.tolist(),
-        "generated_ids": generated_ids,
-        "answer": decode_final_answer(processor.tokenizer, generated_ids, request["model"]),
-        "stop_reason": "eos" if stopped_at_eos else "length",
-        **scores,
+        "python": platform.python_version(),
+        "packages": packages,
+        "commit": commit,
+        "cuda": torch.version.cuda,
+        "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else None,
     }
 
 
-def score_generation(
-    lm_head, prompt_ids, hidden, generated_tokens, logits_by_step, raw_logits, softcap
-):
-    """Project the prompt in tiles, followed by each original next-token prediction."""
-    import torch
-
-    target_logprobs, top_five = [], []
-
-    def record(logits, targets):
-        record_token_scores(logits, targets, target_logprobs, top_five)
-        if raw_logits is not None:
-            logits.float().cpu().numpy().tofile(raw_logits)
-
-    if hidden is not None:
-        # Hidden row i predicts input i+1. The last prompt row already
-        # appears as the first generation step, so never count it twice.
-        for start in range(0, len(prompt_ids) - 1, SCORING_BATCH_SIZE):
-            stop = min(start + SCORING_BATCH_SIZE, len(prompt_ids) - 1)
-            logits = lm_head(hidden[start:stop])
-            if softcap is not None:
-                logits = softcap(logits.float())
-            record(logits, prompt_ids[start + 1 : stop + 1])
-    for start in range(0, len(generated_tokens), SCORING_BATCH_SIZE):
-        steps = slice(start, start + SCORING_BATCH_SIZE)
-        record(torch.cat(logits_by_step[steps]), generated_tokens[steps])
-    return {"logprobs": target_logprobs, "top5": top_five}
-
-
 def save_generation_result(output_path, result):
+    result.setdefault("environment", execution_environment())
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(result, allow_nan=False, separators=(",", ":")) + "\n")
     print(
@@ -133,135 +185,163 @@ def save_generation_result(output_path, result):
     print(f"Saved {output_path}", flush=True)
 
 
-def run_transformers(pending_runs):
+def run_transformers(batches, score_dir=None):
     import torch
     import transformers
     from transformers import AutoModelForMultimodalLM, AutoProcessor
 
-    first = pending_runs[0][0]
-    inkling = first["model"] == INKLING_MODEL
-    checkpoint = os.getenv("NANOSGL_INKLING_PATH") if inkling else None
-    source = checkpoint or first["model"]
-    processor = AutoProcessor.from_pretrained(source, revision=first["revision"])
-    model = AutoModelForMultimodalLM.from_pretrained(
-        source, revision=first["revision"], device_map="auto"
-    )
-    if model.lm_head.weight.dtype != torch.bfloat16:
-        raise ValueError("Expected BF16 output projection")
+    request, _ = batches[0][0]
+    inkling = request["model"] == INKLING_MODEL
+    local = os.getenv("NANOSGL_INKLING_PATH") if inkling else None
+    name, revision = local or request["model"], request["revision"]
+    processor = AutoProcessor.from_pretrained(name, revision=revision)
+    model = AutoModelForMultimodalLM.from_pretrained(name, revision=revision, device_map="auto")
+    if (model.lm_head.weight.dtype if inkling else model.dtype) != torch.bfloat16:
+        raise ValueError("Expected BF16 weights")
     with torch.inference_mode():
-        for request, output_path in pending_runs:
-            print(f"Running {output_path.stem} · {request['example_name']}", flush=True)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            if inkling:
-                # The JSON marks a complete trace. A failed rerun must never
-                # pair a previous result with a partially overwritten binary.
-                output_path.unlink(missing_ok=True)
-            with output_path.with_suffix(".f32").open("wb") if inkling else nullcontext() as raw:
-                result = generate_with_transformers(model, processor, request, raw)
-            save_generation_result(
-                output_path, dict(result, request=request, version=transformers.__version__)
+        for batch in batches:
+            requests, paths = zip(*batch, strict=True)
+            print(
+                f"Running Transformers · {paths[0].parent.name} · {len(batch)} requests", flush=True
             )
+            with ExitStack() as files:
+                scores = []
+                for path in paths:
+                    if inkling:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.unlink(missing_ok=True)
+                        scores.append(files.enter_context(path.with_suffix(".f32").open("wb")))
+                    elif score_dir:
+                        scores.append(
+                            files.enter_context(
+                                (score_dir / f"{path.parent.name}-{path.stem}").open("wb")
+                            )
+                        )
+                    else:
+                        scores.append(None)
+                traces = generate_with_transformers(model, processor, requests, scores)
+            for path, trace in zip(paths, traces, strict=True):
+                # Replacing a trace invalidates any previous full-distribution scores.
+                trace["score_run"] = score_dir.name if score_dir else "targets"
+                trace["version"] = transformers.__version__
+                save_generation_result(path, trace)
 
 
-def generate_with_nanosgl(llm, prompt, request, output_path=None, *, replay_ids=None):
-    """Observe normal sampling, or replay the Transformers reply in a separate pass."""
+def generate_with_nanosgl(llm, requests, prompts, score_files, *, replay_ids=None):
+    """Observe the same scheduler and sampler for single requests, batches and forced replay."""
     import torch
     from nanosgl import engine
+    from nanosgl import model as decoder
     from nanosgl.core import SamplingParams
     from nanosgl.media import MediaPrompt
 
+    traces = []
+
+    def record_prompts():
+        for item, prompt in zip(requests, prompts, strict=True):
+            ids = prompt.input_ids if isinstance(prompt, MediaPrompt) else prompt
+            traces.append(new_trace(item, ids))
+            yield prompt
+
+    request = requests[0]
     if replay_ids is not None:
         print(f"Scoring {len(replay_ids)} Transformers tokens separately", flush=True)
-        sampling_params = SamplingParams(max_tokens=len(replay_ids), ignore_eos=True)
+        params = SamplingParams(max_tokens=len(replay_ids), ignore_eos=True)
     else:
         if request["seed"] is not None:
             torch.manual_seed(request["seed"])
         sampling = request["sampling"]
-        sampling_params = SamplingParams(
+        params = SamplingParams(
             max_tokens=request["max_new_tokens"],
             **{key: sampling[key] for key in ("temperature", "top_k", "top_p") if key in sampling},
         )
 
     if request["model"] == INKLING_MODEL:
-        if replay_ids is None:
-            output_path.unlink(missing_ok=True)
-        suffix = ".f32" if replay_ids is None else ".replay.f32"
-        with output_path.with_suffix(suffix).open("wb") as raw:
-            return generate_with_inkling(
-                llm.inkling, prompt, request, sampling_params, raw, replay_ids
-            )
-    model = llm.scheduler.engine.model
-    sample = engine.sample
-    prompt_ids = prompt.input_ids if isinstance(prompt, MediaPrompt) else prompt
-    include_prompt = request["seed"] is None and replay_ids is None
-    target_logprobs, top_five, generated_ids = [], [], []
-    emits_token = False
+        (prompt,) = prompts
+        (scores,) = score_files
+        return [generate_with_inkling(llm.inkling, prompt, request, params, scores, replay_ids)]
 
-    def record_prefill(_module, inputs, hidden):
-        nonlocal emits_token
-        batch = inputs[0]
-        emits_token = batch.emits_token[0]
-        if not include_prompt or hidden is None or not batch.is_prefill:
-            return
-        # Hidden row i predicts token i+1, even across a prefill chunk boundary.
-        # On the last chunk the final hidden row predicts the first reply token.
-        chunk = batch.requests[0]
-        targets = prompt_ids[chunk.cached_len + 1 : chunk.scheduled_len + 1]
-        if targets:
-            labels = torch.tensor(targets, device=hidden.device)
-            score_prompt_tokens(
-                model.lm_head, hidden[: len(targets)], labels, target_logprobs, top_five
-            )
+    runtime = llm.scheduler.engine
+    model, forward_batch = runtime.model, runtime.forward_batch
+    normalize, sample = decoder.add_and_normalize, engine.sample
+    batch = None
 
-    def record_next_token(logits, sampling_args):
-        # Graph decode skips the model hook but still calls the sampler.
-        # Only intermediate prefill chunks have emits_token=False.
-        if not emits_token:
-            return sample(logits, sampling_args)
-        if replay_ids is None:
-            token = sample(logits, sampling_args)
+    def observe_batch(scheduled):
+        # CUDA graph replay skips model.forward but always goes through the engine.
+        nonlocal batch
+        batch = scheduled
+        return forward_batch(batch)
+
+    def observe_norm(norm, *args):
+        hidden, residual = normalize(norm, *args)
+        if norm is model.norm and batch.is_prefill and request["seed"] is None:
+            # Packed [sum(chunk lengths), hidden]. Hidden row i predicts token
+            # i+1, including across chunks. Skip each request's left padding.
+            start = 0
+            for chunk in batch.requests:
+                trace = traces[chunk.uid]
+                first = max(chunk.cached_len, chunk.left_padding)
+                begin = start + first - chunk.cached_len
+                labels = chunk.input_ids[first + 1 : chunk.scheduled_len + 1]
+                if labels:
+                    score_prompt_tokens(
+                        model.lm_head,
+                        hidden[begin : begin + len(labels)],
+                        torch.tensor(labels, device=hidden.device),
+                        trace["logprobs"],
+                        trace["top5"],
+                        score_files[chunk.uid],
+                    )
+                start += chunk.num_new_tokens
+        return hidden, residual
+
+    def observe_sample(logits, sampling_args):
+        if replay_ids is not None and batch.emits_token[0]:
+            # Only individual requests replay a divergent Transformers continuation.
+            tokens = torch.tensor(
+                [replay_ids[len(traces[0]["generated_ids"])]], device=logits.device
+            )
         else:
-            token = torch.tensor([replay_ids[len(generated_ids)]], device=logits.device)
-        record_token_scores(logits, token, target_logprobs, top_five)
-        generated_ids.append(token.item())
-        return token
+            tokens = sample(logits, sampling_args)
+        for index, (chunk, emits) in enumerate(zip(batch.requests, batch.emits_token, strict=True)):
+            trace = traces[chunk.uid]
+            reply = trace["generated_ids"]
+            if (
+                not emits
+                or len(reply) == params.max_tokens
+                or (reply and not params.ignore_eos and reply[-1] in llm.scheduler.eos_token_ids)
+            ):
+                continue  # Overlap or a longer neighbor can keep a finished row in flight.
+            reply.append(tokens[index].item())
+            record_token_scores(
+                logits[index : index + 1],
+                tokens[index : index + 1],
+                trace["logprobs"],
+                trace["top5"],
+                score_files[chunk.uid],
+            )
+        return tokens
 
-    # The decoder produces [T, hidden]. The sampler sees [1, vocab] for this request.
     with (
-        model.model.register_forward_hook(record_prefill),
-        patch.object(engine, "sample", record_next_token),
+        patch.object(runtime, "forward_batch", observe_batch),
+        patch.object(decoder, "add_and_normalize", observe_norm),
+        patch.object(engine, "sample", observe_sample),
     ):
-        (reply,) = llm.generate([prompt], sampling_params)
-
-    # The scheduler omits a stopping EOS from the reply and can start one extra
-    # decode before EOS arrives. Keep the EOS prediction and drop any extra step.
-    delivered_ids = reply["token_ids"]
-    stopped_at_eos = len(delivered_ids) < sampling_params.max_tokens
-    output_count = len(delivered_ids) + stopped_at_eos
-    prompt_count = len(prompt_ids) - 1 if include_prompt else 0
-    expected_scores = prompt_count + len(generated_ids)
-    if len(generated_ids) < output_count or len(target_logprobs) != expected_scores:
-        raise ValueError("Incomplete scoring: check the context limit and KV pool")
-    if generated_ids[: len(delivered_ids)] != delivered_ids:
-        raise ValueError("Scored tokens differ from the delivered reply")
-    if replay_ids is not None and generated_ids[:output_count] != replay_ids:
-        raise ValueError("The engine did not consume the complete forced continuation")
-
-    score_count = prompt_count + output_count
-    generated_ids = generated_ids[:output_count]
-    if replay_ids is None:
-        result = {
-            "request": request,
-            "prompt_ids": prompt_ids,
-            "generated_ids": generated_ids,
-            "answer": decode_final_answer(llm.tokenizer, generated_ids),
-            "stop_reason": "eos" if stopped_at_eos else "length",
-        }
-    else:
-        result = {"generated_ids": generated_ids}
-    result["logprobs"] = target_logprobs[:score_count]
-    result["top5"] = top_five[:score_count]
-    return result
+        replies = llm.generate(record_prompts(), params)
+    for trace, reply in zip(traces, replies, strict=True):
+        ids = trace["generated_ids"]
+        prompt_count = len(trace["prompt_ids"]) - 1 if request["seed"] is None else 0
+        if not ids or len(trace["logprobs"]) != prompt_count + len(ids):
+            raise ValueError("Incomplete scoring: check the context limit and KV pool")
+        if replay_ids is not None:
+            if ids != replay_ids or reply["token_ids"] != replay_ids:
+                raise ValueError("The engine did not consume the complete forced continuation")
+            return [{key: trace[key] for key in ("generated_ids", "logprobs", "top5")}]
+        finish_trace(trace, llm.tokenizer, llm.scheduler.eos_token_ids)
+        trace["batch_layout"] = "uniform" if batch.uniform else "continuous"
+        if reply["token_ids"] != (ids[:-1] if trace["stop_reason"] == "eos" else ids):
+            raise ValueError("Scored tokens differ from the delivered reply")
+    return traces
 
 
 def generate_with_inkling(model, prompt, request, params, raw_logits, replay_ids):
@@ -270,7 +350,7 @@ def generate_with_inkling(model, prompt, request, params, raw_logits, replay_ids
     from nanosgl import inkling
 
     logits_by_step, prompt_states, generated = [], [], []
-    sample_token = inkling.sample_token
+    sample_token = inkling.sample_with_torch
 
     def observe_prefill(_module, _inputs, hidden):
         if not prompt_states:
@@ -289,54 +369,69 @@ def generate_with_inkling(model, prompt, request, params, raw_logits, replay_ids
         model.model.language_model.norm.register_forward_hook(observe_prefill)
         if request["seed"] is None
         else nullcontext(),
-        patch.object(inkling, "sample_token", observe_prediction),
+        patch.object(inkling, "sample_with_torch", observe_prediction),
     ):
         delivered = model.generate(prompt, params)
 
     tokens = torch.cat(generated)
     prompt_ids = prompt["input_ids"][0].to(tokens.device)
     hidden = prompt_states[0] if prompt_states else None
-    scores = score_generation(
-        model.lm_head, prompt_ids, hidden, tokens, logits_by_step, raw_logits, model.logit_softcap
-    )
-    generated_ids = tokens.tolist()
-    if replay_ids is not None:
-        if delivered != replay_ids:
-            raise ValueError("Incomplete Inkling replay")
-        return dict(scores, generated_ids=generated_ids)
-    stopped = generated_ids[-1] == model.config.eos_token_id
-    if delivered != (generated_ids[:-1] if stopped else generated_ids):
-        raise ValueError("Scored tokens differ from the delivered reply")
-    return dict(
-        scores,
-        request=request,
-        prompt_ids=prompt_ids.tolist(),
-        generated_ids=generated_ids,
-        answer=decode_final_answer(model.tokenizer, generated_ids, request["model"]),
-        stop_reason="eos" if stopped else "length",
-    )
+    trace = new_trace(request, prompt_ids.tolist())
+    trace["generated_ids"] = tokens.tolist()
+    if replay_ids is not None and delivered != replay_ids:
+        raise ValueError("Incomplete Inkling replay")
+    if hidden is not None:
+        score_prompt_tokens(
+            model.lm_head,
+            hidden[:-1],
+            prompt_ids[1:],
+            trace["logprobs"],
+            trace["top5"],
+            raw_logits,
+            softcap=model.logit_softcap,
+        )
+    for start in range(0, len(tokens), SCORE_TILE_ROWS):
+        tile = slice(start, start + SCORE_TILE_ROWS)
+        record_token_scores(
+            torch.cat(logits_by_step[tile]),
+            tokens[tile],
+            trace["logprobs"],
+            trace["top5"],
+            raw_logits,
+            raw=True,
+        )
+    finish_trace(trace, model.tokenizer, (model.config.eos_token_id,))
+    if replay_ids is None:
+        reply = trace["generated_ids"]
+        if delivered != (reply[:-1] if trace["stop_reason"] == "eos" else reply):
+            raise ValueError("Scored tokens differ from the delivered reply")
+    return trace
 
 
-def run_nanosgl(pending_runs):
+def run_nanosgl(pending_runs, *, reference, score_dir=None):
     import torch
     from huggingface_hub import snapshot_download
     from nanosgl.llm import LLM
     from nanosgl.media import MediaPrompt
 
-    first = pending_runs[0][0]
-    inkling = first["model"] == INKLING_MODEL
-    checkpoint = os.getenv("NANOSGL_INKLING_PATH") if inkling else None
-    checkpoint = checkpoint or snapshot_download(
-        first["model"],
-        revision=first["revision"],
+    request = pending_runs[0][0]
+    inkling = request["model"] == INKLING_MODEL
+    local = os.getenv("NANOSGL_INKLING_PATH") if inkling else None
+    checkpoint = local or snapshot_download(
+        request["model"],
+        revision=request["revision"],
         allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.txt", "tiktoken/*"],
         ignore_patterns="mtp.safetensors",
     )
-    with torch.inference_mode(), LLM(checkpoint) as llm:
+    options = {}
+    if not reference and not inkling:
+        options["attention_backend"] = "sdpa,fi"
+    with torch.inference_mode(), LLM(checkpoint, **options) as llm:
         encoder = llm.inkling if inkling else llm.encoder
+        if not inkling and llm.scheduler.config.reference != reference:
+            raise ValueError("The resolved nanosgl mode differs from the requested comparison")
         for request, output_path, saved_reply, reference_token_ids in pending_runs:
             print(f"Running {output_path.stem} · {request['example_name']}", flush=True)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
             prompt = encoder.encode(render_messages(request), **request["thinking_config"])
             if saved_reply is not None:
                 prompt_ids = prompt.input_ids if isinstance(prompt, MediaPrompt) else prompt
@@ -344,9 +439,38 @@ def run_nanosgl(pending_runs):
                     prompt_ids = prompt["input_ids"][0].tolist()
                 if prompt_ids != saved_reply["prompt_ids"]:
                     raise ValueError(f"Prompt changed since {output_path}. Rerun without --reuse.")
-            result = saved_reply or generate_with_nanosgl(llm, prompt, request, output_path)
+            candidate_path = score_dir / "nanosgl" if score_dir else None
+            if inkling:
+                candidate_path = output_path.with_suffix(".f32")
+            if saved_reply is None:
+                if inkling:
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    output_path.unlink(missing_ok=True)
+                with candidate_path.open("wb") if candidate_path else nullcontext() as scores:
+                    (result,) = generate_with_nanosgl(llm, [request], [prompt], [scores])
+                result["execution_mode"] = "reference" if reference else "serving"
+            else:
+                result = saved_reply
+                # Extending a historical trace must not re-date its original free generation.
+                result.setdefault("environment", None)
+            trace = result
             if reference_token_ids and reference_token_ids != result["generated_ids"]:
-                result["replay"] = generate_with_nanosgl(
-                    llm, prompt, request, output_path, replay_ids=reference_token_ids
+                # Overwrite the scratch scores only. Keep the original free answer.
+                if inkling:
+                    candidate_path = output_path.with_suffix(".replay.f32")
+                with candidate_path.open("wb") if candidate_path else nullcontext() as scores:
+                    (trace,) = generate_with_nanosgl(
+                        llm, [request], [prompt], [scores], replay_ids=reference_token_ids
+                    )
+                trace["environment"] = execution_environment()
+                result["replay"] = trace
+            if score_dir:
+                name = output_path.stem.replace("nanosgl-", "transformers-")
+                reference_path = score_dir / f"{output_path.parent.name}-{name}"
+                trace["score_run"] = score_dir.name
+                trace["full_vocabulary"] = compare_full_distributions(
+                    reference_path, candidate_path, len(trace["logprobs"])
                 )
+                reference_path.unlink()
+                candidate_path.unlink()
             save_generation_result(output_path, result)

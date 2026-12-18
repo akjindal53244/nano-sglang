@@ -31,31 +31,7 @@ def _store_kv_kernel(
     tl.store(v_cache + cache_offsets, tl.load(v + token * v_stride + offsets, mask=mask), mask)
 
 
-def store_kv(
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    kv_write_slots: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-) -> None:
-    """Scatter K and V from [T, row_width] into [slots, row_width] using kv_write_slots [T]."""
-    assert k.stride(-1) == v.stride(-1) == 1 and k_cache.is_contiguous() and v_cache.is_contiguous()
-    row_width = k_cache.shape[1]  # local_kv_heads * head_dim
-    grid = (len(kv_write_slots),)
-    _store_kv_kernel[grid](
-        k,
-        v,
-        k_cache,
-        v_cache,
-        kv_write_slots,
-        k.stride(0),
-        v.stride(0),
-        row_width,
-        BLOCK=triton.next_power_of_2(row_width),
-    )
-
-
-class MHAKVCache:
+class PagedKVCache:
     """Paged storage: [K/V, layer, page, token, local KV head, head dimension]."""
 
     def __init__(
@@ -89,17 +65,30 @@ class MHAKVCache:
         self.k, self.v = buffer.unbind(0)
 
     def store_kv(
-        self, k: torch.Tensor, v: torch.Tensor, kv_write_slots: torch.Tensor, layer_id: int
-    ):
+        self, k: torch.Tensor, v: torch.Tensor, kv_write_slots: torch.Tensor, cache_id: int
+    ) -> None:
         """Write one layer's new K and V rows [T, heads * head_dim] to the slots in kv_write_slots."""
-        # Flatten [page, token, head, dim] to [slot, head * dim]: kv_write_slots holds
-        # physical token slots even when attention kernels address whole pages.
-        store_kv(
-            self.k[layer_id].flatten(0, 1).flatten(1),
-            self.v[layer_id].flatten(0, 1).flatten(1),
-            kv_write_slots,
+        # [page, token, head, dim] -> [slot, head * dim]. Attention addresses pages,
+        # but each new token writes to a physical slot, even inside a partial page.
+        _, _, local_heads, head_dim = self.layout
+        row_width = local_heads * head_dim
+        k_cache = self.k[cache_id].view(-1, row_width)
+        v_cache = self.v[cache_id].view(-1, row_width)
+        assert k_cache.is_contiguous() and v_cache.is_contiguous()
+        assert k.stride(-1) == v.stride(-1) == 1
+        if not k_cache.is_cuda:  # The same scatter for CPU model tests.
+            k_cache[kv_write_slots], v_cache[kv_write_slots] = k, v
+            return
+        _store_kv_kernel[(len(kv_write_slots),)](
             k,
             v,
+            k_cache,
+            v_cache,
+            kv_write_slots,
+            k.stride(0),
+            v.stride(0),
+            row_width,
+            BLOCK=triton.next_power_of_2(row_width),
         )
 
 
@@ -112,7 +101,7 @@ _lru_clock = count()
 class RadixTreeNode:
     """One edge of the prefix tree: a run of tokens and the KV slots that hold them.
 
-    The edges from the root to a node spell one cached prefix. ``ref_count`` counts
+    The edges from the root to a node spell one cached prefix. ``lock_count`` counts
     the requests whose locked prefix passes through here, and ``timestamp`` orders
     eviction. Nodes compare by identity for equality, and by age for the heap.
     """
@@ -121,7 +110,7 @@ class RadixTreeNode:
     kv_slots: torch.Tensor  # Corresponding physical KV token slots.
     parent: RadixTreeNode | None = None
     children: dict = field(default_factory=dict)
-    ref_count: int = 0
+    lock_count: int = 0
     timestamp: int = field(default_factory=lambda: next(_lru_clock))
     prefix_length: int = field(init=False)
 
@@ -159,7 +148,7 @@ class RadixPrefixCache:
         self.protected_size = 0
         empty = torch.empty(0, dtype=torch.int32)  # No tokens, no KV slots.
         # The empty root is always protected.
-        self.root_node = RadixTreeNode(empty, empty.to(device), ref_count=1)
+        self.root_node = RadixTreeNode(empty, empty.to(device), lock_count=1)
 
     def _make_page_key(self, token_ids: torch.Tensor):
         """A child's key in its parent: the first page of token IDs on its edge."""
@@ -176,7 +165,7 @@ class RadixPrefixCache:
             node.token_ids[:length],
             node.kv_slots[:length],
             node.parent,
-            ref_count=node.ref_count,
+            lock_count=node.lock_count,
             timestamp=node.timestamp,
         )
         node.parent.children[self._make_page_key(prefix.token_ids)] = prefix
@@ -190,12 +179,12 @@ class RadixPrefixCache:
     def update_locks(self, node: RadixTreeNode, delta: int) -> None:
         """Add (+1) or release (-1) a request's lock along this whole path."""
         while node.parent is not None:
-            previous_lock_count = node.ref_count
-            node.ref_count += delta
-            assert node.ref_count >= 0
+            previous_lock_count = node.lock_count
+            node.lock_count += delta
+            assert node.lock_count >= 0
             # Only 0 <-> 1 transitions change capacity. Several active requests
             # can share one path; every ancestor must remain protected.
-            if previous_lock_count == 0 or node.ref_count == 0:
+            if previous_lock_count == 0 or node.lock_count == 0:
                 locked_tokens = delta * len(node.token_ids)
                 self.evictable_size -= locked_tokens
                 self.protected_size += locked_tokens
@@ -253,14 +242,14 @@ class RadixPrefixCache:
         while evicted_size < size:
             assert leaves, f"Cannot evict enough cache, need {size}, only {evicted_size} evicted"
             node = heapq.heappop(leaves)
-            assert node.ref_count == 0 and not node.children and node.parent is not None
+            assert node.lock_count == 0 and not node.children and node.parent is not None
             evicted_size += len(node.token_ids)
             evicted_slots.append(node.kv_slots)
             self.evictable_size -= len(node.token_ids)
             parent = node.parent
             del parent.children[self._make_page_key(node.token_ids)]
             # The empty root stays protected and never enters the eviction heap.
-            if (not parent.children) and parent.ref_count == 0:
+            if (not parent.children) and parent.lock_count == 0:
                 heapq.heappush(leaves, parent)
 
         return torch.cat(evicted_slots)
@@ -282,17 +271,17 @@ class RadixPrefixCache:
             parent = pending.pop()
             for key, node in parent.children.items():
                 # A lock covers a whole path, so no node is locked more often than its parent.
-                max_locks = node.ref_count if parent is self.root_node else parent.ref_count
+                max_locks = node.lock_count if parent is self.root_node else parent.lock_count
                 if not (
                     node.parent is parent
                     and key == self._make_page_key(node.token_ids)
                     and 0 < len(node.token_ids) == len(node.kv_slots)
                     and node.prefix_length == parent.prefix_length + len(node.token_ids)
                     and len(node.token_ids) % self.page_size == 0
-                    and 0 <= node.ref_count <= max_locks
+                    and 0 <= node.lock_count <= max_locks
                 ):
                     raise RuntimeError("Radix cache has a broken link, edge, or lock count")
-                if node.ref_count:
+                if node.lock_count:
                     protected_tokens += len(node.token_ids)
                 else:
                     evictable_tokens += len(node.token_ids)
@@ -307,7 +296,7 @@ class RadixPrefixCache:
 
         while nodes:
             node = nodes.pop()
-            if not node.children and node.ref_count == 0:
+            if not node.children and node.lock_count == 0:
                 leaves.append(node)
             nodes.extend(node.children.values())
 
@@ -334,7 +323,9 @@ class KVCacheManager:
         """Start with every page free and an empty prefix cache."""
         # For page_size=4, [0, 4, 8] denotes three free pages, not three tokens.
         device = page_table.device
-        self.free_pages = torch.arange(num_pages, dtype=torch.int32, device=device) * page_size
+        self.free_page_starts = (
+            torch.arange(num_pages, dtype=torch.int32, device=device) * page_size
+        )
         # With private recurrent state, a KV prefix alone cannot resume a request.
         self.prefix_cache = RadixPrefixCache(device, page_size) if cache_type == "radix" else None
         self.device = device
@@ -346,7 +337,7 @@ class KVCacheManager:
     def available_tokens(self) -> int:
         """Tokens an allocation can get: free pages, plus cached prefixes that can be evicted."""
         evictable = self.prefix_cache.evictable_size if self.prefix_cache is not None else 0
-        return evictable + len(self.free_pages) * self.page_size
+        return evictable + len(self.free_page_starts) * self.page_size
 
     def allocate_paged(self, requests: list[Request]) -> None:
         """Give each request whole pages for its new tokens, and name their slots in its row."""
@@ -360,10 +351,12 @@ class KVCacheManager:
             slots = self._expand_pages_to_slots(
                 self._allocate_pages(len(positions) // self.page_size)
             )
-            table_rows = torch.tensor(table_rows, pin_memory=True).to(
+            table_rows = torch.tensor(table_rows, pin_memory=self.device.type == "cuda").to(
                 self.device, non_blocking=True
             )
-            positions = torch.tensor(positions, pin_memory=True).to(self.device, non_blocking=True)
+            positions = torch.tensor(positions, pin_memory=self.device.type == "cuda").to(
+                self.device, non_blocking=True
+            )
             # All three vectors have length N. Advanced indexing pairs their
             # entries so (table_rows[i], positions[i]) receives slots[i].
             self.page_table[table_rows, positions] = slots
@@ -407,24 +400,26 @@ class KVCacheManager:
             if self.prefix_cache.protected_size:
                 raise RuntimeError("Idle KV cache still has locked prefix pages")
             cache_pages = self.prefix_cache.total_size // self.page_size
-        if len(self.free_pages) + cache_pages != self.num_pages:
+        if len(self.free_page_starts) + cache_pages != self.num_pages:
             raise RuntimeError(
                 "KVCacheManager integrity check failed:"
-                f" free_pages({len(self.free_pages)}) +"
+                f" free_page_starts({len(self.free_page_starts)}) +"
                 f" cache_pages({cache_pages}) != num_pages({self.num_pages})"
             )
 
     def _allocate_pages(self, needed_pages: int) -> torch.Tensor:
         """Take pages off the free list, first evicting cached prefixes if it is too short."""
-        if needed_pages > (num_free_pages := len(self.free_pages)):
+        if needed_pages > (num_free_pages := len(self.free_page_starts)):
             assert self.prefix_cache is not None, "Out of private KV pages"
             evicted_slots = self.prefix_cache.evict(
                 (needed_pages - num_free_pages) * self.page_size
             )
-            self.free_pages = torch.cat([self.free_pages, evicted_slots[:: self.page_size]])
-            assert len(self.free_pages) >= needed_pages, "Eviction did not free enough space."
-        allocated_pages = self.free_pages[:needed_pages]
-        self.free_pages = self.free_pages[needed_pages:]
+            self.free_page_starts = torch.cat(
+                [self.free_page_starts, evicted_slots[:: self.page_size]]
+            )
+            assert len(self.free_page_starts) >= needed_pages, "Eviction did not free enough space."
+        allocated_pages = self.free_page_starts[:needed_pages]
+        self.free_page_starts = self.free_page_starts[needed_pages:]
         return allocated_pages
 
     def _release_pages(self, token_slots: torch.Tensor) -> None:
@@ -432,7 +427,9 @@ class KVCacheManager:
         if len(token_slots) > 0:
             # Keep only each page's first slot. cat copies those IDs before the
             # scheduler can overwrite the page-table row that token_slots views.
-            self.free_pages = torch.cat([self.free_pages, token_slots[:: self.page_size]])
+            self.free_page_starts = torch.cat(
+                [self.free_page_starts, token_slots[:: self.page_size]]
+            )
 
     def _expand_pages_to_slots(self, page_starts: torch.Tensor) -> torch.Tensor:
         """Expand each page's first token slot into the slots of all its tokens."""

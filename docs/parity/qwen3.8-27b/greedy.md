@@ -1,18 +1,32 @@
 # Qwen/Qwen3.8-27B · greedy · xhigh
 
-BF16 · 37561816e66b5b9153b1b64c10968c18c1e6f4a0 · Transformers vs nanosgl
+BF16 · 37561816e66b5b9153b1b64c10968c18c1e6f4a0 · Transformers vs nanosgl reference
 
 Scores include EOS. Log-probability errors are absolute differences in nats.
+When free replies differ, scores use a separate replay of the Transformers tokens.
 Greedy scores cover the whole prompt after the first token and all generated tokens.
 
-| Input | Seed | Exact log-probabilities | Max prefill | Max decode | Exact top 5 | Same generated IDs | Same answer |
-|---|---:|---:|---:|---:|---:|---|---|
-| france | – | 111/111 | 0 | 0 | 111 | True | True |
-| kv-cache | – | 115/115 | 0 | 0 | 115 | True | True |
-| financial-report | – | 10140/10140 | 0 | 0 | 10140 | True | True |
-| mallard | – | 931/931 | 0 | 0 | 931 | True | True |
-| PIA26811 | – | 10664/10664 | 0 | 0 | 10664 | True | True |
-| candy | – | 12030/12030 | 0 | 0 | 12030 | True | True |
+| Input | Seed | Exact log-probabilities | Max prefill | Max decode | Exact top 5 | Within historical score bounds | Same generated IDs | Same answer |
+|---|---:|---:|---:|---:|---:|---|---|---|
+| france | – | 111/111 | 0 | 0 | 111 | True | True | True |
+| kv-cache | – | 115/115 | 0 | 0 | 115 | True | True | True |
+| alice | – | 15364/15364 | 0 | 0 | 15364 | True | True | True |
+| mallard | – | 931/931 | 0 | 0 | 931 | True | True | True |
+| border-collie | – | 9057/9057 | 0 | 0 | 9057 | True | True | True |
+| candy | – | 12030/12030 | 0 | 0 | 12030 | True | True | True |
+
+## Full vocabulary
+
+Exact rows require every vocabulary log probability to agree. KL is measured in nats.
+
+| Input | Seed | Exact vocabulary rows | Mean KL | Max KL |
+|---|---:|---:|---:|---:|
+| france | – | 111/111 | 0 | 0 |
+| kv-cache | – | 115/115 | 0 | 0 |
+| alice | – | 15364/15364 | 0 | 0 |
+| mallard | – | 931/931 | 0 | 0 |
+| border-collie | – | 9057/9057 | 0 | 0 |
+| candy | – | 12030/12030 | 0 | 0 |
 
 ## Exact answers
 
@@ -42,15 +56,15 @@ KV caching stores the previously computed key and value vectors for each token s
 
 KV caching stores the previously computed key and value vectors for each token so a transformer can reuse them instead of recomputing them when generating new tokens.
 
-### financial-report
+### alice
 
-**transformers** · 189 tokens · eos
+**transformers** · 203 tokens · eos
 
-108000
+7
 
-**nanosgl** · 189 tokens · eos
+**nanosgl** · 203 tokens · eos
 
-108000
+7
 
 ### mallard
 
@@ -62,15 +76,15 @@ Yellow
 
 Yellow
 
-### PIA26811
+### border-collie
 
-**transformers** · 1059 tokens · eos
+**transformers** · 103 tokens · eos
 
-DOWN
+TOWARD
 
-**nanosgl** · 1059 tokens · eos
+**nanosgl** · 103 tokens · eos
 
-DOWN
+TOWARD
 
 ### candy
 

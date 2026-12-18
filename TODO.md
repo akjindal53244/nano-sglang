@@ -13,23 +13,13 @@
   [SGLang discussion](https://github.com/sgl-project/sglang/issues/24633#issuecomment-4579300993)
   for the distinction between unsupported TRT-LLM MLA prefill and alternatives.
 
-- [ ] **Validate TP and PP on real multi-GPU hardware.** Both pass on one GPU with
-  ranks sharing it over loopback TCP. Real interconnects and memory limits per GPU
-  are untested.
+- [ ] **Validate TP and PP on real multi-GPU hardware.** The Gloo CPU test
+  checks two and four TP ranks with a tiny model. It cannot measure NCCL or GPU memory.
 
-- [ ] **Extend [Qwen3.8 validation](docs/parity/README.md).**
-  Isolate the first operation behind the SGLang score difference at
-  position 1,562 in the financial report. Verify SGLang's visual inputs
-  before comparing image or video scores. Test longer videos.
-  Measure paged FA2 and batched execution separately from the default
-  single-request path. Compare raw scores on identical token histories
-  before enabling kernel fusions. Measure the cost of gathering long KV
-  prefixes during chunked prefill.
+- [ ] **Verify Qwen3-30B-A3B against other engines.** Port the forced-token
+  comparison, fault controls, TP, PP and graph runs from `a59d2ea`.
 
-- [ ] **Measure vision latency and the cost of sharing prefixes.**
-  Reuse requires a cache key that includes the visual inputs and rotary
-  positions. Restore the matching recurrent state and convolution history
-  whenever the decoder reuses KV pages.
+See the [Qwen3.8-27B checklist](docs/qwen3.8-27b-todo.md) for model-specific parity, memory and performance work.
 
 ## Learning materials and future models
 

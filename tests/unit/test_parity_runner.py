@@ -16,43 +16,76 @@ from tests import build_parity_report, parity
 from tests.replay import runner, sglang
 from tests.replay.inputs import (
     EXAMPLES,
+    INKLING_MODEL,
+    MODEL,
     prepare_generation_request,
     prepare_input_messages,
     thinking_config,
 )
-from tests.replay.scores import compare_generation_results
+from tests.replay.scores import compare_with_transformers, exact_parity
 
 
-@pytest.mark.parametrize("model", ["qwen3.8-27b", "inkling-2-mini"])
-def test_published_html_matches_comparisons(tmp_path, model):
+@pytest.mark.parametrize("checkpoint,vocab_size", [(MODEL, 248320), (INKLING_MODEL, 200058)])
+def test_published_html_matches_comparisons(tmp_path, checkpoint, vocab_size):
+    model = checkpoint.split("/")[-1].lower()
     directory = build_parity_report.REPORT / model
     script = (directory / "evidence.js").read_text()
     encoded = script.split('"')[1]
     evidence = json.loads(gzip.decompress(base64.b64decode(encoded, validate=True)))
+    # Replacing an input must never attach a previous conversation’s scores to it.
+    measured = {row["example_name"] for row in evidence["comparisons"]["greedy"]}
+    assert measured == EXAMPLES.keys()
+    assert evidence["execution_mode"] == "reference"
+    # Enforce the published Transformers result without loading the checkpoint in CI.
+    for mode, seeds in (("greedy", [None]), ("sampling", parity.DEFAULT_SEEDS)):
+        rows = evidence["comparisons"][mode]
+        assert [(row["example_name"], row["seed"]) for row in rows] == [
+            (name, seed) for seed in seeds for name in EXAMPLES
+        ]
+        for row in rows:
+            assert exact_parity(row) and not row["replayed"]
+            assert row["vocab_size"] == vocab_size and row["positions"] == row["exact_vocab_rows"]
+            assert row["full_kl_mean"] == row["full_kl_max"] == 0
+            if checkpoint == INKLING_MODEL:
+                assert row["raw_logits"] == row["exact_logits"] == row["positions"] * vocab_size
+                assert row["logit_max"] == 0
+            # The bundle stores equal blocks once. Equal block indices therefore
+            # compare the underlying raw traces without expanding the whole report.
+            suffix = "greedy" if row["seed"] is None else f"sample-{row['seed']}"
+            reference, candidate = (
+                evidence["runs"][f"{row['example_name']}/{library}-{suffix}"]
+                for library in ("transformers", "nanosgl")
+            )
+            for field in (
+                "prompt_ids",
+                "generated_ids",
+                "logprobs",
+                "top5",
+                "answer",
+                "stop_reason",
+            ):
+                assert candidate[field] == reference[field]
     for name in build_parity_report.COMPARISONS:
         assert evidence["comparisons"][name] == json.loads((directory / f"{name}.json").read_text())
-    for name, trace in evidence["runs"].items():
+    for trace in evidence["runs"].values():
         request = trace["request"]
-        assert request["model"].split("/")[-1].lower() == model
+        assert request["example_name"] in measured
+        assert request == prepare_generation_request(
+            request["example_name"], request["max_new_tokens"], request["seed"], model=checkpoint
+        )
         if "video_frame_indices" in request:
             assert list(map(int, evidence["frames"])) == request["video_frame_indices"]
-        if model == "inkling-2-mini" and "/nanosgl-" in name:
-            compared = trace.get("replay", trace)
-            assert compared["full_kl"]
         for scores in [trace, trace["replay"]] if "replay" in trace else [trace]:
-            lengths = {
-                key: sum(len(evidence["chunks"][index]) for index in scores[key])
+            lengths = [
+                sum(len(evidence["chunks"][index]) for index in scores[key])
                 for key in ("logprobs", "top5", "full_kl")
                 if key in scores
-            }
-            assert lengths["logprobs"] == lengths["top5"] > 0
-            if "full_kl" in lengths:
-                assert lengths["full_kl"] == lengths["logprobs"]
+            ]
+            assert len(set(lengths)) == 1 and lengths[0] > 0
 
     output = tmp_path / "report.html"
     build_parity_report.write_standalone_report(script, output, model)
     html = output.read_text()
-    assert f"<title>{model} parity" in html.lower()
     assert script in html and "<script src=" not in html
     assert "data:video/mp4;base64," in html and "data:image/jpeg;base64," in html
 
@@ -78,24 +111,21 @@ def test_six_conversations(capsys):
     assert [line.split()[0] for line in catalog] == [
         "france",
         "kv-cache",
-        "financial-report",
+        "alice",
         "mallard",
-        "PIA26811",
+        "border-collie",
         "candy",
     ]
     assert thinking_config == {"enable_thinking": True, "reasoning_effort": "xhigh"}
     for example_name, example in EXAMPLES.items():
         input_messages = prepare_input_messages(example_name)
-        roles = (
-            ["system", "user"]
-            if example_name in ("france", "financial-report", "mallard")
-            else ["user"]
-        )
+        roles = ["system", "user"] if example_name in ("france", "alice", "mallard") else ["user"]
         assert [message["role"] for message in input_messages] == roles
         assert input_messages[-1]["content"][-1]["text"] == example["question"]
-    report = EXAMPLES["financial-report"]
-    assert "267,000" in report["question"] and "159,000" in report["question"]
-    assert int(report["expected_answer"]) == 267000 - 159000
+    alice = EXAMPLES["alice"]
+    assert "only ten inches high" in alice["question"]
+    assert "exactly three inches high" in alice["question"]
+    assert int(alice["expected_answer"]) == 10 - 3
 
 
 @pytest.mark.skipif(not os.getenv("NANOSGL_QWEN_PATH"), reason="requires a local Qwen processor")
@@ -120,14 +150,14 @@ def test_prompt_ids_and_pixels_match_native_processor(example_name):
     if "media" in EXAMPLES[example_name]:
         for key, tensor in actual.inputs.items():
             assert reference[key].dtype == tensor.dtype
-            assert torch.equal(reference[key], tensor), key
+            assert torch.equal(reference[key], tensor)
         # Position IDs only require the configuration, so allocate no weights.
         config = AutoConfig.from_pretrained(path)
         with torch.device("meta"):
             model = AutoModelForMultimodalLM.from_config(config)
         positions, delta = model.model.get_rope_index(**reference)
-        assert torch.equal(actual.positions, positions[:, 0])
-        assert actual.delta == delta.item()
+        assert torch.equal(actual.rotary_positions, positions[:, 0])
+        assert actual.rope_delta == delta.item()
         actual = actual.input_ids
     assert actual == reference.input_ids[0].tolist()
 
@@ -136,12 +166,18 @@ def test_transformers_keeps_native_generation_and_scores_hidden_prompt():
     model = Mock()
     model.device = "cpu"
     model.lm_head = torch.nn.Identity()
-    model.generation_config.eos_token_id = [5]
-    model.generate.return_value = SimpleNamespace(
-        sequences=torch.tensor([[1, 2, 3, 4, 5]]),
-        hidden_states=((torch.eye(6)[[2, 3]].unsqueeze(0),),),
-        logits=[torch.eye(6)[[index]] for index in (3, 4, 5)],
-    )
+    model.generation_config.eos_token_id = 5  # Also accept a single configured stop ID.
+    norm = model.model.language_model.norm = torch.nn.Identity()
+
+    def generate(**kwargs):
+        norm(torch.eye(6)[[2, 3]].unsqueeze(0))  # Prompt.
+        norm(torch.eye(6)[[4]].unsqueeze(0))  # Decode must not replace the prompt.
+        return SimpleNamespace(
+            sequences=torch.tensor([[1, 2, 3, 4, 5]]),
+            logits=[torch.eye(6)[[index]] for index in (3, 4, 5)],
+        )
+
+    model.generate.side_effect = generate
     from transformers import BatchEncoding
 
     processor = Mock()
@@ -150,14 +186,13 @@ def test_transformers_keeps_native_generation_and_scores_hidden_prompt():
     )
     processor.tokenizer.convert_tokens_to_ids.return_value = 3
     processor.tokenizer.decode.return_value = "Paris"
-    result = runner.generate_with_transformers(
-        model, processor, prepare_generation_request("france", 8192, None)
+    (result,) = runner.generate_with_transformers(
+        model, processor, [prepare_generation_request("france", 8192, None)], [None]
     )
     assert model.generate.call_args.kwargs.keys() == {
         "input_ids",
         "do_sample",
         "max_new_tokens",
-        "output_hidden_states",
         "output_logits",
         "return_dict_in_generate",
     }
@@ -179,42 +214,72 @@ def make_generation_result(seed=None):
     }
 
 
+def test_replacing_transformers_trace_invalidates_saved_full_kl():
+    reference = make_generation_result()
+    result = dict(reference, score_run="first", full_vocabulary={"full_kl_max": 0})
+    assert "full_kl_max" not in compare_with_transformers(reference, dict(result, score_run=None))
+    reference["score_run"] = "first"
+    assert compare_with_transformers(reference, result)["full_kl_max"] == 0
+    reference["score_run"] = "second"
+    assert "full_kl_max" not in compare_with_transformers(reference, result)
+
+
+def test_full_kl_requires_complete_vocabulary_evidence():
+    trace = make_generation_result()
+    row = compare_with_transformers(trace, deepcopy(trace))
+    assert exact_parity(row, require_full_kl=False)
+    assert not exact_parity(row)
+    audit = {"vocab_size": 248320, "exact_vocab_rows": 3, "full_kl_mean": 0, "full_kl_max": 0}
+    assert exact_parity(row | audit)
+    for missing in audit:
+        partial = {key: value for key, value in audit.items() if key != missing}
+        assert not exact_parity(row | partial, require_full_kl=False)
+    assert not exact_parity(row | dict(audit, exact_vocab_rows=2))
+    assert not exact_parity(row | dict(audit, full_kl_mean=1e-9, full_kl_max=1e-9))
+
+
 def test_exact_greedy_checks_every_position_and_eos():
     reference = make_generation_result()
     result = deepcopy(reference)
-    row = compare_generation_results(reference, result)
+    row = compare_with_transformers(reference, result)
     assert row["scores_match"] and row["prefill"] == 2 and row["decode"] == 1
     for index in range(3):
         changed = deepcopy(reference)
         changed["logprobs"][index] -= 1e-7
         changed["top5"][index][1][0] -= 1e-7
-        row = compare_generation_results(reference, changed)
+        row = compare_with_transformers(reference, changed)
         assert not row["scores_match"]
         assert row["max"] == pytest.approx(1e-7)
         assert row["top5_max"] == pytest.approx(1e-7)
         assert row["top1"] == 3 and row["top5_exact"] == 2
     result["top5"][1][0][-1] = 1000
-    assert not compare_generation_results(reference, result)["scores_match"]
+    assert not compare_with_transformers(reference, result)["scores_match"]
     result = make_generation_result()
     result["stop_reason"] = "length"
     with pytest.raises(ValueError, match="generation"):
-        compare_generation_results(reference, result)
+        compare_with_transformers(reference, result)
     result = make_generation_result()
     result["generated_ids"][0] = 8
-    row = compare_generation_results(reference, result)
+    row = compare_with_transformers(reference, result)
     assert not row["scores_match"] and not row["same_ids"]
     assert row["nanosgl_correct"] and row["transformers_correct"]
 
 
-def test_sampled_replay_does_not_replace_free_answer():
+def test_sampled_replay_does_not_replace_free_answer(tmp_path):
     reference = make_generation_result(42)
     result = deepcopy(reference)
     result["generated_ids"][0] = 99
     result["top5"][0][0][0] = 99
     result["answer"] = "Lyon"
     result["replay"] = reference
-    row = compare_generation_results(reference, result)
+    row = compare_with_transformers(reference, result)
     assert row["scores_match"] and not row["same_answer"] and not row["same_ids"]
+    assert (
+        parity.write_parity_report(
+            [{"transformers": reference, "nanosgl": result}], tmp_path, "sampling"
+        )
+        == 1
+    )
     assert row["nanosgl_answer"] == "Lyon"
     assert row["expected"] == "Paris"
 
@@ -276,7 +341,10 @@ def test_compare_sglang_stops_at_first_different_token(tmp_path):
     result = deepcopy(reference)
     result.update(version="1.0.0", coverage={"clipped_visual_prompt_positions": []})
     result["generated_ids"] = [3, 7, 248046]
-    result["logprobs"][2] = -6.0
+    # This prediction has identical history but a different target. Include
+    # it in rank metrics only. Subsequent rows would have different histories.
+    result["top5"][2] = [[7, 248046, 11, 12, 13], [-1.25, -1.5, -3.0, -4.0, -5.0]]
+    result["logprobs"][2] = -1.25
     for library, trace in (("transformers", reference), ("nanosgl", reference), ("sglang", result)):
         (output_dir / f"{library}-greedy.json").write_text(json.dumps(trace))
     assert (
@@ -300,6 +368,10 @@ def test_compare_sglang_stops_at_first_different_token(tmp_path):
     for row in rows:
         assert row["shared_generated_prefix"] == 1
         assert row["exact_logprobs"] == row["positions"] == 2
+        assert row["distribution_positions"] == 3
+        assert row["top1"] == row["top5_exact"] == 2
+        assert row["flip_max"] == 4.25
+        assert row["kl_max"] > 0
         assert not row["same_ids"]
 
     # Misaligned top-five scores in the shared history must fail the comparison.
@@ -371,21 +443,108 @@ def test_sampled_reuse_only_scores_missing_reference(tmp_path, monkeypatch):
             "1",
             "--seeds",
             "42",
-            "--reuse",
+            "--resume",
             "--output-dir",
             str(tmp_path),
         ]
     )
     parity.run_models(args)
     collect.assert_called_once_with(
-        [(reference["request"], path, sample, reference["generated_ids"])]
+        [(reference["request"], path, sample, reference["generated_ids"])],
+        reference=True,
+        score_dir=None,
     )
+
+
+def test_greedy_replay_measures_scores_without_hiding_a_wrong_reply(tmp_path):
+    reference = make_generation_result()
+    result = deepcopy(reference)
+    result["execution_mode"] = "serving"
+    result["generated_ids"][0] = 9
+    result["answer"] = "Lyon"
+    result["top5"][1][0][0] = 9
+    result["replay"] = {key: reference[key] for key in ("generated_ids", "logprobs", "top5")}
+    row = compare_with_transformers(reference, result)
+    assert row["replayed"] and row["scores_match"] and row["positions"] == 3
+    assert not row["same_ids"] and not row["same_answer"]
+    assert (
+        parity.write_parity_report(
+            [{"transformers": reference, "nanosgl": result}], tmp_path, "greedy", serving=True
+        )
+        == 1
+    )
+
+
+def test_serving_traces_cannot_be_reused_as_reference(tmp_path):
+    path = tmp_path / "france"
+    path.mkdir()
+    trace = dict(make_generation_result(), execution_mode="serving")
+    (path / "nanosgl-greedy.json").write_text(json.dumps(trace))
+    with pytest.raises(SystemExit, match="execution mode"):
+        parity.main(
+            [
+                "example",
+                "france",
+                "--libraries",
+                "nanosgl",
+                "--reuse",
+                "nanosgl",
+                "--output-dir",
+                str(tmp_path),
+            ]
+        )
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_live_suite_checks_real_trace_pairs_and_escapes_answers(tmp_path, change):
+    from tests import run_parity
+
+    traces = tmp_path / "prior" / "Qwen3.8-27B" / "france"
+    traces.mkdir(parents=True)
+    for library in ("transformers", "nanosgl"):
+        result = make_generation_result()
+        result["answer"] = "</script><em>answer</em>"
+        if change and library == "nanosgl":
+            result["top5"][1][0][-1] = 55
+        (traces / f"{library}-greedy.json").write_text(json.dumps(result))
+    args = [
+        "--models",
+        "Qwen/Qwen3.8-27B",
+        "--examples",
+        "france",
+        "--temperatures",
+        "0",
+        "--libraries",
+        "transformers",
+        "nanosgl",
+        "--reuse",
+        "transformers",
+        "nanosgl",
+        "--reuse-from",
+        str(tmp_path / "prior"),
+        "--output-root",
+        str(tmp_path / "runs"),
+    ]
+    assert run_parity.main(args) == int(change)
+    (directory,) = (tmp_path / "runs").iterdir()
+    report = json.loads((directory / "results.json").read_text())
+    assert report["finished"]
+    assert report["jobs"][0]["rows"][0]["status"] == ("Fail" if change else "Pass")
+    page = (directory / "report.html").read_text()
+    assert "</script><em>" not in page and "/* RUN_DATA */" not in page
+
+
+def test_full_kl_requires_fresh_comparison():
+    from tests import run_parity
+
+    with pytest.raises(SystemExit):
+        run_parity.parse_arguments(["--full-kl", "--libraries", "nanosgl"])
 
 
 def test_full_kl_detects_a_change_below_the_top_five(tmp_path):
     import numpy as np
 
-    from tests.replay.scores import compare_full_vocabulary
+    from tests.replay.scores import compare_full_distributions
 
     # Swap two tail values. Neither the normalization constant nor any of the
     # top five probabilities changes, yet KL over the entire vocabulary is positive.
@@ -395,26 +554,25 @@ def test_full_kl_detects_a_change_below_the_top_five(tmp_path):
     left, right = tmp_path / "left", tmp_path / "right"
     reference.tofile(left)
     candidate.tofile(right)
-    result = compare_full_vocabulary(left, right, 2, 7)
+    result = compare_full_distributions(left, right, 2, raw=True)
     json.dumps(result, allow_nan=False)  # The full trace is exported verbatim.
     p = torch.tensor(reference[1], dtype=torch.float64).softmax(-1)
     assert result["full_kl"] == pytest.approx([0, (p[-2] - p[-1]).item()])
     assert (result["exact_logits"], result["raw_logits"], result["logit_max"]) == (12, 14, 1)
-    with pytest.raises(ValueError, match="incomplete"):
-        compare_full_vocabulary(left, right, 3, 7)
+    with pytest.raises(ValueError, match="Unexpected full-vocabulary"):
+        compare_full_distributions(left, right, 3, raw=True)
     np.array([30, -30], dtype=np.float32).tofile(left)
     np.array([30, -29], dtype=np.float32).tofile(right)
-    tiny_kl = compare_full_vocabulary(left, right, 1, 2)["full_kl"][0]
+    tiny_kl = compare_full_distributions(left, right, 1, raw=True)["full_kl"][0]
     assert tiny_kl == pytest.approx(np.exp(-60) * (np.e - 2), abs=1e-36)
     reference.tofile(left)
     candidate[0, 0] = np.nan
     candidate.tofile(right)
     with pytest.raises(ValueError, match="Nonfinite"):
-        compare_full_vocabulary(left, right, 2, 7)
+        compare_full_distributions(left, right, 2, raw=True)
 
 
 def test_inkling_counts_only_reasoning_content():
-    from tests.replay.inputs import INKLING_MODEL
     from tests.replay.scores import reasoning_token_count
 
     reply = {"request": {"model": INKLING_MODEL}, "generated_ids": [200001, 200008, 12, 13]}
@@ -424,16 +582,16 @@ def test_inkling_counts_only_reasoning_content():
 
 
 def test_inkling_reuses_the_six_inputs_and_replaces_only_the_video():
-    from tests.replay.inputs import INKLING_MODEL, render_messages
+    from tests.replay.inputs import render_messages
 
     for name in EXAMPLES:
-        request = prepare_generation_request(name, 8192, None, INKLING_MODEL)
+        request = prepare_generation_request(name, 8192, None, model=INKLING_MODEL)
         assert request["messages"] == prepare_input_messages(name, relative_paths=True)
         assert request["thinking_config"] == {"reasoning_effort": "xhigh"}
         content = render_messages(request)[-1]["content"]
         assert content[-1]["text"] == EXAMPLES[name]["question"]
-        if name == "PIA26811":
+        if name == "border-collie":
             assert len(content) == 9 and all(item["type"] == "image" for item in content[:-1])
-            assert request["video_frame_indices"] == [0, 123, 246, 369, 491, 614, 737, 860]
+            assert request["video_frame_indices"] == [0, 43, 85, 128, 171, 214, 256, 299]
         elif name == "candy":
             assert content[0]["image"].height > content[0]["image"].width

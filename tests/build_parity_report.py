@@ -19,8 +19,9 @@ from tests.replay.inputs import (
     MODEL,
     prepare_generation_request,
     render_messages,
+    trace_path,
 )
-from tests.replay.scores import compare_generation_results, reasoning_token_count
+from tests.replay.scores import compare_with_transformers, reasoning_token_count
 from tests.replay.sglang import compare_with_sglang
 
 REPORT = Path(__file__).resolve().parents[1] / "docs/parity"
@@ -33,7 +34,7 @@ def load_runs(results, comparisons, model=MODEL, *, require_all_inputs=True):
         if mode not in comparisons:
             continue
         rows = comparisons[mode]
-        sglang_comparison = comparisons.get(f"sglang-{mode}-comparison", [])
+        sglang_comparison = comparisons.pop(f"sglang-{mode}-comparison", [])
         sglang_inputs = {(row["example_name"], row["seed"]) for row in sglang_comparison}
         seeds = [None] if mode == "greedy" else list(dict.fromkeys(row["seed"] for row in rows))
         if mode == "sampling" and (not seeds or None in seeds):
@@ -46,38 +47,43 @@ def load_runs(results, comparisons, model=MODEL, *, require_all_inputs=True):
         expected = [(name, seed) for seed in seeds for name in inputs]
         if not rows or [(row["example_name"], row["seed"]) for row in rows] != expected:
             raise ValueError(f"Expected all six inputs in order for each seed in {mode}.json")
+        if sglang_inputs - set(expected) or (
+            require_all_inputs and sglang_inputs and sglang_inputs != set(expected)
+        ):
+            raise ValueError(f"Different SGLang inputs or seeds in {mode} comparisons")
+        # Rows identify the inputs and seeds. Derive every value from the
+        # actual traces, including any newly collected reference replays.
+        comparisons[mode] = []
         sglang_rows = []
-        for row in rows:
-            seed = row["seed"]
-            suffix = "greedy" if seed is None else f"sample-{seed}"
-            example = row["example_name"]
-            directory = results if results.name == example else results / example
+        for example, seed in expected:
+            directory = results.parent if results.name == example else results
             libraries = ["transformers", "nanosgl"]
             if (example, seed) in sglang_inputs:
                 libraries.append("sglang")
+            paths = {library: trace_path(example, library, seed) for library in libraries}
             traces = {
-                library: json.loads((directory / f"{library}-{suffix}.json").read_text())
-                for library in libraries
+                key: json.loads((directory / path).read_text()) for key, path in paths.items()
             }
             request = traces["transformers"]["request"]
             if request != prepare_generation_request(
-                example, request["max_new_tokens"], seed, model
+                example, request["max_new_tokens"], seed, model=model
             ):
-                raise ValueError(f"Input or settings changed since {example}/transformers-{suffix}")
-            if compare_generation_results(traces["transformers"], traces["nanosgl"]) != row:
-                raise ValueError(f"Rebuild {mode}.json before exporting {example}/{suffix}")
+                raise ValueError(f"Input or settings changed since {paths['transformers']}")
+            comparisons[mode].append(
+                compare_with_transformers(traces["transformers"], traces["nanosgl"])
+            )
             if "sglang" in traces:
                 sglang = traces["sglang"]
                 if seed is not None and sglang["example_order"] != inputs:
-                    raise ValueError(f"Different SGLang sample order in {example}/sglang-{suffix}")
+                    raise ValueError(f"Different SGLang sample order in {paths['sglang']}")
                 for library in ("transformers", "nanosgl"):
                     sglang_rows.append(
                         {"reference": library, **compare_with_sglang(traces[library], sglang)}
                     )
             for library, trace in traces.items():
-                yield f"{example}/{library}-{suffix}", trace
-        if sglang_rows != sglang_comparison:
-            raise ValueError(f"Rebuild sglang-{mode}-comparison.json before exporting")
+                yield paths[library].with_suffix("").as_posix(), trace
+        if sglang_rows:
+            comparisons[f"sglang-{mode}-comparison"] = sglang_rows
 
 
 def collect_evidence(results: Path, model=MODEL, *, require_all_inputs=True):
@@ -111,15 +117,18 @@ def collect_evidence(results: Path, model=MODEL, *, require_all_inputs=True):
         runs[name] = run
         if model == INKLING_MODEL:
             run["reasoning_tokens"] = reasoning_token_count(run)
-        # Show the exact chronological frames fed to the still-image model.
+        # Build previews from the exact decoded frames used for inference.
         # Browser video seeking can silently land on a neighboring frame.
         request = run["request"]
         if "video_frame_indices" in request and not frames:
             images = render_messages(request)[-1]["content"][:-1]
             for index, item in zip(request["video_frame_indices"], images, strict=True):
-                png = io.BytesIO()
-                item["image"].save(png, format="PNG")
-                frames[index] = "data:image/png;base64," + base64.b64encode(png.getvalue()).decode()
+                preview = io.BytesIO()
+                item["image"].thumbnail((360, 640))
+                item["image"].save(preview, format="WEBP", quality=85)
+                frames[index] = (
+                    "data:image/webp;base64," + base64.b64encode(preview.getvalue()).decode()
+                )
         token_ids.update(run["prompt_ids"])
         for scores in [run, run["replay"]] if "replay" in run else [run]:
             token_ids.update(scores["generated_ids"])
@@ -148,7 +157,15 @@ def collect_evidence(results: Path, model=MODEL, *, require_all_inputs=True):
         tokens[token_id] = (
             tokenizer.id_to_token(token_id) if "�" in text else text
         ) or f"[ID {token_id}]"
+    modes = {
+        trace.get("execution_mode", "reference")
+        for name, trace in runs.items()
+        if "/nanosgl-" in name
+    }
+    if len(modes) != 1:
+        raise ValueError("Cannot combine serving and reference results in one report")
     return {
+        "execution_mode": modes.pop(),
         "runs": runs,
         "comparisons": comparisons,
         "tokens": tokens,
@@ -209,14 +226,12 @@ def main():
         evidence = collect_evidence(
             output_dir, INKLING_MODEL if inkling else MODEL, require_all_inputs=args.publish
         )
-        if not args.publish:
-            evidence["local"] = True  # Saved traces don't identify the GPU or CUDA build.
         raw = json.dumps(evidence, separators=(",", ":"), allow_nan=False).encode()
         encoded = base64.b64encode(gzip.compress(raw, mtime=0)).decode()
         script = f'window.parityData = "{encoded}";\n'
         if args.publish:
-            if not inkling and set(evidence["comparisons"]) != set(COMPARISONS):
-                raise ValueError("Publish both Qwen modes with all three libraries")
+            if set(evidence["comparisons"]) != set(COMPARISONS):
+                raise ValueError("Publish both modes with all three libraries")
             for name, rows in evidence["comparisons"].items():
                 if rows != json.loads((published.parent / f"{name}.json").read_text()):
                     raise ValueError(f"Update {name}.json before publishing this report")

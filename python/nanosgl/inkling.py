@@ -9,29 +9,11 @@ from copy import deepcopy
 
 import torch
 from nanosgl.core import SamplingParams
+from nanosgl.engine import sample_with_torch
 from nanosgl.inkling_moe import InklingMoE
 from transformers import AutoProcessor, DynamicCache, Inkling2LoopForConditionalGeneration
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
-
-
-def sample_token(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
-    """Sample one row [1, vocabulary] with PyTorch's seeded random stream."""
-    if params.is_greedy:
-        return logits.argmax(dim=-1)
-    scores = logits.float() / max(params.temperature, 1e-6)
-    if 0 < params.top_k < scores.shape[-1]:
-        # Include every tie at the kth score.
-        cutoff = scores.topk(params.top_k).values[:, -1:]
-        scores = scores.masked_fill(scores < cutoff, -torch.inf)
-    if params.top_p < 1:
-        # Start at the least likely word and discard at most 1-p probability.
-        # Scatter the sorted mask back into vocabulary order before drawing.
-        sorted_scores, token_ids = scores.sort(dim=-1)
-        discard = sorted_scores.softmax(-1).cumsum(-1) <= 1 - params.top_p
-        discard[:, -1] = False
-        scores = scores.masked_fill(discard.scatter(1, token_ids, discard), -torch.inf)
-    return torch.multinomial(scores.softmax(-1), num_samples=1).squeeze(1)
 
 
 class Inkling:
@@ -189,7 +171,7 @@ class Inkling:
         for _ in range(params.max_tokens):
             logits = self.forward(input_ids, cache, **images)
             images = {}
-            input_ids = sample_token(logits, params).view(1, 1)
+            input_ids = sample_with_torch(logits, params).view(1, 1)
             token = input_ids.item()
             if token == self.config.eos_token_id and not params.ignore_eos:
                 break

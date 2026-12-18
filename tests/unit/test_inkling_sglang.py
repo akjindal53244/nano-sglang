@@ -42,7 +42,7 @@ def test_query_image_target_without_changing_native_hash_or_text_ids():
 def test_free_prefix_and_forced_eos_use_separate_histories(seed):
     prompt_rows = 2 if seed is None else 0
     reference = {
-        "request": prepare_generation_request("mallard", 8192, seed, INKLING_MODEL),
+        "request": prepare_generation_request("mallard", 8192, seed, model=INKLING_MODEL),
         "prompt_ids": [200005, 200054, 200010],
         "generated_ids": [31, 32, 200006],
         "logprobs": [-9.0] * (prompt_rows + 3),

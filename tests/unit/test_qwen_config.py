@@ -117,7 +117,8 @@ def test_text_geometry_and_stop_ids(qwen_config, tmp_path):
     generation_config = {"eos_token_id": [248046, 248044], "pad_token_id": 248044}
     (tmp_path / "generation_config.json").write_text(json.dumps(generation_config))
     assert load_eos_token_ids(str(tmp_path), qwen_config) == {248044, 248046}
-    qwen_config.text_config.layer_types = None
+    # Explicit layer_types take precedence, just as they do in Transformers.
+    qwen_config.text_config.full_attention_interval = 3
     assert ModelConfig.from_hf(qwen_config) == model_config
 
 
@@ -143,7 +144,6 @@ def test_default_mrope_sections_match_transformers(qwen_config):
         ("attn_output_gate", False),
         ("mamba_ssm_dtype", "bfloat16"),
         ("layer_types", ["full_attention"] * 64),
-        ("full_attention_interval", 3),
         ("partial_rotary_factor", 0.5),
         ("rope_type", "yarn"),
         ("mrope_section", [11, 11, 11]),
@@ -175,11 +175,14 @@ def test_kv_heads_must_split_or_replicate_evenly(qwen_config, tmp_path):
     replace(config, tp_info=DistributedInfo(0, 8)).resolve_model_defaults()
 
 
-def test_architecture_and_runtime_options(qwen_config, tmp_path, caplog):
+def test_architecture_and_runtime_options(qwen_config, tmp_path):
     """CLI and Python share hybrid defaults, leaving explicit limits alone."""
     qwen_config.save_pretrained(tmp_path)
     model_path = str(tmp_path)
-    config = Config(model_path).resolve_model_defaults()
+    direct = Config(model_path)
+    config = direct.resolve_model_defaults()
+    assert direct.model_config.reference == config.reference
+    assert not Config(model_path, fp32_decoder=True).model_config.reference
     assert config == parse_args(["--model", model_path]).resolve_model_defaults()
     assert (config.max_running_req, config.max_extend_tokens) == (32, 2048)
     assert (config.cache_type, config.attention_backend, config.cuda_graph_bs) == (
@@ -195,12 +198,17 @@ def test_architecture_and_runtime_options(qwen_config, tmp_path, caplog):
     for overrides in (
         {"cuda_graph_bs": [4]},
         {"attention_backend": "sdpa,fi"},
+        {"reference": False},
         {"attention_backend": "fi"},
     ):
         assert (
             Config(model_path, **overrides).resolve_model_defaults().attention_backend == "sdpa,fi"
         )
-    assert "experimental sdpa,fi" in caplog.text
+    reference = parse_args(["--model", model_path, "--reference"]).resolve_model_defaults()
+    assert reference.attention_backend == "sdpa" and reference.cuda_graph_bs == []
+    assert reference.model_config.reference
+    assert config.model_config.reference
+    assert not Config(model_path, reference=False).resolve_model_defaults().model_config.reference
     shell_options = parse_args(
         ["--model", model_path, "--shell", "--cuda-graph-max-bs", "0", "--max-prefill-length", "17"]
     )
@@ -216,6 +224,8 @@ def test_architecture_and_runtime_options(qwen_config, tmp_path, caplog):
         {"attention_backend": "sdpa", "cuda_graph_bs": [1]},
         {"fp32_decoder": True, "cuda_graph_bs": [1]},
         {"fp32_decoder": True, "attention_backend": "sdpa,fi"},
+        {"reference": True, "fp32_decoder": True},
+        {"reference": True, "cuda_graph_bs": [1]},
         {"dtype": torch.float16},
     ):
         with pytest.raises(ValueError):

@@ -1,4 +1,5 @@
-"""Encode text and visual chats on CPU. The scheduler moves only admitted media to the GPU.
+"""Encode text and visual chats on CPU. The scheduler sends [3, T] rotary coordinates.
+Pixels reach the GPU when the decoder embeds an admitted prompt.
 
 One image placeholder in a conversation expands to many token IDs. Its pixels
 are patches for the vision encoder. Its positions are coordinates for the
@@ -14,10 +15,13 @@ from io import BytesIO
 from pathlib import Path
 
 import torch
+from nanosgl.config import validate_reasoning_effort
 from nanosgl.utils import load_tokenizer
-from PIL import Image
+from PIL import Image, ImageOps
 
 MAX_ITEMS = 8
+MAX_VIDEO_FRAMES = 3600  # Total frames the decoder might visit, including unsampled ones.
+MAX_DECODE_PIXELS = 1 << 30  # MP4 decoding work across clips, including skipped frames.
 MAX_BYTES = 32 << 20
 MAX_PIXELS = 64 << 20  # Sampled pixels before the processor resizes them.
 MEDIA_TOKENS = (
@@ -34,8 +38,8 @@ class MediaPrompt:
     """A CPU prompt with input patches and the three M-RoPE axes [3, tokens]."""
 
     input_ids: list[int]
-    positions: torch.Tensor  # [3, tokens] in time, row, column order.
-    delta: int  # First generated token's rotary position minus the prompt length.
+    rotary_positions: torch.Tensor  # [3, tokens] in time, row, column order.
+    rope_delta: int  # First generated token's rotary position minus the prompt length.
     inputs: dict[str, torch.Tensor]
 
     def __len__(self):
@@ -48,33 +52,22 @@ class MediaPrompt:
             raise ValueError("Visual prompts require a Qwen3.5 or Qwen3.8 checkpoint")
         vision = config.vision_config
         merge_size = vision.spatial_merge_size
-        # Each row of [patches, values_per_patch] holds one flattened block.
-        # Qwen3.8 uses 3 RGB channels × 2 frames × 16 × 16 pixels = 1,536 values.
+        # One flattened patch holds 3 RGB channels × 2 frames × 16 × 16 pixels.
         values_per_patch = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
-        if any(
-            not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
-            for tensor in [self.positions, *self.inputs.values()]
-        ):
-            raise ValueError("Expected CPU tensors for media")
-        # Two [tokens] masks give 0 for text, 1 for image and 2 for video.
-        # [None] restores the processor's single-item batch axis [1, tokens].
-        token_ids = torch.tensor(self.input_ids)
-        processor_token_types = self.inputs.get("mm_token_type_ids")
-        expected_token_types = (token_ids == config.image_token_id).long() + 2 * (
-            token_ids == config.video_token_id
-        )
-        if (
-            processor_token_types is None
-            or processor_token_types.dtype != torch.long
-            or not torch.equal(processor_token_types, expected_token_types[None])
-        ):
+        positions = self.rotary_positions
+        for tensor in (positions, *self.inputs.values()):
+            if not isinstance(tensor, torch.Tensor) or not tensor.is_cpu:
+                raise ValueError("Expected CPU tensors for media")
+
+        # The processor labels each token in [1, tokens] as text (0), image (1) or video (2).
+        ids = torch.tensor(self.input_ids)
+        labels = self.inputs.get("mm_token_type_ids")
+        expected = (ids == config.image_token_id).long() + 2 * (ids == config.video_token_id)
+        if labels is None or labels.dtype != torch.long or not labels.equal(expected[None]):
             raise ValueError("Media types do not match placeholders")
-        # Count consecutive placeholders per image or video time slice. Both
-        # outputs have shape [runs]. For [0, 1, 1, 0, 1], the types are
-        # [0, 1, 0, 1] and lengths are [1, 2, 1, 1]. The images stay separate.
-        run_token_types, run_lengths = torch.unique_consecutive(
-            expected_token_types, return_counts=True
-        )
+        # Each run of placeholders represents one image or one video time slice.
+        # [0, 1, 1, 0, 1] gives types [0, 1, 0, 1] and lengths [1, 2, 1, 1].
+        run_types, run_lengths = torch.unique_consecutive(labels, return_counts=True)
         media_count = 0
         for token_type, modality, pixel_key in (
             (1, "image", "pixel_values"),
@@ -83,51 +76,46 @@ class MediaPrompt:
             # Each [items, 3] grid describes time, height and width in patches.
             grid = self.inputs.get(f"{modality}_grid_thw")
             patches = self.inputs.get(pixel_key)
-            placeholder_counts = run_lengths[run_token_types == token_type].tolist()
-            if grid is None and patches is None and not placeholder_counts:
+            slice_lengths = run_lengths[run_types == token_type].tolist()
+            if grid is None and patches is None and not slice_lengths:
                 continue
             if grid is None or grid.dtype != torch.long or grid.shape[1:] != (3,) or not len(grid):
                 raise ValueError(f"Invalid {modality} grid")
             media_count += len(grid)
             if media_count > MAX_ITEMS:
                 raise ValueError("At most eight media items per request")
-            # Each run of placeholders must describe one complete time slice.
-            # Compare them in order so swapping two unequal images cannot pass.
-            patch_count = sum(placeholder_counts) * merge_size**2
-            remaining_slices = iter(placeholder_counts)
-            for time_slices, patch_rows, patch_columns in grid.tolist():
-                if (
-                    min(time_slices, patch_rows, patch_columns) < 1
-                    or patch_rows % merge_size
-                    or patch_columns % merge_size
-                    or (token_type == 1 and time_slices != 1)
-                ):
+            # Consume runs in order. Swapped images can have the right total patch count.
+            patch_count = sum(slice_lengths) * merge_size**2
+            for slices, height, width in grid.tolist():
+                if min(slices, height, width) < 1 or height % merge_size or width % merge_size:
                     raise ValueError(f"Invalid {modality} grid")
-                # Each square of merge_size × merge_size patches gives one token.
-                # Stop at the first missing run, even for a corrupt, enormous time axis.
-                tokens_per_slice = patch_rows * patch_columns // merge_size**2
-                for _ in range(time_slices):
-                    if next(remaining_slices, None) != tokens_per_slice:
-                        raise ValueError(f"Grid does not match {modality} placeholders")
-            if next(remaining_slices, None) is not None:
+                if modality == "image" and slices != 1:
+                    raise ValueError(f"Invalid {modality} grid")
+                # Bound the list expansion even if a corrupt grid claims billions of slices.
+                tokens_per_slice = height * width // merge_size**2
+                if (
+                    slices > len(slice_lengths)
+                    or slice_lengths[:slices] != [tokens_per_slice] * slices
+                ):
+                    raise ValueError(f"Grid does not match {modality} placeholders")
+                slice_lengths = slice_lengths[slices:]
+            if slice_lengths:
                 raise ValueError(f"Missing grid for {modality} placeholders")
             if (
                 patches is None
                 or patches.shape != (patch_count, values_per_patch)
                 or patches.dtype != torch.float32
-                or not torch.isfinite(patches).all()
+                # Both extrema propagate NaNs. Checking the two scalars avoids
+                # several full-sized temporaries for tens of millions of pixels.
+                or not torch.isfinite(torch.stack(torch.aminmax(patches))).all()
             ):
                 raise ValueError(f"Invalid {modality} patches")
         # Decode resumes one past the largest coordinate on any axis. A merged
         # 2 × 3 grid uses six tokens but advances the position by three (delta = -3).
-        if (
-            not media_count
-            or self.positions.shape != (3, len(self))
-            or self.positions.dtype != torch.long
-            or self.positions.min() < 0
-            or self.positions.max() >= len(self)
-            or self.delta != int(self.positions.max()) + 1 - len(self)
-        ):
+        if not media_count or positions.shape != (3, len(self)) or positions.dtype != torch.long:
+            raise ValueError("Invalid multimodal positions or decode offset")
+        minimum, maximum = torch.aminmax(positions)
+        if minimum < 0 or maximum >= len(self) or self.rope_delta != int(maximum) + 1 - len(self):
             raise ValueError("Invalid multimodal positions or decode offset")
 
 
@@ -161,6 +149,14 @@ def _read_media_source(part, media_type):
     return BytesIO(media_bytes)
 
 
+def _pil_rgb(image):
+    # PIL clips values above 255 on a direct I;16 -> RGB conversion.
+    # Keep the high byte of each sample, as torchvision does for PNG files.
+    if image.mode.startswith("I;16"):
+        image = image.convert("I").point(lambda value: value / 256)
+    return image if image.mode == "RGB" else image.convert("RGB")
+
+
 def _decode_image(source, pixels_left):
     """Read the header and check the decoded pixel count before allocating RGB."""
     from transformers.image_utils import load_image_as_tensor
@@ -170,18 +166,25 @@ def _decode_image(source, pixels_left):
     pixels_left -= image.width * image.height
     if pixels_left < 0:
         raise ValueError("Too many image pixels")
-    if not is_pil_image:
-        # The processor accepts encoded bytes as a data URL. Pass the exact bytes
-        # we checked so its decoder handles EXIF just as it does for a file path.
-        encoded = base64.b64encode(source.getbuffer()).decode("ascii")
-        image = f"data:image/{image.format.lower()};base64,{encoded}"
+    if is_pil_image:
+        return _pil_rgb(ImageOps.exif_transpose(image)), pixels_left
+
+    # Feed the verified bytes to the checkpoint's own decoder. Its EXIF
+    # behavior differs across the two supported Transformers releases.
+    encoded = base64.b64encode(source.getbuffer()).decode("ascii")
     try:
-        return load_image_as_tensor(image), pixels_left  # RGB [3, height, width]
+        pixels = load_image_as_tensor(f"data:image/{image.format.lower()};base64,{encoded}")
+        if pixels.dtype == torch.uint16:
+            # The processor divides by 255. Scale all 16 bits before normalization.
+            from torchvision.transforms.v2.functional import to_dtype
+
+            pixels = to_dtype(pixels, torch.uint8, scale=True)
+        return pixels, pixels_left
     except RuntimeError as error:
         raise ValueError("Unreadable image") from error
 
 
-def _decode_video(source, video_processor, pixels_left):
+def _decode_video(source, video_processor, pixels_left, frames_left, decode_pixels_left):
     """Use Qwen's frame sampler, preserving original timestamps for the template."""
     import av
     from transformers.video_utils import VideoMetadata
@@ -193,12 +196,15 @@ def _decode_video(source, video_processor, pixels_left):
             isinstance(frame, Image.Image) for frame in source
         ):
             raise ValueError("A video needs 2 to 768 PIL frames")
+        if frame_count > frames_left:
+            raise ValueError("Too many video frames in one request")
         if any(frame.size != source[0].size for frame in source):
             raise ValueError("All sampled video frames must have the same dimensions")
         if frame_count * source[0].width * source[0].height > pixels_left:
             raise ValueError("Too many video pixels")
-        frames = [frame if frame.mode == "RGB" else frame.convert("RGB") for frame in source]
-        return frames, VideoMetadata(frame_count, fps=24, frames_indices=list(range(frame_count)))
+        frames = [_pil_rgb(frame) for frame in source]
+        metadata = VideoMetadata(frame_count, fps=24, frames_indices=list(range(frame_count)))
+        return frames, metadata, 0  # Already decoded.
 
     # Inspect the stream before allocating RGB frames. Opening an in-memory
     # MP4 explicitly prevents a playlist from resolving arbitrary URLs.
@@ -211,7 +217,7 @@ def _decode_video(source, video_processor, pixels_left):
         # changing both which frames Qwen samples and the timestamps it writes.
         duration_seconds = float(stream.duration * stream.time_base) if stream.duration else 0
         fps = stream.frames / duration_seconds if duration_seconds > 0 else stream.average_rate
-        if not fps or fps < 0 or not 2 <= stream.frames <= 3600:
+        if not fps or fps < 0 or not 2 <= stream.frames <= frames_left:
             raise ValueError("Expected a short MP4 with frame count and frame rate")
         metadata = VideoMetadata(total_num_frames=stream.frames, fps=float(fps))
         sampled_indices = video_processor.sample_frames(metadata=metadata).tolist()
@@ -221,8 +227,19 @@ def _decode_video(source, video_processor, pixels_left):
         # PyAV updates the stream's dimensions as it decodes. Every frame
         # must match the dimensions used to reserve this clip's pixel budget.
         initial_width, initial_height = stream.codec_context.width, stream.codec_context.height
-        if sample_count * initial_height * initial_width > pixels_left:
+        # Sampling sparsely reduces RGB memory, but the decoder still visits
+        # every frame up to the last requested index, including frame zero.
+        frame_pixels = initial_width * initial_height
+        decoded_pixels = (sampled_indices[-1] + 1) * frame_pixels
+        if decoded_pixels > decode_pixels_left:
+            raise ValueError("Video decoding pixel limit exceeded. Use a shorter or smaller clip.")
+        if sample_count * frame_pixels > pixels_left:
             raise ValueError("Too many video pixels. Use a shorter or smaller clip.")
+        # Frame threading decodes independent work in parallel while PyAV
+        # yields frames in presentation order. Bound extra frames in flight
+        # by the number already covered by the sampled pixel budget.
+        stream.codec_context.thread_count = min(16, sample_count)
+        stream.codec_context.thread_type = "AUTO"
         frames = []
         for frame_index, frame in enumerate(container.decode(stream)):
             if (frame.width, frame.height) != (initial_width, initial_height):
@@ -244,7 +261,7 @@ def _decode_video(source, video_processor, pixels_left):
         if len(frames) != sample_count:
             raise ValueError("Incomplete video")
         metadata.frames_indices = sampled_indices
-        return frames, metadata
+        return frames, metadata, decoded_pixels
 
 
 class PromptEncoder:
@@ -262,8 +279,9 @@ class PromptEncoder:
         thinking = options.get("enable_thinking", True)
         if not isinstance(thinking, bool):
             raise ValueError("enable_thinking must be a boolean")
-        if not thinking and "reasoning_effort" in options:
-            raise ValueError("Cannot set reasoning_effort with thinking disabled")
+        if "preserve_thinking" in options and not isinstance(options["preserve_thinking"], bool):
+            raise ValueError("preserve_thinking must be a boolean")
+        validate_reasoning_effort(thinking, options.get("reasoning_effort"))
         if thinking and isinstance(self.tokenizer, Qwen3_5Tokenizer):
             options["enable_thinking"] = True
             options.setdefault("reasoning_effort", "medium")
@@ -277,6 +295,26 @@ class PromptEncoder:
             return self.tokenizer.encode(prompt)
 
         options = self.resolve_chat_options(**options)
+        # Both HTTP response forms carry raw model text. When that reply is
+        # sent back, Qwen expects reasoning and answer in separate fields.
+        # Normalize the entire history before dispatching a mixed media chat.
+        from transformers import Qwen3_5Tokenizer
+
+        if isinstance(self.tokenizer, Qwen3_5Tokenizer):
+            prompt = list(prompt)
+            for index, turn in enumerate(prompt):
+                if (
+                    turn["role"] == "assistant"
+                    and turn.get("reasoning_content") is None
+                    and isinstance(turn["content"], str)
+                    and "</think>" in turn["content"]
+                ):
+                    reasoning, _, answer = turn["content"].partition("</think>")
+                    prompt[index] = {
+                        **turn,
+                        "reasoning_content": reasoning.removeprefix("<think>"),
+                        "content": answer,
+                    }
         text_messages = []
         for message in prompt:
             content = message["content"]
@@ -349,10 +387,10 @@ class PromptEncoder:
         # Compute all three axes before chunking, as a chunk can start mid-image.
         # Transformers returns positions [3, batch, tokens] and offsets [batch, 1].
         # We encode one chat, so remove the batch axis from its IDs and positions.
-        positions, position_delta = Qwen3_5Model.get_rope_index(self, **inputs)
+        positions, rope_delta = Qwen3_5Model.get_rope_index(self, **inputs)
         input_ids = inputs.pop("input_ids")[0].tolist()
         inputs.pop("attention_mask", None)
-        prompt = MediaPrompt(input_ids, positions[:, 0], int(position_delta.item()), dict(inputs))
+        prompt = MediaPrompt(input_ids, positions[:, 0], int(rope_delta.item()), dict(inputs))
         prompt.validate(self.config)
         return prompt
 
@@ -366,7 +404,8 @@ class PromptEncoder:
         """Separate text and media. Only placeholder types enter the template."""
         conversation, video_metadata = [], []
         images, videos = [], []
-        pixels_left = MAX_PIXELS
+        pixels_left, frames_left = MAX_PIXELS, MAX_VIDEO_FRAMES
+        decode_pixels_left = MAX_DECODE_PIXELS
         for message in messages:
             template_parts = []
             content = message.get("content") if isinstance(message, dict) else None
@@ -393,7 +432,11 @@ class PromptEncoder:
                     images.append(image)
                 else:
                     video_processor = self.processor.video_processor
-                    frames, clip_metadata = _decode_video(source, video_processor, pixels_left)
+                    frames, clip_metadata, decoded_pixels = _decode_video(
+                        source, video_processor, pixels_left, frames_left, decode_pixels_left
+                    )
+                    decode_pixels_left -= decoded_pixels
+                    frames_left -= clip_metadata.total_num_frames
                     pixels_left -= sum(frame.width * frame.height for frame in frames)
                     videos.append(frames)
                     video_metadata.append(clip_metadata)

@@ -22,16 +22,16 @@ const modeTitles = {greedy: "Greedy", sampling: "Temperature 1"};
 const pairs = {
   transformers: ["transformers", "nanosgl"],
   sglang: ["nanosgl", "sglang"],
-  independent: ["transformers", "sglang"]
+  "transformers-sglang": ["transformers", "sglang"]
 };
-const titles = {france: "France", "kv-cache": "KV cache", "financial-report": "Financial report",
-  mallard: "Mallard", PIA26811: "Phobos transit", candy: "Candy"};
-const credits = {mallard: "Jon Sullivan · PD Photo.org", PIA26811: "PIA26811 · NASA/JPL-Caltech/ASU/MSSS/SSI",
+const titles = {france: "France", "kv-cache": "KV cache", alice: "Alice in Wonderland",
+  mallard: "Mallard", "border-collie": "Border collie", candy: "Candy"};
+const credits = {mallard: "Jon Sullivan · PD Photo.org", "border-collie": "linoyts · Hugging Face",
   candy: "Hugging Face · Documentation images"};
 const icons = {
   france: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM2 12h20M12 2q-9 10 0 20 9-10 0-20Z",
   "kv-cache": "m2 7 10-5 10 5-10 5Zm0 5 10 5 10-5M2 17l10 5 10-5",
-  "financial-report": "M5 2h10l4 4v16H5ZM9 17v-3m3 3V9m3 8v-5",
+  alice: "M5 2h10l4 4v16H5ZM9 17v-3m3 3V9m3 8v-5",
   arrow: "m9 5 7 7-7 7", next: "M4 12h16m-7-7 7 7-7 7", close: "M6 6l12 12m0-12L6 18",
   check: "m5 12 5 5 9-10", split: "M3 6h5c6 0 4 12 10 12h3m-3-3 3 3-3 3M3 18h5c6 0 4-12 10-12h3m-3-3 3 3-3 3",
   copy: "M8 8h13v13H8zM3 16V3h13"
@@ -45,10 +45,11 @@ const sum = values => values.reduce((total, value) => total + value, 0);
 const formatScore = value => value === 0 ? "0" : Math.abs(value) < .0001 ? value.toExponential(3) : value.toFixed(6);
 const $ = selector => document.querySelector(selector);
 const joinHTML = (values, render) => values.map(render).join("");
+const END_THINKING_ID = 248069; // Qwen </think>
 const engineLabel = library => `<span class="engine ${library}">${labels[library]}</span>`;
 function reasoningCount(trace) {
   if (!trace) return -1;
-  return inkling ? trace.reasoning_tokens ?? -1 : trace.generated_ids.indexOf(248069); // </think>
+  return inkling ? trace.reasoning_tokens ?? -1 : trace.generated_ids.indexOf(END_THINKING_ID);
 }
 const renderJSON = value => `<pre>${escapeHTML(JSON.stringify(value, null, 2))}</pre>`;
 
@@ -125,7 +126,7 @@ function mediaPath(input) {
 function thumbnail(input) {
   const path = mediaPath(input);
   if (!path) return `<span class="thumb">${icon(input)}</span>`;
-  return input === "PIA26811" ? `<video class="thumb" muted playsinline preload="auto" src="${path}#t=0.25"></video>`
+  return input === "border-collie" ? `<video class="thumb" muted playsinline preload="auto" src="${path}#t=0.25"></video>`
     : `<img class="thumb ${input}" src="${path}" alt="">`;
 }
 
@@ -236,11 +237,15 @@ function renderScoreCells(rows) {
   }
   const first = scored[0];
   const link = linkTo({page:"tokens", input:first.example_name, seed:first.seed, source:"compare", score:0});
+  // At the first divergent token, compare both rankings on the same
+  // history. Target errors stop one position sooner.
+  const ranked = row => row.distribution_positions ?? row.positions;
+  const predictions = sum(scored.map(ranked));
   const klField = getComparisons().some(row => row.full_kl_mean != null) ? "full_kl_mean" : "kl_mean";
   const mean = scored.every(row => row[klField] != null)
-    ? formatScore(sum(scored.map(row => row[klField] * row.positions)) / positions) : "—";
+    ? formatScore(sum(scored.map(row => row[klField] * ranked(row))) / predictions) : "—";
   return `<td data-label="Exact log-probs"><a href="${link}">${ratio(sum(scored.map(row => row.exact_logprobs)), positions)}</a></td>
-    <td data-label="Exact top 5">${ratio(sum(scored.map(row => row.top5_exact)), positions)}</td>
+    <td data-label="Exact top 5">${ratio(sum(scored.map(row => row.top5_exact)), predictions)}</td>
     <td data-label="Max |Δ| (nats)">${formatScore(Math.max(...scored.map(row => row.max)))}</td>
     <td data-label="${klField === "full_kl_mean" ? "Mean full KL" : "Mean KL bound"}">${mean}</td>`;
 }
@@ -252,7 +257,7 @@ function renderOverview() {
   const fixed = rows.filter(row => row.expected !== null);
   const allCorrect = fixed.length > 0 && fixed.every(row => [left, right].every(library =>
     getRun(library, row.example_name, row.seed).answer === row.expected));
-  const accuracy = !fixed.length ? "Open-ended question." : allCorrect
+  const accuracy = !fixed.length ? "No fixed answer for this question." : allCorrect
     ? `Both libraries answered ${fixed.length}/${fixed.length} fixed questions correctly.`
     : [left, right].map(library => {
       const correct = fixed.filter(row => getRun(library, row.example_name, row.seed).answer === row.expected);
@@ -260,16 +265,27 @@ function renderOverview() {
     }).join(" ");
   const identical = rows.filter(row => row.same_ids).length;
   const scored = rows.filter(row => row.positions).length;
-  const coverage = sampled ? (view.pair === "transformers"
-    ? "Scores use Transformers reply tokens. nanosgl replays them separately when its independent reply differs."
-    : "SGLang generated independent samples. Scores use identical histories.")
-    : "Scores cover identical histories and targets. The first reply token is a prefill prediction.";
-  const setup = evidence.local ? "Local run" : "RTX PRO 6000 Blackwell";
+  let coverage;
+  if (view.pair === "transformers") {
+    coverage = (sampled ? "Scores cover generated tokens." : "Scores cover prompt and reply tokens.") +
+      (rows.some(row => row.replayed) ? " When replies differ, nanosgl scores the Transformers continuation in a separate replay." : " All scores come from independent generation.");
+  } else if (inkling) {
+    coverage = "Scores use matching prompt layouts and the same target tokens. Image features can differ.";
+  } else {
+    coverage = sampled ? "SGLang drew independent samples with no replay."
+      : "Target scores cover shared text prefixes. Rankings and KL include the first different decision. Visual scores remain unverified.";
+  }
+  const setup = escapeHTML(getRun("nanosgl").environment?.gpu ?? "GPU unrecorded");
+  const execution = inkling ? "Offline" : evidence.execution_mode === "serving" ? "Experimental paged" : "Default eager";
+  const fullRows = rows.filter(row => row.exact_vocab_rows != null);
+  const fullCoverage = fullRows.length ? `<p class="caption"><strong>Full vocabulary</strong> ·
+    ${ratio(sum(fullRows.map(row => row.exact_vocab_rows)), sum(fullRows.map(row => row.positions)))} rows identical across
+    ${count(fullRows[0].vocab_size)} entries each · Maximum KL ${formatScore(Math.max(...fullRows.map(row => row.full_kl_max)))} nats.</p>` : "";
   const effort = getRun("transformers").request.thinking_config.reasoning_effort;
   const fullKL = rows.some(row => row.full_kl_mean != null);
   const sglangRows = getComparisons("sglang");
   const precision = inkling && sglangRows.length ? "BF16 and native mixed precision" : "BF16";
-  return heading(escapeHTML(modelName) + " parity", `${precision} &nbsp; · &nbsp; ${setup} <span class="metadata">${escapeHTML(effort)} reasoning &nbsp; · &nbsp; Single request</span>`) +
+  return heading(escapeHTML(modelName) + " parity", `${precision} &nbsp; · &nbsp; ${execution} &nbsp; · &nbsp; ${setup} <span class="metadata">${escapeHTML(effort)} reasoning &nbsp; · &nbsp; Single request</span>`) +
     `<section class="panel hero"><div class="summaries"><h2>Identical replies</h2>
      <p>Every generated token, including reasoning</p>
      ${renderSummary("transformers")}${sglangRows.length ? renderSummary("sglang") :
@@ -277,7 +293,7 @@ function renderOverview() {
      ${sampled ? renderReasoningChart() : renderErrorChart()}</section>
      <div class="section-title"><h2>Results by input</h2>${pairSelector()}</div>
      <p class="finding">${icon(allCorrect ? "check" : "split")} <span><strong>${accuracy}</strong> ${sampled ?
-       "Each library sampled independently." : rows.length > fixed.length ? "The KV cache explanation is open ended." : ""}</span></p>
+       "Each library sampled independently." : fixed.length && rows.length > fixed.length ? "The KV cache explanation is open ended." : ""}</span></p>
      <div class="panel scroll"><table class="overview"><thead><tr>
        <th>Input</th><th>Expected answer</th><th>Identical replies</th><th>Exact log-probs</th>
        <th>Exact top 5</th><th>Max |Δ| (nats)</th><th>${fullKL ? "Mean full KL" : "Mean KL bound"}</th><th aria-label="Inspect"></th>
@@ -291,12 +307,13 @@ function renderOverview() {
          <td data-label="Expected answer">${expected === null ? '<span class="muted">Open ended</span>' : escapeHTML(expected)}</td>
          <td data-label="Identical replies"><span class="status ${matches === group.length ? "yes" : "no"}">${icon(matches === group.length ? "check" : "split")}${matchesLabel}</span></td>
          ${renderScoreCells(group)}<td>${icon("arrow")}</td></tr>`;
-     })}</tbody><tfoot><tr><th>All inputs</th><td></td><td data-label="Identical replies">${ratio(identical, rows.length)}</td>
+     })}</tbody><tfoot><tr><th>Measured inputs</th><td></td><td data-label="Identical replies">${ratio(identical, rows.length)}</td>
      ${renderScoreCells(rows)}<td></td></tr></tfoot></table></div>
+     ${fullCoverage}
      <p class="caption">${scored} of ${rows.length} replies have comparable scores. ${coverage}
        ${right === "sglang" && rows.some(row => row.replayed) ? "SGLang replays score the supplied sequence as a prefill request." : ""}
        ${scored ? `KL(${labels[left]} ‖ ${labels[right]}) is ${fullKL ? "computed over the full vocabulary" : "a lower bound based on the top five"} in nats.` : ""}
-       ${inkling && inputs.includes("PIA26811") ? "Phobos uses eight frames sampled from the clip." : ""}</p>
+       ${inkling && inputs.includes("border-collie") ? "The border collie prompt uses eight frames sampled from the clip." : ""}</p>
      <details class="panel"><summary>All metrics · ${labels[left]} vs ${labels[right]}</summary>
        ${renderMetrics(rows)}</details>`;
 }
@@ -308,8 +325,9 @@ function renderMetrics(rows) {
     complete: "Complete replies", reference_replayed: "Left replayed", replayed: "Right replayed", prompt_ids_match: "Same reported prompt IDs", prompt_tokens: "Prompt tokens", positions: "Targets", prefill: "Prefill", decode: "Decode",
     exact_logprobs: "Exact log-probs", mean: "Mean |Δ|", median: "Median |Δ|", max: "Max |Δ|",
     prefill_max: "Max prefill |Δ|", decode_max: "Max decode |Δ|", first_logprob_mismatch: "First score difference",
-    top1: "Same top 1", same_top: "Top 1 fraction", top5_exact: "Exact top 5", top5_shared: "Shared top 5 IDs",
+    distribution_positions: "Ranked predictions", top1: "Same top 1", same_top: "Top 1 fraction", top5_exact: "Exact top 5", top5_shared: "Shared top 5 IDs",
     top5_mean: "Mean top 5 |Δ|", top5_max: "Max top 5 |Δ|", flip_max: "Max flip margin",
+    vocab_size: "Vocabulary width", exact_vocab_rows: "Exact vocabulary rows",
     full_kl_mean: "Mean full KL", full_kl_max: "Max full KL",
     raw_logits: "Logits", exact_logits: "Exact logits", logit_max: "Max logit |Δ|",
     kl_mean: "Mean KL lower bound", kl_max: "Max KL lower bound", shared_generated_prefix: "Shared reply prefix"
@@ -324,7 +342,7 @@ function renderMetrics(rows) {
     <div class="scroll metric-grid"><table class="metrics"><thead><tr><th>Metric</th>
     ${joinHTML(rows, row => `<th scope="col"><a href="${linkTo({page:"inputs", input:row.example_name, seed:row.seed})}">${titles[row.example_name]}${row.seed === null ? "" : "<br>Seed " + row.seed}</a></th>`)}</tr></thead>
     <tbody>${joinHTML(metrics, field => `<tr><th scope="row">${fields[field]}</th>
-      ${joinHTML(rows, row => `<td>${format(row[field])}</td>`)}</tr>`)}</tbody></table></div>`;
+      ${joinHTML(rows, row => `<td>${format(field === "distribution_positions" ? row[field] ?? row.positions : row[field])}</td>`)}</tr>`)}</tbody></table></div>`;
 }
 
 function renderControls() {
@@ -339,16 +357,16 @@ function renderPrompt(request) {
   const user = request.messages.at(-1).content.at(-1).text;
   const system = request.messages.find(message => message.role === "system");
   const template = getRun("transformers").prompt_ids.map(id => evidence.tokens[id]).join("");
-  const prompt = input === "financial-report" ?
-    `<p>${escapeHTML(user.split("\n\n").at(-1))}</p><details><summary>Read complete financial report and question</summary><pre>${escapeHTML(user)}</pre></details>`
+  const prompt = input === "alice" ?
+    `<p>${escapeHTML(user.split("\n\n").at(-1))}</p><details><summary>Read chapters I–V and the question</summary><pre>${escapeHTML(user)}</pre></details>`
     : `<p>${escapeHTML(user)}</p>`;
-  return `<section class="panel prompt">${path ? `<figure>${input === "PIA26811"
-      ? `<video src="${path}" controls playsinline preload="auto" aria-label="Phobos transit"></video>`
+  return `<section class="panel prompt">${path ? `<figure>${input === "border-collie"
+      ? `<video src="${path}" controls playsinline preload="auto" aria-label="Border collie running"></video>`
       : `<button class="preview" aria-label="Enlarge photo"><img src="${path}" alt="${titles[input]}"></button>`}
       <figcaption>${credits[input]}</figcaption></figure>` : ""}
     <div>${system ? `<h3>System</h3><p>${escapeHTML(system.content)}</p>` : ""}
     <h3>User</h3>${prompt}
-    ${request.video_frame_indices ? `<p><strong>${request.video_frame_indices.length} still images</strong> · Frames ${request.video_frame_indices.join(", ")} in chronological order. The player shows the original clip.</p>` : ""}<p class="muted">Expected answer &nbsp; <strong>${escapeHTML(getComparison().expected ?? "Open ended")}</strong></p>
+    ${request.video_frame_indices ? `<p><strong>${request.video_frame_indices.length} still images</strong> · Frames ${request.video_frame_indices.join(", ")} in chronological order. The thumbnails below are reduced previews. The player shows the original full-resolution clip.</p>` : ""}<p class="muted">Expected answer &nbsp; <strong>${escapeHTML(getComparison().expected ?? "Open ended")}</strong></p>
     <details><summary>Full Transformers prompt after preprocessing</summary><pre>${escapeHTML(template)}</pre></details>
     ${request.video_frame_indices ? `<div class="frames">${joinHTML(request.video_frame_indices, index =>
       `<button class="preview" aria-label="Enlarge frame ${index}"><img src="${evidence.frames[index]}" alt="Frame ${index}">${index}</button>`)}</div>` : ""}
@@ -434,16 +452,19 @@ function scoreCoverage(row) {
   if (row.reference_replayed)
     return "nanosgl replayed the Transformers reply to match the history scored by SGLang.";
   if (row.shared_generated_prefix !== undefined && !row.same_ids)
-    return `Comparison stops after ${row.shared_generated_prefix} matching generated tokens. Select a single library to continue.`;
+    return `Targets end after ${row.shared_generated_prefix} matching generated tokens. ` +
+      (row.distribution_positions > row.positions
+        ? `Rank and KL metrics include the next prediction (score ${row.positions}). ` : "") +
+      "Select a single library to inspect the remaining tokens.";
   return "The first generated token is a prefill target. Cached decode starts at the second generated token.";
 }
 
-function renderContext(ids, position, clipped = new Set()) {
+function renderContext(ids, position, hashedMediaPositions = new Set()) {
   const first = Math.max(0, position - 16);
   const last = Math.min(ids.length, position + 10);
   const words = joinHTML(ids.slice(first, last), (id, offset) => {
     const index = first + offset;
-    const token = clipped.has(index) ? "[visual]" : escapeHTML(evidence.tokens[id]);
+    const token = hashedMediaPositions.has(index) ? "[visual]" : escapeHTML(evidence.tokens[id]);
     return index === position ? `<mark>${token}</mark>` : token;
   });
   return (first ? "…" : "") + words + (position === ids.length ? "<mark>End</mark>" : "") + (last < ids.length ? "…" : "");
@@ -451,6 +472,11 @@ function renderContext(ids, position, clipped = new Set()) {
 
 function tokenText(id) {
   return escapeHTML(evidence.tokens[id].replaceAll(" ", "·").replaceAll("\n", "↵").replaceAll("\t", "⇥"));
+}
+
+function renderRanking(library, [candidates, values], id) {
+  return `<div>${engineLabel(library)}${joinHTML(candidates, (token, rank) =>
+    `<div class="candidate ${library} ${token === id ? "actual" : ""}" style="--probability:${100*Math.exp(values[rank])}%" title="ID ${token} · ${(100*Math.exp(values[rank])).toPrecision(4)}%"><code>${tokenText(token)}</code><span>${formatScore(values[rank])}</span></div>`)}</div>`;
 }
 
 function renderTokens() {
@@ -461,11 +487,21 @@ function renderTokens() {
   for (const library of libraries) sources[library] = labels[library] + " only";
   const single = libraries.includes(view.source);
   const notice = single ? "Independent generation. All available scores are shown for this library alone."
-    : view.source === "prefix" ? "Independent generations. Scores stop before the first different token." : scoreCoverage(comparison);
+    : view.source === "prefix" ? "Independent generations. Target scores stop before the first different token." : scoreCoverage(comparison);
   const scores = view.source === "prefix" ? comparison.free_prefix : comparison;
+  const showKL = !single && scores.full_kl_max > 0 && comparedScores(scores)[1]?.full_kl;
   return heading("Token explorer", "Target log-probabilities and ordered top-five predictions, in nats.") +
     `<div class="section-title token-controls">${renderControls()}${select("source", sources, "Score source")}</div>
     <p class="notice">${notice} <a href="${linkTo({page:"inputs"})}">Inspect replies ${icon("next")}</a></p>
+    ${!single && scores.distribution_positions > scores.positions ?
+      `<details class="panel">
+        <summary>Score ${scores.positions} · First different reply token</summary>
+        <p>Both engines saw the same tokens up to this point. Each column highlights the token its engine chose. Because the targets differ, only the rankings and KL bound use this row.</p>
+        <div class="rankings">${joinHTML(pairs[view.pair], library => {
+          const trace = getRun(library);
+          return renderRanking(library, trace.top5[scores.positions], trace.generated_ids[comparison.shared_generated_prefix]);
+        })}</div>
+      </details>` : ""}
     ${!single && !scores.positions ? `<div class="panel detail"><h2>Single-library scores</h2><div class="row">${joinHTML(libraries,
       library => `<a href="${linkTo({source:library})}">${engineLabel(library)} ${icon("next")}</a>`)}</div></div>` :
       `<div class="panel explorer">
@@ -476,11 +512,11 @@ function renderTokens() {
             <option value="prompt">Prompt only</option><option value="reply">Reply only</option>
             <option value="prefill">Prefill</option><option value="decode">${view.source === "compare" && view.pair !== "transformers" && comparison.replayed ? "Reference decode" : "Cached decode"}</option>
             ${single ? "" : '<option value="error">Log-prob differs</option><option value="flip">Top 1 differs</option><option value="top5">Top 5 differs</option>'}
-            ${!single && scores.full_kl_max > 0 ? '<option value="kl">Full KL differs</option>' : ""}
+            ${showKL ? '<option value="kl">Full KL differs</option>' : ""}
           </select>
           <form id="jump"><input id="index" type="number" min="0" placeholder="Index" aria-label="Score index" required><button>Go</button></form>
           ${!single && scores.max > 0 ? '<button data-peak="error">Largest |Δ| in view</button>' : ""}
-          ${!single && scores.full_kl_max > 0 ? '<button data-peak="kl">Largest KL in view</button>' : ""}
+          ${showKL ? '<button data-peak="kl">Largest KL in view</button>' : ""}
           <button id="generation">First reply token</button>
           <button id="answer">Final answer</button>
         </div>
@@ -509,18 +545,18 @@ function bindExplorer() {
   const results = single ? [trace] : comparedScores(comparison);
   const [reference, candidate] = results;
   const length = single ? trace.logprobs.length : comparison.positions;
-  const clipped = new Set(trace.coverage?.clipped_visual_prompt_positions);
+  const hashedMediaPositions = new Set(trace.coverage?.clipped_visual_prompt_positions);
   const firstReply = reference.logprobs.length - reference.generated_ids.length;
   const offset = trace.prompt_ids.length - firstReply;
   const ids = trace.prompt_ids.concat(reference.generated_ids);
   if (single && trace.coverage?.visual_target_id) {
-    for (const index of clipped) ids[index] = trace.coverage.visual_target_id;
-    clipped.clear();
+    for (const index of hashedMediaPositions) ids[index] = trace.coverage.visual_target_id;
+    hashedMediaPositions.clear();
   }
   const sglangPrefill = !single && comparison.replayed && view.pair !== "transformers";
   const rows = Array.from({length}, (_, index) => {
     const id = ids[index + offset];
-    const hidden = clipped.has(index + offset);
+    const hidden = hashedMediaPositions.has(index + offset);
     const scores = results.map(result => result.logprobs[index]);
     const predictions = results.map(result => result.top5[index]);
     const error = single || hidden ? null : Math.abs(scores[0] - scores[1]);
@@ -595,7 +631,7 @@ function bindExplorer() {
     const target = index < firstReply ? `prompt[${index+offset}]` : `reply[${index-firstReply}]`;
     $("#prediction").innerHTML = `<div class="section-title"><h3 aria-live="polite">Score ${count(index)}</h3><span>${phase} · ${target}</span></div>
       ${index < firstReply ? `<p class="target-note">The prompt supplied this token. Each score measures its likelihood given only the preceding tokens.</p>` : ""}
-      <div class="context">${renderContext(ids, index+offset, clipped)}</div>
+      <div class="context">${renderContext(ids, index+offset, hashedMediaPositions)}</div>
       ${hidden ? '<p>SGLang replaced the visual placeholder with ID 0. Its target score is unavailable.</p>' :
         scores[0] == null || !predictions[0] ? '<p>The engine did not report a complete prediction at this position.</p>' :
         `<div class="row"><code class="target">${tokenText(id)}</code><span>Token ID ${id}</span></div>
@@ -603,11 +639,8 @@ function bindExplorer() {
          ${single ? "" : `<div><dt>Absolute error</dt><dd>${error}</dd></div>`}
          ${candidate?.full_kl ? `<div><dt>Full KL · nats</dt><dd>${candidate.full_kl[index]}</dd></div>` : ""}</dl>
          <div class="section-title"><h3>Top five predictions</h3><span>Bar length shows probability</span></div>
-         <div class="rankings">${joinHTML(engines, (library, column) => {
-           const [candidates, values] = predictions[column];
-           return `<div>${engineLabel(library)}${joinHTML(candidates, (token, rank) =>
-             `<div class="candidate ${library} ${token === id ? "actual" : ""}" style="--probability:${100*Math.exp(values[rank])}%" title="ID ${token} · ${(100*Math.exp(values[rank])).toPrecision(4)}%"><code>${tokenText(token)}</code><span>${formatScore(values[rank])}</span></div>`)}</div>`;
-         })}</div>
+         <div class="rankings">${joinHTML(engines, (library, column) =>
+           renderRanking(library, predictions[column], id))}</div>
          <details><summary>Full precision and top-five IDs</summary>${renderJSON(Object.fromEntries(engines.map((library, column) =>
            [library, {target_id:id, logprob:scores[column], top_ids:predictions[column][0], logprobs:predictions[column][1]}])))}</details>`}
       <div class="pager"><button data-position="${position-1}" ${position === 0 ? "disabled" : ""}>← Previous token</button>
@@ -671,39 +704,65 @@ function renderMethod() {
   const sampled = traces.find(trace => trace.request.seed !== null)?.request;
   const sampleSeeds = [...new Set((evidence.comparisons.sampling ?? []).map(row => row.seed))];
   const sglang = Object.entries(evidence.runs).find(([name]) => name.includes("/sglang-"))?.[1];
-  const modelFlag = inkling ? " --model inkling-2-mini" : "";
+  const environment = getRun("nanosgl").environment;
+  // The two reference libraries can use different packages at the same git commit.
+  const environments = new Map();
+  for (const {environment} of traces) {
+    if (environment) environments.set(JSON.stringify(environment), environment);
+  }
+  const serving = !inkling && evidence.execution_mode === "serving";
+  const modelFlag = inkling ? " --model thinkingmachines/Inkling-2-Mini" : serving ? " --serving" : "";
   const commands = {};
+  const examples = [...new Set(traces.map(trace => trace.request.example_name))];
+  const fullSuite = examples.length === Object.keys(titles).length;
+  const fullScores = rows => rows.every(row => row.full_kl_max != null);
+  if (!inkling && fullSuite && sampled && modes.length === 2 && sglang) {
+    commands["Run both modes and build a timestamped report"] = "python tests/run_parity.py --models Qwen/Qwen3.8-27B" +
+      modelFlag + " --max-new-tokens " + request.max_new_tokens +
+      (modes.every(mode => fullScores(evidence.comparisons[mode])) ? "" : " --no-full-kl") + " --seeds " + sampleSeeds.join(" ");
+  }
   for (const mode of modes) {
     const rows = evidence.comparisons[mode];
-    const inputFlag = new Set(rows.map(row => row.example_name)).size === 1 ? " example " + rows[0].example_name : "";
+    const names = [...new Set(rows.map(row => row.example_name))];
+    const inputFlag = names.length === 1 ? " example " + names[0]
+      : names.join(" ") === Object.keys(titles).join(" ") ? "" : " --examples " + names.join(" ");
     const sampleFlags = mode === "greedy" ? "" : " --temperature 1 --seeds " + sampleSeeds.join(" ");
     const budget = getRun("transformers", rows[0].example_name, rows[0].seed).request.max_new_tokens;
     const command = "python tests/parity.py" + inputFlag + modelFlag + " --max-new-tokens " + budget + sampleFlags;
-    commands[modeTitles[mode] + " · Transformers and nanosgl"] = (inkling ? "PYTORCH_ALLOC_CONF=expandable_segments:True " : "") + command;
-    if (getComparisons("sglang", mode).length)
-      commands[modeTitles[mode] + " · SGLang with saved references"] = (inkling ? 'PYTHONPATH="$PWD/.parity/inkling-sglang/site:$PWD/python:$PWD" ' : "") + command + " --libraries sglang --reuse transformers nanosgl";
+    const withSglang = getComparisons("sglang", mode).length > 0;
+    const title = modeTitles[mode];
+    commands[title + (inkling || !withSglang ? " · Transformers and nanosgl" : " · All three libraries")] =
+      (inkling ? "PYTORCH_ALLOC_CONF=expandable_segments:True " : "") + command +
+      (fullScores(rows) ? " --full-kl" : "") + (!inkling && withSglang ? " --libraries transformers nanosgl sglang" : "");
+    if (inkling && withSglang)
+      commands[title + " · SGLang with saved references"] = 'PYTHONPATH="$PWD/.parity/inkling-sglang/site:$PWD/python:$PWD" ' + command + " --libraries sglang --reuse transformers nanosgl";
+    if (!inkling)
+      commands[title + " · Rebuild the comparison from saved runs"] = command + " --reuse transformers nanosgl" + (withSglang ? " sglang" : "");
   }
-  const examples = new Set(traces.map(trace => trace.request.example_name));
-  const outputDirectory = inkling ? ".parity/inkling" : ".parity/qwen38";
-  const outputFlag = examples.size === 1 ? ` --output-dir ${outputDirectory}/${request.example_name}` : "";
-  commands["Rebuild the standalone HTML from saved comparisons"] = "python tests/build_parity_report.py" + modelFlag + outputFlag;
+  const outputDirectory = inkling ? ".parity/inkling" : serving ? ".parity/qwen38-serving" : ".parity/qwen38";
+  const outputFlag = " --output-dir " + outputDirectory + (examples.length === 1 ? "/" + request.example_name : "");
+  commands["Rebuild the standalone HTML from saved comparisons"] = "python tests/build_parity_report.py" + (inkling ? " --model inkling-2-mini" : "") + outputFlag;
   return `<div class="heading"><div><h1>Method & data</h1>
     <p>${count(traces.length)} independent generations · ${traces.filter(trace => trace.replay).length} additional replays · Single GPU</p></div></div>
     <section class="method panel"><aside>
     <h2>Run configuration</h2><dl>${joinHTML(Object.entries({
       Checkpoint: request.model, Revision: request.revision, Weights: inkling ? "NVFP4 and MXFP8 experts" : "BF16",
-      ...evidence.local ? {} : {GPU: "RTX PRO 6000 Blackwell", PyTorch: "2.14.1 · CUDA 13.2"},
+      "nanosgl mode": inkling ? "Offline" : serving ? "Serving" : "BF16 reference",
+      ...environment ? {GPU: environment.gpu, CUDA: environment.cuda, PyTorch: environment.packages.torch, Commit: environment.commit?.slice(0, 10)} : {},
       Transformers: getRun("transformers").version, SGLang: sglang?.version ?? "No data",
       "Reasoning effort": request.thinking_config.reasoning_effort, "Max new tokens": count(request.max_new_tokens),
       "EOS termination": "Enabled", ...sampled ? {Seeds:sampleSeeds.join(", ")} : {}
     }), ([key, value]) => `<div><dt>${key}</dt><dd>${escapeHTML(value)}</dd></div>`)}</dl>
+    ${environments.size ? `<details><summary>Trace environments</summary>${renderJSON([...environments.values()])}</details>` : ""}
+    ${sglang?.server_args ? `<details><summary>SGLang engine settings</summary>${renderJSON(sglang.server_args)}</details>` : ""}
     ${sampled ? `<h3>Sampling parameters</h3>${renderJSON(sampled.sampling)}` : ""}
     <button id="raw">Export all traces</button></aside>
     <article>
     <h2>What the numbers mean</h2>
     <p>Each engine receives the same messages. Transformers uses AutoProcessor and AutoModelForMultimodalLM with automatic device placement. ${sglang ? "SGLang uses its stock Engine." : ""} These runs test one request at a time.</p>
+    ${!inkling ? `<p>nanosgl uses ${serving ? "batched projections and paged FlashInfer decode" : "per-request projections, eager SDPA and PyTorch multinomial sampling"} with a 2,048-token prefill budget. It shares the template, processor, position builder, vision tower, FLA kernels, prompt scorer and SDPA prefill with Transformers. Matching scores cannot rule out a shared defect.</p>` : ""}
     ${inkling ? `<p>Transformers and nanosgl both expand the compressed expert weights to BF16. ${sglang ? "SGLang runs the original NVFP4 and MXFP8 expert computations with quantized activations. The same checkpoint can give different scores across these paths." : ""}</p>` : ""}
-    ${inkling ? "<p>Inkling accepts still images. All libraries receive the same eight frames in chronological order for Phobos. The video player shows the source clip. The request JSON lists the exact frame indices.</p>" : ""}
+    ${inkling && examples.includes("border-collie") ? "<p>Inkling accepts still images. All libraries receive the same eight frames in chronological order for the border collie. The report shows reduced previews. For the full-resolution frames, decode the original MP4 at the zero-based indices in the saved request.</p>" : ""}
     <h3>Identical replies and correct answers</h3>
     <p>Identical replies require every generated ID to match, including reasoning and EOS. Accuracy compares the final answer with the expected text after trimming whitespace. Capitalization counts. The KV cache explanation has no unique wording. ${inkling ? "Reasoning counts only the tokens within Inkling’s thinking messages." : "Reasoning counts tokens before the closing &lt;/think&gt; marker."}</p>
     <h3>Which scores can be compared?</h3>
@@ -712,17 +771,14 @@ function renderMethod() {
     ${inkling && sglang ? "<p>SGLang can report image placeholders as ID zero. The runner asks for the image token’s log-probability at those positions and verifies the prompt layout. This cannot certify identical image features. A SGLang replay scores the whole supplied sequence as a prefill request. Decode columns label the corresponding reference positions. Use “Compare shared prefix” to check original cached predictions before the first different reply token.</p>" : ""}
     <h3>Exact equality and uncertainty</h3>
     <p>Exact counts compare the saved values with no tolerance. Top one compares the first-ranked ID. Exact top five requires all five ordered IDs and scores. The flip margin measures how strongly two rankings favor different top choices.</p>
-    <p>KL(P ‖ Q) measures how much the next-token distribution changes from the left library P to the right library Q. Full KL sums p × (log p − log q) over the vocabulary. With only top-five scores, we bound the mass of missing predictions. A zero lower bound cannot prove equality. The overview weights each target equally across seeds.</p>
-    ${!inkling && !evidence.local ? `<h3>Findings from the published runs</h3>
-    <p>In <a href="${linkTo({page:"tokens", mode:"greedy", input:"france", pair:"independent", source:"compare", score:18})}">France at score 18</a>, Qwen’s reasoning template supplied the word <code> validate</code>. Both engines preferred <code> but</code>. Changing the rest of the prompt left the prediction unchanged. The 0.624664-nat score difference is already visible in the logits. Separate experiments found that layer 0 normalization and projection rounding each change this score. All 33 generated tokens matched.</p>
-    <p>In the published financial run all three engines answer 108000. The largest gap occurs inside the prompt. A direct Transformers forward pass reproduced all 9,951 prompt scores. SGLang reproduced its own prompt scores across five seeds. The operation that first diverges remains unknown.</p>
-    <p>SGLang reports placeholder IDs as zero and does not return processed visual tensors. Its video prompt contains 35 temporal pairs. The other two libraries form 36. Cross-library visual scores involving SGLang remain unverified.</p>` : ""}
+    <p>KL(P ‖ Q) measures how much the next-token distribution changes from the left library P to the right library Q. Full KL sums p × (log p − log q) over the vocabulary. With only top-five scores, we bound the mass of missing predictions. A zero lower bound cannot prove equality. The overview weights each scored distribution equally across seeds.</p>
+    ${!inkling && sglang ? "<p>SGLang visual scores are unverified because placeholder IDs are hidden and processed pixels are unavailable. For greedy text, rankings and the KL lower bound include the first different prediction because its preceding history still matches. Target errors stop before it. SGLang sampling runs are independent with no replay.</p>" : ""}
     <h2>Reproduce the report</h2><p>Run from the repository root in the project environment. Preserve input order when reproducing sampled runs.</p>
     ${inkling ? '<p>Follow the <a href="https://github.com/akjindal53244/nano-sglang/blob/feat/inkling-2-mini/tests/README.md#inkling-checkpoint-comparison">installation and checkpoint instructions</a> for each library first. Inkling requires a newer SGLang build than the Qwen suite.</p>' : ""}
     ${joinHTML(Object.entries(commands), ([name, command]) =>
       `<h3>${escapeHTML(name)}</h3><div class="command"><button aria-label="Copy command">${icon("copy")}</button><pre>${escapeHTML(command)}</pre></div>`)}
     <h3>Input sources</h3>
-    <p>Federal Reserve · February 2025 Monetary Policy Report. Mallard photo · Jon Sullivan, public domain. Phobos transit · NASA/JPL-Caltech/ASU/MSSS/SSI, PIA26811. Candy · Hugging Face documentation images.</p>
+    <p>Lewis Carroll · <a href="https://huggingface.co/datasets/rwcitek/gutenberg">Alice’s Adventures in Wonderland</a>. Border collie · <a href="https://huggingface.co/datasets/linoyts/repo-to-space-example-videos">linoyts</a>. Mallard · Jon Sullivan. Candy · <a href="https://huggingface.co/datasets/huggingface/documentation-images/blob/e1ea84a888f97c3a54652fc13f81f8802bf63077/p-blog/candy.JPG">Hugging Face documentation images</a> · <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>.</p>
     </article></section>`;
 }
 
@@ -749,7 +805,7 @@ function showExport() {
   $("#json").onclick = () => download(basename + ".json", rows);
   $("#csv").onclick = () => {
     const fields = [...new Set(rows.flatMap(Object.keys))];
-    const lines = rows.map(row => fields.map(field => '"' + String(row[field] ?? "").replaceAll('"','""') + '"').join(","));
+    const lines = rows.map(row => fields.map(field => '"' + (typeof row[field] === "object" && row[field] !== null ? JSON.stringify(row[field]) : String(row[field] ?? "")).replaceAll('"','""') + '"').join(","));
     download(basename + ".csv", [fields.join(","), ...lines].join("\r\n"));
   };
   $("#all").onclick = () => download(modelName.toLowerCase() + ".json", evidence);

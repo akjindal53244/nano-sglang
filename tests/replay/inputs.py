@@ -1,4 +1,4 @@
-"""Six real conversations, three with a system instruction."""
+"""Shared prompts and the checkpoint-specific template and stopping tokens."""
 
 from pathlib import Path
 
@@ -10,6 +10,20 @@ ROOT = Path(__file__).resolve().parents[2]
 INPUTS = ROOT / "docs/parity/inputs"
 
 thinking_config = {"enable_thinking": True, "reasoning_effort": "xhigh"}
+MODELS = {
+    MODEL: {
+        "revision": REVISION,
+        "thinking": thinking_config,
+        "eos_ids": (248046, 248044),
+        "end_thinking_id": 248069,
+    },
+    INKLING_MODEL: {
+        "revision": INKLING_REVISION,
+        "thinking": {"reasoning_effort": "xhigh"},
+        "eos_ids": (200006,),
+    },
+}
+
 SAMPLING_PARAMETERS = {
     "temperature": 1.0,
     "top_p": 0.95,
@@ -29,13 +43,12 @@ EXAMPLES = {
         "question": "Explain KV caching in one sentence.",
         "expected_answer": None,  # Many one-sentence explanations are valid.
     },
-    "financial-report": {
-        "system": "You are a financial analyst. Use only the report supplied by the user.",
-        "question": (INPUTS / "financial-report.txt").read_text(encoding="utf-8")
-        + "\n\nAccording to the report, by how many jobs did the average monthly pace of job gains "
-        "decrease from the first quarter of 2024 to the remainder of 2024? "
-        "Return only the integer, without commas or units.",
-        "expected_answer": "108000",
+    "alice": {
+        "system": "Use only the supplied chapters to answer the question.",
+        "question": (INPUTS / "alice.txt").read_text(encoding="utf-8")
+        + "\nHow many inches taller was Alice just after finishing the “DRINK ME” bottle in "
+        "Chapter I than the upright Caterpillar in Chapter V? Answer with the integer only.",
+        "expected_answer": "7",
     },
     "mallard": {
         "system": "Describe only what is visible in the photograph. Do not infer colors from the species.",
@@ -43,11 +56,10 @@ EXAMPLES = {
         "question": "What is the predominant color of the duck's bill? Answer with one word.",
         "expected_answer": "Yellow",
     },
-    "PIA26811": {
-        "media": INPUTS / "media/PIA26811.mp4",
-        "question": "Relative to the bright circular disk, does the dark silhouette travel upward "
-        "or downward? Answer only UP or DOWN.",
-        "expected_answer": "DOWN",
+    "border-collie": {
+        "media": INPUTS / "media/border_collie_running.mp4",
+        "question": "Does the dog run toward the camera or away from it? Answer only TOWARD or AWAY.",
+        "expected_answer": "TOWARD",
     },
     "candy": {
         "media": INPUTS / "media/candy.JPG",
@@ -91,7 +103,7 @@ def render_messages(request):
                 if index in indices
             ]
         if len(frames) != len(indices):
-            raise ValueError("Incomplete PIA26811 clip")
+            raise ValueError("Incomplete border collie clip")
         content[:1] = frames
     elif request["model"] == INKLING_MODEL and "media" in EXAMPLES[request["example_name"]]:
         from PIL import Image, ImageOps
@@ -104,20 +116,25 @@ def render_messages(request):
     return messages
 
 
-def prepare_generation_request(example_name, max_new_tokens, seed, model=MODEL):
+def trace_path(example_name: str, library: str, seed: int | None) -> Path:
+    """Path relative to a model's output directory, shared by generation, reuse and reporting."""
+    mode = "greedy" if seed is None else f"sample-{seed}"
+    return Path(example_name) / f"{library}-{mode}.json"
+
+
+def prepare_generation_request(example_name, max_new_tokens, seed, *, model=MODEL):
     """Describe the exact conversation and decoding parameters for this run."""
-    inkling = model == INKLING_MODEL
     request = {
         "model": model,
-        "revision": INKLING_REVISION if inkling else REVISION,
+        "revision": MODELS[model]["revision"],
         "example_name": example_name,
-        "thinking_config": {"reasoning_effort": "xhigh"} if inkling else thinking_config,
+        "thinking_config": MODELS[model]["thinking"],
         "messages": prepare_input_messages(example_name, relative_paths=True),
         "max_new_tokens": max_new_tokens,
         "seed": seed,
         "sampling": SAMPLING_PARAMETERS if seed is not None else {"temperature": 0},
     }
-    if inkling and example_name == "PIA26811":
-        # Eight frames in chronological order from the 861-frame source.
-        request["video_frame_indices"] = [round(i * 860 / 7) for i in range(8)]
+    if model == INKLING_MODEL and example_name == "border-collie":
+        # Inkling accepts still images. Include both endpoints of the 300-frame clip.
+        request["video_frame_indices"] = [round(i * 299 / 7) for i in range(8)]
     return request

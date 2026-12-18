@@ -97,13 +97,13 @@ def test_grid_and_decode_offset(media):
     assert prompt.inputs["image_grid_thw"].tolist() == [[1, 4, 6]]
     assert prompt.inputs["pixel_values"].shape == (24, 1536)
     start = prompt.input_ids.index(media.config.image_token_id)
-    assert (prompt.positions[:, start : start + 6] - start).tolist() == [
+    assert (prompt.rotary_positions[:, start : start + 6] - start).tolist() == [
         [0, 0, 0, 0, 0, 0],
         [0, 0, 0, 1, 1, 1],
         [0, 1, 2, 0, 1, 2],
     ]
-    assert prompt.delta == -3
-    assert prompt.positions[:, -1].tolist() == [len(prompt) - 4] * 3
+    assert prompt.rope_delta == -3
+    assert prompt.rotary_positions[:, -1].tolist() == [len(prompt) - 4] * 3
 
 
 def test_offline_chat_prepares_the_whole_batch_before_submission(media):
@@ -113,6 +113,7 @@ def test_offline_chat_prepares_the_whole_batch_before_submission(media):
     llm = object.__new__(LLM)
     llm.encoder, llm.tokenizer = media, media.tokenizer
     llm.scheduler = Mock(idle=True)
+    llm.scheduler.config.hf_config = media.config
     text_chat = [{"role": "user", "content": "Hello"}]
     image_chat = make_chat_messages({"type": "image", "image": Image.new("RGB", (96, 64), "red")})
     sampling_params = SamplingParams(max_tokens=2)
@@ -125,7 +126,7 @@ def test_offline_chat_prepares_the_whole_batch_before_submission(media):
     text_submission, image_submission = llm.scheduler.submit.call_args_list
     assert isinstance(text_submission.args[1], list)
     assert isinstance(image_submission.args[1], MediaPrompt)
-    assert image_submission.args[1].delta == -3
+    assert image_submission.args[1].rope_delta == -3
     llm.scheduler.config.hf_config = media.config
     with pytest.raises(ValueError):
         llm.generate([replace(image_submission.args[1], inputs={})], sampling_params)
@@ -147,7 +148,13 @@ def test_offline_chat_releases_pixels_after_prefill(media):
         llm.scheduler.idle = True
         return []
 
-    llm.scheduler = SimpleNamespace(idle=True, submit=submit, step=step)
+    llm.scheduler = SimpleNamespace(
+        idle=True,
+        submit=submit,
+        step=step,
+        plan_offline_batch=lambda: None,
+        config=SimpleNamespace(hf_config=media.config),
+    )
     chat = make_chat_messages({"type": "image", "image": Image.new("RGB", (64, 64))})
     llm.chat([chat, chat], SamplingParams())
 
@@ -193,17 +200,17 @@ def test_local_and_inline_files(media, tmp_path):
 
 
 def test_mp4_timestamps_use_presentation_duration(media):
-    """861 frames in 35.875 seconds gives 24 fps. PyAV reports 23.944 for this MP4."""
+    """The 300-frame clip spans 10.01 s. Qwen writes one timestamp per frame pair."""
     from tests.replay.inputs import EXAMPLES
 
-    clip = EXAMPLES["PIA26811"]["media"]
+    clip = EXAMPLES["border-collie"]["media"]
     local = media.encode(make_chat_messages({"type": "video", "video": clip}))
     inline = media.encode(
         make_chat_messages(make_inline_attachment("video/mp4", clip.read_bytes()))
     )
     assert local.input_ids == inline.input_ids
     rendered = media.processor.decode(local.input_ids)
-    assert "<0.2 seconds>" in rendered and "<35.8 seconds>" in rendered
+    assert "<0.3 seconds>" in rendered and "<9.7 seconds>" in rendered
 
 
 @pytest.mark.parametrize("orientation", [3, 6])  # 180° and 90° clockwise.
@@ -362,16 +369,16 @@ def test_malformed_processor_output(media):
     )
     for key, value in [
         ("pixel_values", prompt.inputs["pixel_values"][:-1]),
-        ("image_grid_thw", torch.tensor([[1, 3, 4]])),
+        ("image_grid_thw", torch.tensor([[1, 1, 16]])),  # Right area, no 2 × 2 groups.
         ("image_grid_thw", torch.tensor([[1, 2**32, 2**32]])),
         ("mm_token_type_ids", torch.zeros(1, len(prompt), dtype=torch.long)),
     ]:
         with pytest.raises(ValueError):
             replace(prompt, inputs={**prompt.inputs, key: value}).validate(media.config)
     with pytest.raises(ValueError):
-        replace(prompt, delta=prompt.delta + 1).validate(media.config)
+        replace(prompt, rope_delta=prompt.rope_delta + 1).validate(media.config)
     with pytest.raises(ValueError):
-        replace(prompt, positions=prompt.positions[:2]).validate(media.config)
+        replace(prompt, rotary_positions=prompt.rotary_positions[:2]).validate(media.config)
 
 
 def test_huge_video_grid_rejected_before_expanding_time_slices(media):
@@ -387,12 +394,67 @@ def test_grid_order_and_shared_pixel_budget(media, monkeypatch):
     images = [{"type": "image", "image": Image.new("RGB", size)} for size in [(64, 64), (96, 64)]]
     prompt = media.encode(make_chat_messages(*images))
     grid = prompt.inputs["image_grid_thw"]
-    with pytest.raises(ValueError, match="placeholders"):
-        replace(prompt, inputs={**prompt.inputs, "image_grid_thw": grid.flip(0)}).validate(
-            media.config
-        )
+    for invalid_grid in (grid.flip(0), grid[:1]):
+        inputs = {**prompt.inputs, "image_grid_thw": invalid_grid}
+        with pytest.raises(ValueError, match="placeholders"):
+            replace(prompt, inputs=inputs).validate(media.config)
     with pytest.raises(ValueError, match="eight"):
         media.encode(make_chat_messages(*images * 5))
     monkeypatch.setattr("nanosgl.media.MAX_PIXELS", 64 * 96)
     with pytest.raises(ValueError, match="image pixels"):
         media.encode(make_chat_messages(*images))
+
+
+def test_16bit_png_uses_the_processor_pixel_range():
+    from nanosgl.media import _decode_image
+
+    encoded = BytesIO()
+    Image.new("I;16", (64, 64), 40000).save(encoded, format="PNG")
+    pixels, remaining = _decode_image(encoded, 4096)
+    assert remaining == 0
+    assert pixels.dtype == torch.uint8 and pixels.shape == (3, 64, 64)
+    assert torch.all(pixels == 40000 // 256)
+
+
+def test_video_frame_budget_is_shared_across_attachments(media, monkeypatch):
+    monkeypatch.setattr("nanosgl.media.MAX_VIDEO_FRAMES", 5)
+    clip = {"type": "video", "video": [Image.new("RGB", (64, 64))] * 3}
+    with pytest.raises(ValueError, match="Too many video frames"):
+        media.encode(make_chat_messages(clip, clip))
+
+
+def test_offline_pil_16bit_pixels_match_encoded_images_and_frames(media):
+    from nanosgl.media import _decode_image
+
+    image = Image.new("I;16", (64, 64), 40000)
+    rgb = Image.new("RGB", image.size, (156,) * 3)
+    assert _decode_image(image, 4096)[0].tobytes() == rgb.tobytes()
+    video = make_chat_messages({"type": "video", "video": [image, image]})
+    frames = media._decode_attachments(video)[2][0]
+    assert all(frame.tobytes() == rgb.tobytes() for frame in frames)
+    assert image.getpixel((0, 0)) == 40000
+
+
+def test_mp4_decode_budget_counts_skipped_frames_across_clips(media, monkeypatch):
+    pixels = 64 * 64
+    data = encode_mp4([Image.new("RGB", (64, 64))] * 8, frame_rate=8)
+    clip = make_inline_attachment("video/mp4", data)
+    # Two sampled frames cost seven decoded frames. The eighth is never requested.
+    monkeypatch.setattr(
+        media.processor.video_processor, "sample_frames", lambda metadata: torch.tensor([0, 6])
+    )
+    monkeypatch.setattr("nanosgl.media.MAX_DECODE_PIXELS", 14 * pixels)
+    media._decode_attachments(make_chat_messages(clip, clip))
+    monkeypatch.setattr("nanosgl.media.MAX_DECODE_PIXELS", 14 * pixels - 1)
+    with pytest.raises(ValueError, match="decoding pixel limit"):
+        media._decode_attachments(make_chat_messages(clip, clip))
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_pixels_are_rejected(media, value):
+    prompt = media.encode(
+        make_chat_messages({"type": "image", "image": Image.new("RGB", (64, 64))})
+    )
+    prompt.inputs["pixel_values"][1, 100] = value
+    with pytest.raises(ValueError, match="Invalid image patches"):
+        prompt.validate(media.config)

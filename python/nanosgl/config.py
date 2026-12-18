@@ -3,14 +3,28 @@
 from __future__ import annotations
 
 import argparse
-import logging
 import os
 from dataclasses import dataclass, replace
 from functools import cached_property
+from typing import Literal, get_args
 
 import torch
 from nanosgl.distributed import DistributedInfo
 from transformers import AutoConfig, PretrainedConfig
+
+ReasoningEffort = Literal["low", "medium", "xhigh"]
+REASONING_EFFORTS = get_args(ReasoningEffort)
+
+
+def validate_reasoning_effort(enable_thinking, reasoning_effort):
+    """The CLI, HTTP and offline chat agree on which thinking settings can coexist."""
+    if reasoning_effort is None:
+        return
+    if enable_thinking is False:
+        raise ValueError("Cannot set reasoning_effort with thinking disabled")
+    if reasoning_effort not in REASONING_EFFORTS:
+        raise ValueError(f"Unknown reasoning_effort. Choose one of {REASONING_EFFORTS}")
+
 
 # Without an override, the number of query heads per KV head guides the choice.
 _TENSOR_CORE_OVERRIDE = os.getenv("NANOSGL_FLASHINFER_USE_TENSOR_CORES")
@@ -21,7 +35,7 @@ FLASHINFER_USE_TENSOR_CORES = (
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """The numbers a decoder is built from, read from a Transformers config."""
+    """Checkpoint geometry and the numerical mode used by decoder layers."""
 
     num_layers: int
     num_qo_heads: int  # Query and output heads, before splitting across ranks.
@@ -48,6 +62,8 @@ class ModelConfig:
     linear_key_head_dim: int = 0
     linear_value_head_dim: int = 0
     vision_config: PretrainedConfig | None = None
+    reference: bool = False
+    fp32_decoder: bool = False
 
     @property
     def is_qwen3_5(self) -> bool:
@@ -149,20 +165,8 @@ def _parse_hybrid_fields(text_config: PretrainedConfig) -> dict:
     ):
         raise ValueError("Unsupported GDN dimensions or convolution width")
 
-    layer_types = getattr(text_config, "layer_types", None)
-    full_attention_interval = getattr(text_config, "full_attention_interval", None)
-    if full_attention_interval is not None:
-        if full_attention_interval < 1:
-            raise ValueError("full_attention_interval must be positive")
-        expected_layer_types = [
-            "full_attention"
-            if (layer_index + 1) % full_attention_interval == 0
-            else "linear_attention"
-            for layer_index in range(text_config.num_hidden_layers)
-        ]
-        if layer_types is not None and list(layer_types) != expected_layer_types:
-            raise ValueError("layer_types disagrees with full_attention_interval")
-        layer_types = expected_layer_types
+    # Transformers expands full_attention_interval when layer_types is omitted.
+    layer_types = text_config.layer_types
     if (
         not layer_types
         or len(layer_types) != text_config.num_hidden_layers
@@ -223,12 +227,14 @@ class Config:
     # GPU execution. A page is the allocator's unit; attention may expose a
     # different page layout over the same physical K/V storage.
     attention_backend: str = "auto"
+    reference: bool | None = None  # Auto uses the accurate BF16 path for Qwen3.5.
     fp32_decoder: bool = False  # Expand one block at a time from BF16 storage.
     page_size: int = 1
     memory_ratio: float = 0.9  # Share of free GPU memory for weights, activations, and KV.
     max_running_req: int | None = None
     max_extend_tokens: int | None = None  # Prompt tokens per prefill batch.
     cache_type: str | None = None  # "naive" shares no prefixes.
+    offline_batching: bool = False  # LLM.generate can gather multiple SDPA histories at once.
     overlap: bool = True  # Schedule the next batch while the GPU runs this one.
     cuda_graph_bs: list[int] | None = None  # Decode batch sizes to capture; [] disables.
     max_seq_len_override: int | None = None
@@ -240,15 +246,12 @@ class Config:
     shell: bool = False
     served_model_name: str | None = None  # Public name before resolving a Hub snapshot.
     enable_thinking: bool | None = None
-    reasoning_effort: str | None = None
+    reasoning_effort: ReasoningEffort | None = None
     preserve_thinking: bool | None = None
 
     def __post_init__(self):
         """Reject values that no engine can run with."""
-        if self.reasoning_effort is not None and (
-            self.enable_thinking is False or self.reasoning_effort not in ("low", "medium", "xhigh")
-        ):
-            raise ValueError("reasoning_effort requires thinking and must be low, medium or xhigh")
+        validate_reasoning_effort(self.enable_thinking, self.reasoning_effort)
         if self.page_size < 1:
             raise ValueError("page_size must be positive")
         for name in (
@@ -279,34 +282,30 @@ class Config:
         """Choose capacity and cache policy once the checkpoint architecture is known."""
         model_config = self.model_config
         attention_backend, graph_batch_sizes = self.attention_backend, self.cuda_graph_bs
-        if self.fp32_decoder and (
+        reference = model_config.reference
+        if reference and self.fp32_decoder:
+            raise ValueError("Choose either --reference or --fp32-decoder")
+        if (reference or self.fp32_decoder) and (
             not model_config.is_qwen3_5
             or graph_batch_sizes
             or attention_backend not in ("auto", "sdpa")
         ):
-            raise ValueError("FP32 decoder requires Qwen3.5 with eager SDPA")
+            raise ValueError("Reference and FP32 modes require Qwen3.5 with eager SDPA")
         if model_config.is_qwen3_5:
             if self.dtype != torch.bfloat16:
                 raise ValueError("Qwen3.5 requires bfloat16 weights")
             if self.cache_type == "radix":
                 raise ValueError("Reusing KV pages requires a matching recurrent state. Use naive.")
-            # Eager SDPA matches the cached Transformers reference. Paged
-            # decode can accumulate larger BF16 differences on long prompts.
-            if attention_backend == "auto":
-                attention_backend = "sdpa,fi" if graph_batch_sizes else "sdpa"
-            elif attention_backend == "fi":
-                attention_backend = "sdpa,fi"  # Keep prompt attention on the reference path.
+            if reference or self.fp32_decoder:
+                attention_backend = "sdpa"
+            elif attention_backend in ("auto", "fi"):
+                attention_backend = "sdpa,fi"
             elif attention_backend not in ("sdpa", "sdpa,fi"):
                 raise ValueError("Qwen3.5 requires sdpa or sdpa,fi")
             if attention_backend == "sdpa":
                 if graph_batch_sizes:
                     raise ValueError("SDPA needs eager decode. Use sdpa,fi for CUDA graphs.")
                 graph_batch_sizes = []
-            else:
-                logging.getLogger(__name__).warning(
-                    "Qwen uses experimental sdpa,fi (SDPA prefill, FlashInfer decode). "
-                    "Use sdpa without graphs for the reference path."
-                )
         elif "sdpa" in attention_backend:
             raise ValueError("SDPA is currently supported for Qwen3.5 only")
 
@@ -325,6 +324,7 @@ class Config:
         return replace(
             self,
             attention_backend=attention_backend,
+            reference=reference,
             cuda_graph_bs=graph_batch_sizes,
             cache_type=self.cache_type or ("naive" if model_config.is_qwen3_5 else "radix"),
             max_running_req=self.max_running_req or (32 if model_config.is_qwen3_5 else 256),
@@ -343,17 +343,28 @@ class Config:
 
     @cached_property
     def model_config(self) -> ModelConfig:
-        """The decoder's shape, derived once from hf_config."""
-        return ModelConfig.from_hf(self.hf_config)
+        """Resolve the same numerical mode for direct model construction and Engine."""
+        model = ModelConfig.from_hf(self.hf_config)
+        reference = self.reference
+        if reference is None:
+            # Paged decode and CUDA graphs opt out of eager reference math.
+            reference = (
+                model.is_qwen3_5
+                and not self.fp32_decoder
+                and self.attention_backend in ("auto", "sdpa")
+                and not self.cuda_graph_bs
+            )
+        return replace(model, reference=reference, fp32_decoder=self.fp32_decoder)
 
     @cached_property
-    def vision_tokens_per_item(self) -> int:
-        """Estimate tokens for one attachment from the checkpoint's pixel settings before padding."""
+    def max_visual_tokens_per_item(self) -> int:
+        """Upper bound on merged tokens per attachment from the checkpoint pixel budgets."""
         from transformers import AutoProcessor
 
         processor = AutoProcessor.from_pretrained(self.model_path)
         image_processor, video_processor = processor.image_processor, processor.video_processor
-        # Qwen measures longest_edge in pixels. A merged 2 × 2 grid of
+        # longest_edge is a pixel budget per image or across all video frames.
+        # A merged 2 × 2 grid of
         # 16 × 16 patches gives one token per 32 × 32 area, or per pair
         # of such areas when the video processor combines two frames.
         return max(
@@ -401,7 +412,7 @@ def add_thinking_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--reasoning-effort",
-        choices=["low", "medium", "xhigh"],
+        choices=REASONING_EFFORTS,
         help="Reasoning effort (medium by default for Qwen3.8)",
     )
 
@@ -413,6 +424,18 @@ def parse_args(args: list[str]) -> Config:
     parser = argparse.ArgumentParser(description="nanosgl inference", allow_abbrev=False)
     parser.add_argument("--model", dest="model_path", required=True)
     parser.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    parser.add_argument(
+        "--reference",
+        action="store_true",
+        default=None,
+        help=(
+            "Qwen3.5 family only (default for Qwen3.8). Use eager SDPA "
+            "and full-width TP math. Offline groups batch aligned rows. Continuous requests "
+            "run projections individually. Each chunk pads gate projections to the "
+            "full prompt length, so their cost grows quadratically for long prompts. "
+            "Use --attn sdpa,fi for experimental batched decode with different scores."
+        ),
+    )
     parser.add_argument(
         "--fp32-decoder",
         action="store_true",

@@ -1,7 +1,8 @@
 # Follow one parity score
 
-Use [tests/parity.py](../parity.py) from the repository root in the
-[shared environment](../../README.md#run-it). Try the short France conversation.
+Use [tests/run_parity.py](../run_parity.py) for a [live suite or native batch](../README.md#run-the-parity-suite).
+To inspect an individual trace, run the short France conversation from
+the repository root in the [shared environment](../../README.md#run-it).
 
 ```bash
 python tests/parity.py example france --output-dir .parity/prompt-check
@@ -16,35 +17,51 @@ the first generated token. The last score includes EOS when the model stops.
 |---|---|
 | [inputs.py](inputs.py) | `EXAMPLES` holds the messages, local assets and expected answers. `prepare_generation_request` records the exact request. |
 | [runner.py](runner.py) | Transformers uses `generate`. nanosgl observes the decoder output and sampler. Both save the independent reply first. |
-| [scores.py](scores.py) | `compare_generation_results` checks IDs, then compares target log-probabilities and the ordered top five IDs and scores. |
+| [scores.py](scores.py) | `compare_with_transformers` checks IDs, then compares target log-probabilities and the ordered top five IDs and scores. |
 | [sglang.py](sglang.py) | SGLang reports native scores. Qwen compares shared greedy text prefixes. Inkling also scores the reference continuation in a separate prefill. |
 
 ## Read the comparison
 
-For Transformers and nanosgl, a successful comparison requires complete answers
-through EOS and exact scores. Greedy runs also require identical generated IDs
-and final text. Expected-answer accuracy is reported separately. SGLang
-differences appear in `sglang-*-comparison.json` and do not decide this exit status.
+For Qwen3.8 reference mode, passing against Transformers requires complete
+answers through EOS, identical generated IDs and final text, and exact
+scores at both temperatures. Expected-answer accuracy is reported separately.
+`tests/parity.py` writes SGLang differences to `sglang-*-comparison.json`.
+The [live suite](../run_parity.py) also includes SGLang failures in its exit status.
 
-At temperature 1 each library samples freely. If the replies differ, nanosgl
-then scores the Transformers tokens on a separate pass. Those scores live in
-`replay`. Sampled score index zero predicts the first generated token.
-`reasoning.md` counts only the independent replies.
+Use `python tests/parity.py example france --serving` to check the experimental paged
+backend. The [historical score limits](../../docs/parity/README.md#sglang) are diagnostic.
+For Qwen3.8, `--full-kl` writes FP32 log probabilities into a temporary directory
+and compares every vocabulary entry in tiles. The JSON keeps the number of
+identical rows and the mean and maximum KL in nats. Without this flag the
+top-five comparison provides only a lower bound.
+New traces record runtime versions, the GPU, CUDA and the repository revision. A `-dirty` suffix flags uncommitted changes to tracked files.
+The SGLang trace also includes selected resolved server settings.
+
+At either temperature each library generates freely. For individual requests,
+if replies differ, nanosgl scores the Transformers tokens on a separate pass.
+Those scores live in `replay`. Sampled score index zero predicts the first
+generated token. `reasoning.md` counts only the independent replies.
+
+Native batches share both generation functions in [runner.py](runner.py).
+For a mixed-length batch, ignore left padding when scoring the prompt and
+stop each row at its own EOS. [batch_parity.py](../batch_parity.py) compares
+distributions through the first differing choice. It never forces the rest
+of a batched reply.
 
 ## Inkling scores
 
 [Run the six conversations](../README.md#inkling-checkpoint-comparison) with
-`--model inkling-2-mini`. Both Transformers and nanosgl apply the language
+`--model thinkingmachines/Inkling-2-Mini`. Transformers and nanosgl apply the language
 head to normalized prompt states in tiles of 64 rows, then apply Inkling's
 logit softcap in FP32. Each actual generated prediction comes directly from
 the model before the sampling filters. Every row has 200,058 columns.
 
-`compare_full_vocabulary` reads corresponding tiles of raw scores from disk.
-For each row, let P be Transformers' distribution and Q be nanosgl's.
+The default Inkling comparison reads corresponding tiles of raw scores from
+disk. For each row, let P be Transformers' distribution and Q be nanosgl's.
 It sums `P(token) * (log P(token) - log Q(token))` over the entire vocabulary.
 Identical logits give zero KL. The test also counts equal logits since a
-constant shift can leave probabilities unchanged. In contrast, the top-five
-KL lower bound can miss differences in the tail.
+constant shift can leave probabilities unchanged. The top-five KL lower
+bound alone can miss differences in the tail.
 
 SGLang returns target and top-five log-probabilities. Its KL column is the
 lower bound. The engine replaces image token IDs with internal cache hashes.
@@ -52,11 +69,11 @@ The collector requests the real placeholder's score at those positions and
 retains the engine's reported IDs. A matching layout covers the count and
 location of patches. It makes no claim about the image features themselves.
 
-Free-prefix scores include only targets predicted after identical IDs. If
+The shared prefix contains only matching IDs from the independent replies. If
 generation diverges, the separate SGLang replay submits the prompt plus the
 Transformers continuation with zero requested new tokens. Those scores use
 prefill kernels even where the original reply used cached decoding. Inspect
-the free generations for actual sampled answers, length and termination.
+the independent replies for actual answers, length and termination.
 
 ## Investigate a Qwen prompt difference
 
@@ -71,5 +88,5 @@ python -m tests.replay.diagnose_prompt --output-dir .parity/prompt-check
 ```
 
 See [the France experiment](../../docs/parity/README.md#why-the-france-prompt-has-a-larger-error-than-the-reply)
-for the measured effect. Run `python -m pytest -q tests/unit/test_parity.py tests/unit/test_parity_runner.py`
+for the measured effect. Run `python -m pytest -q tests/unit/test_parity.py tests/unit/test_parity_runner.py tests/unit/test_batch_parity.py`
 after editing the runner or scoring code.

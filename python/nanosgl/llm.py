@@ -26,6 +26,7 @@ class LLM:
         # used by SGLang can read Inkling's JSON but cannot build its AutoConfig.
         config, _ = PretrainedConfig.get_config_dict(model_path)
         if config.get("model_type") == "inkling2_loop":
+            max_extend_tokens = kwargs.pop("max_extend_tokens", None)
             if kwargs or dtype != torch.bfloat16:
                 raise ValueError("Inkling supports single-GPU BF16 without scheduler options")
             if find_spec("transformers.models.inkling2_loop") is None:
@@ -34,7 +35,7 @@ class LLM:
 
             # A single Inkling instance handles both encoding and decoding.
             # The scheduled path keeps its CPU prompt encoder separate.
-            self.inkling = Inkling.from_pretrained(model_path)
+            self.inkling = Inkling.from_pretrained(model_path, max_extend_tokens=max_extend_tokens)
             self.scheduler = None
             self.tokenizer = self.inkling.tokenizer
         else:

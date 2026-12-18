@@ -20,14 +20,17 @@ class Inkling:
     """Own one set of weights. Each generation gets a fresh cache."""
 
     @classmethod
-    def from_pretrained(cls, model_path: str):
+    def from_pretrained(cls, model_path: str, *, max_extend_tokens: int | None = None):
         processor = AutoProcessor.from_pretrained(model_path)
         checkpoint = Inkling2LoopForConditionalGeneration.from_pretrained(
             model_path, dtype=torch.bfloat16, device_map="cuda"
         )
-        return cls(checkpoint, processor)
+        return cls(checkpoint, processor, max_extend_tokens=max_extend_tokens)
 
-    def __init__(self, checkpoint, processor):
+    def __init__(self, checkpoint, processor, *, max_extend_tokens: int | None = None):
+        if max_extend_tokens is not None and max_extend_tokens < 1:
+            raise ValueError("max_extend_tokens must be positive")
+        self.max_extend_tokens = max_extend_tokens
         self.processor = processor
         self.tokenizer = processor.tokenizer
         self.model = checkpoint.model
@@ -148,7 +151,7 @@ class Inkling:
 
     @torch.inference_mode()
     def generate(self, prompt, params: SamplingParams) -> list[int]:
-        """Prefill once with any images, then feed back one sampled token per step."""
+        """Build all 48 caches, then feed back one sampled token per step."""
         device = self.lm_head.weight.device
         if isinstance(prompt, list):
             if not prompt or any(
@@ -167,6 +170,15 @@ class Inkling:
                 "image_grid_thw": prompt["image_grid_thw"],
             }
         cache = self.new_cache()
+        if not images and self.max_extend_tokens:
+            # Text attention builds [1, heads, queries, keys] scores. Splitting
+            # the query rows bounds peak memory while keys grow with the prefix.
+            # Only the last chunk predicts the first reply token. Image inputs
+            # stay together so their features line up with their placeholders.
+            chunks = input_ids.split(self.max_extend_tokens, dim=1)
+            for chunk in chunks[:-1]:
+                self.forward(chunk, cache)
+            input_ids = chunks[-1]
         generated = []
         for _ in range(params.max_tokens):
             logits = self.forward(input_ids, cache, **images)

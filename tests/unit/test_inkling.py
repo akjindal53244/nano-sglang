@@ -182,3 +182,18 @@ def test_inkling_trace_covers_each_vocabulary_row_once(tiny_inkling, tmp_path, s
     )
     assert comparison["exact_logits"] == positions * 67
     assert comparison["full_kl"] == [0] * positions
+
+
+@torch.inference_mode()
+def test_text_prefill_chunks_feed_the_same_pass_caches(tiny_inkling, monkeypatch):
+    reference, inkling = tiny_inkling
+    # The second chunk crosses the five-token sliding window. A one-token
+    # tail ends prefill and must produce the first generated token.
+    tokens = torch.tensor([[1, 2, 3, 4, 5, 6, 7]])
+    expected = reference.generate(tokens, max_new_tokens=3, do_sample=False, prefill_chunk_size=3)
+    monkeypatch.setattr(inkling, "max_extend_tokens", 3)
+    reply = inkling.generate(tokens[0].tolist(), SamplingParams(max_tokens=3))
+    ids = expected[0, tokens.size(1) :].tolist()
+    if ids[-1] == reference.config.eos_token_id:
+        ids.pop()
+    assert reply == ids

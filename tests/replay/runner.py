@@ -19,6 +19,10 @@ from .scores import (
     score_prompt_tokens,
 )
 
+# The 16K text prompt exhausts 96 GiB in eager attention. Keep every token
+# and bound the number of query rows. Raw images cannot be split this way.
+INKLING_TEXT_CHUNK_SIZE = 4096
+
 
 def decode_final_answer(tokenizer, token_ids, model=None):
     """Separate the answer from the reasoning. Keep every token for parity."""
@@ -81,6 +85,13 @@ def generate_with_transformers(model, processor, requests, score_files):
         options = dict(request["sampling"], do_sample=True)
         del options["presence_penalty"]  # Zero, unsupported by Transformers.
 
+    if (
+        inkling
+        and "pixel_values" not in inputs
+        and inputs.input_ids.size(1) > INKLING_TEXT_CHUNK_SIZE
+    ):
+        options["prefill_chunk_size"] = INKLING_TEXT_CHUNK_SIZE
+
     # Keeping all 64 hidden layers for a large batch can exhaust device memory.
     # Observe just the final norm's first output [batch, prompt length, hidden].
     prompt_hidden = []
@@ -115,6 +126,8 @@ def generate_with_transformers(model, processor, requests, score_files):
         if batched:
             ids = ids[inputs.attention_mask[index].bool()]
         trace = new_trace(item, ids.tolist())
+        if "prefill_chunk_size" in options:
+            trace["prefill_chunk_size"] = options["prefill_chunk_size"]
         reply = generation.sequences[index, inputs.input_ids.size(1) :]
         for token in reply.tolist():
             trace["generated_ids"].append(token)
@@ -350,11 +363,14 @@ def generate_with_inkling(model, prompt, request, params, raw_logits, replay_ids
     from nanosgl import inkling
 
     logits_by_step, prompt_states, generated = [], [], []
+    remaining = prompt["input_ids"].size(1)
     sample_token = inkling.sample_with_torch
 
     def observe_prefill(_module, _inputs, hidden):
-        if not prompt_states:
+        nonlocal remaining
+        if remaining:
             prompt_states.append(hidden[0].to(model.lm_head.weight.dtype))
+            remaining -= hidden.size(1)
 
     def observe_prediction(logits, params):
         logits_by_step.append(logits)
@@ -375,8 +391,14 @@ def generate_with_inkling(model, prompt, request, params, raw_logits, replay_ids
 
     tokens = torch.cat(generated)
     prompt_ids = prompt["input_ids"][0].to(tokens.device)
-    hidden = prompt_states[0] if prompt_states else None
+    hidden = torch.cat(prompt_states) if prompt_states else None
     trace = new_trace(request, prompt_ids.tolist())
+    if (
+        model.max_extend_tokens
+        and len(prompt_ids) > model.max_extend_tokens
+        and "pixel_values" not in prompt
+    ):
+        trace["prefill_chunk_size"] = model.max_extend_tokens
     trace["generated_ids"] = tokens.tolist()
     if replay_ids is not None and delivered != replay_ids:
         raise ValueError("Incomplete Inkling replay")
@@ -424,7 +446,9 @@ def run_nanosgl(pending_runs, *, reference, score_dir=None):
         ignore_patterns="mtp.safetensors",
     )
     options = {}
-    if not reference and not inkling:
+    if inkling:
+        options["max_extend_tokens"] = INKLING_TEXT_CHUNK_SIZE
+    elif not reference:
         options["attention_backend"] = "sdpa,fi"
     with torch.inference_mode(), LLM(checkpoint, **options) as llm:
         encoder = llm.inkling if inkling else llm.encoder

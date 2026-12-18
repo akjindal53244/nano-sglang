@@ -84,3 +84,53 @@ def test_free_prefix_and_forced_eos_use_separate_histories(seed):
     assert row["max"] == 0.5  # The last forced target was EOS.
     sglang["prompt_ids"][-1] = 57
     assert "positions" not in compare_with_sglang(reference, sglang)
+
+
+def test_full_reply_kl_restores_vocabulary_order_and_excludes_prompt(tmp_path, monkeypatch):
+    import asyncio
+    import base64
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from tests.replay import sglang
+
+    # A one-row prompt score precedes two reply distributions. The token
+    # ranking changes between the reply rows even though both target ID 1.
+    path = tmp_path / "transformers-greedy.json"
+    path.write_text(
+        json.dumps(
+            {"request": {}, "prompt_ids": [2, 2], "generated_ids": [1, 1], "logprobs": [0, 0, 0]}
+        )
+    )
+    values = np.array([[-1, -2, -3], [-2, -1, -3], [-3, -2, -1]], np.float32)
+    values.tofile(path.with_suffix(".f32"))
+    monkeypatch.setattr(sglang, "INKLING_VOCAB_SIZE", 3)
+    monkeypatch.setattr(sglang, "prepare_inkling_inputs", lambda _: ([2, 2], []))
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.io_struct",
+        SimpleNamespace(GenerateReqInput=SimpleNamespace),
+    )
+
+    async def generate(request, _):
+        assert request.logprob_start_len == 1 and request.input_ids == [2, 2, 1, 1]
+        yield {
+            "output_ids": [],
+            "meta_info": {
+                "prompt_tokens": 4,
+                "input_token_logprobs": [None, (-1, 1, None), (-2, 1, None)],
+                "input_top_logprobs_idx_flat_b64": base64.b64encode(
+                    np.array([[1, 0, 2], [2, 1, 0]], np.int32)
+                ),
+                "input_top_logprobs_val_flat_b64": base64.b64encode(values[[0, 0]]),
+            },
+        }
+
+    with asyncio.Runner() as runner:
+        engine = SimpleNamespace(
+            loop=runner.get_loop(), tokenizer_manager=SimpleNamespace(generate_request=generate)
+        )
+        assert sglang.score_reply_distributions(engine, path) == [0, 0]

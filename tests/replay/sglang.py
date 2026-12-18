@@ -1,18 +1,50 @@
 """Collect stock SGLang Engine results with one engine per sampling seed."""
 
+import base64
+import json
 import os
+import statistics
 
 from .inputs import EXAMPLES, INKLING_MODEL, render_messages
 from .runner import decode_final_answer, save_generation_result
 from .scores import (
+    INKLING_VOCAB_SIZE,
     TOP_PREDICTIONS,
     compare_replies,
+    full_vocabulary_kl,
     inside_historical_bounds,
     summarize_scores,
     validate_token_scores,
 )
 
 INKLING_IMAGE_TOKEN = "<|unused_200054|>"
+
+
+# The official RTX PRO 6000 recipe without speculative decoding.
+INKLING_ENGINE_OPTIONS = {
+    "tp_size": 1,
+    "ep_size": 1,
+    "attention_backend": "fa4",
+    "dtype": "bfloat16",
+    "page_size": 128,
+    "grammar_backend": "xgrammar",
+    "enable_multimodal": True,
+    "reasoning_parser": "inkling",
+    "tool_call_parser": "inkling2",
+}
+
+
+def prepare_inkling_inputs(request):
+    from sglang.srt.entrypoints.openai.serving_inkling import parse_reasoning_effort
+    from sglang.srt.parser.inkling_renderer import render_inkling_messages
+
+    messages = render_messages(request)
+    # The native renderer emits one sentinel per file. SGLang expands it
+    # into one position per patch before the decoder sees the prompt.
+    effort = parse_reasoning_effort(request["thinking_config"]["reasoning_effort"])
+    prompt = render_inkling_messages(messages, spec="inkling2", reasoning_effort=effort)
+    images = [part["image"] for part in messages[-1]["content"] if part["type"] == "image"]
+    return prompt, images
 
 
 def extract_token_scores(result, tokenizer, *, inkling=False):
@@ -93,23 +125,16 @@ def extract_token_scores(result, tokenizer, *, inkling=False):
 
 def generate_with_sglang(engine, tokenizer, request, replay_ids=None):
     """Run free generation or score an existing continuation in one prefill."""
-    messages = render_messages(request)
-    content = messages[-1]["content"]
     inkling = request["model"] == INKLING_MODEL
     if inkling:
-        from sglang.srt.entrypoints.openai.serving_inkling import parse_reasoning_effort
-        from sglang.srt.parser.inkling_renderer import render_inkling_messages
-
-        # Use SGLang's own chat renderer. It emits one image sentinel (-101)
-        # per file. Its processor expands each sentinel into one slot per patch.
-        effort = parse_reasoning_effort(request["thinking_config"]["reasoning_effort"])
-        prompt_ids = render_inkling_messages(messages, spec="inkling2", reasoning_effort=effort)
+        prompt_ids, images = prepare_inkling_inputs(request)
         inputs = {"input_ids": prompt_ids + (replay_ids or [])}
-        images = [part["image"] for part in content if part["type"] == "image"]
         if images:
             inputs["image_data"] = images
             inputs["token_ids_logprob"] = [tokenizer.convert_tokens_to_ids(INKLING_IMAGE_TOKEN)]
     else:
+        messages = render_messages(request)
+        content = messages[-1]["content"]
         prompt = tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, **request["thinking_config"]
         )
@@ -184,18 +209,7 @@ def run_sglang(runs, saved_results):
     example_order = [request["example_name"] for request, _ in runs]
     engine_options = {} if seed is None else {"random_seed": seed}
     if inkling:
-        # SGLang's verified RTX PRO 6000 recipe, balanced (no speculation).
-        engine_options.update(
-            tp_size=1,
-            ep_size=1,
-            attention_backend="fa4",
-            dtype="bfloat16",
-            page_size=128,
-            grammar_backend="xgrammar",
-            enable_multimodal=True,
-            reasoning_parser="inkling",
-            tool_call_parser="inkling2",
-        )
+        engine_options.update(INKLING_ENGINE_OPTIONS)
     # SGLang seeds the engine once. To resume sampling, reproduce earlier draws
     # in order without overwriting the saved results. Greedy inputs are independent.
     pending = (
@@ -262,7 +276,83 @@ def run_sglang(runs, saved_results):
             save_generation_result(path, reports[path])
 
 
-def compare_with_sglang(reference, result):
+def score_reply_distributions(engine, reference_path):
+    """Measure full KL on the Transformers reply, separately from free generation."""
+    import numpy as np
+    from sglang.srt.managers.io_struct import GenerateReqInput
+
+    trace = json.loads(reference_path.read_text())
+    prompt, images = prepare_inkling_inputs(trace["request"])
+    reply = trace["generated_ids"]
+    prompt_length = len(trace["prompt_ids"])
+    # Greedy files also contain prompt predictions. The last R rows always
+    # predict the R generated tokens, including EOS.
+    trace_shape = (len(trace["logprobs"]), INKLING_VOCAB_SIZE)
+    logits = np.memmap(reference_path.with_suffix(".f32"), np.float32, "r", shape=trace_shape)
+    logits = logits[-len(reply) :]
+    divergence = []
+    # Each returned row has 200,058 IDs and as many log-probabilities. Limit
+    # host memory by requesting a suffix of an increasingly long prefix.
+    for start in range(0, len(reply), 96):
+        end = min(start + 96, len(reply))
+        request = GenerateReqInput(
+            input_ids=prompt + reply[:end],
+            image_data=images or None,
+            sampling_params={"max_new_tokens": 0},
+            return_logprob=True,
+            logprob_start_len=prompt_length + start - 1,
+            top_logprobs_num=INKLING_VOCAB_SIZE,
+            return_flat_raw_top_logprobs=True,
+            return_flat_raw_top_logprobs_b64=True,
+        )
+        # Use SGLang's flat response format. Engine.generate only exposes
+        # the nested format, which builds one Python tuple per vocabulary ID.
+        stream = engine.tokenizer_manager.generate_request(request, None)
+        result = engine.loop.run_until_complete(anext(stream))
+        metadata = result["meta_info"]
+        targets = metadata["input_token_logprobs"][1:]
+        if (
+            result["output_ids"]
+            or metadata["prompt_tokens"] != prompt_length + end
+            or [token for _, token, _ in targets] != reply[start:end]
+        ):
+            raise ValueError("SGLang returned different targets for full KL")
+        shape = (end - start, INKLING_VOCAB_SIZE)
+        ids = np.frombuffer(base64.b64decode(metadata["input_top_logprobs_idx_flat_b64"]), np.int32)
+        values = np.frombuffer(
+            base64.b64decode(metadata["input_top_logprobs_val_flat_b64"]), np.float32
+        )
+        # SGLang sorts columns by probability. Scatter back to vocabulary order.
+        scores = np.full(shape, np.nan, np.float32)
+        np.put_along_axis(scores, ids.reshape(shape), values.reshape(shape), axis=1)
+        target_scores = scores[np.arange(end - start), reply[start:end]]
+        if not np.array_equal(target_scores, [score for score, _, _ in targets]):
+            raise ValueError("Target and vocabulary rows disagree")
+        if not np.isfinite(scores).all():
+            raise ValueError("Missing or nonfinite SGLang vocabulary scores")
+        divergence.extend(full_vocabulary_kl(logits[start:end], scores).tolist())
+    return divergence
+
+
+def measure_inkling_reply_kl(result_paths):
+    """Run score-only requests after all draws so measurement cannot affect sampling."""
+    import sglang
+    from huggingface_hub import snapshot_download
+
+    first = json.loads(result_paths[0]["transformers"].read_text())["request"]
+    checkpoint = os.getenv("NANOSGL_INKLING_PATH") or snapshot_download(
+        first["model"], revision=first["revision"]
+    )
+    with sglang.Engine(model_path=checkpoint, **INKLING_ENGINE_OPTIONS) as engine:
+        for paths in result_paths:
+            path = paths["sglang"]
+            trace = json.loads(path.read_text())
+            print(f"Scoring the complete vocabulary for {path}", flush=True)
+            trace["reply_kl"] = score_reply_distributions(engine, paths["transformers"])
+            path.write_text(json.dumps(trace, allow_nan=False, separators=(",", ":")) + "\n")
+
+
+def compare_with_sglang(reference, result, reference_library="transformers"):
     """Distinguish free generation from scoring a shared Transformers history."""
     row = compare_replies(reference, result, "reference", "sglang")
     shared_prefix_length = 0
@@ -312,6 +402,16 @@ def compare_with_sglang(reference, result):
         row["replayed"] = sglang_trace is not result
         if reference_trace["generated_ids"] != sglang_trace["generated_ids"]:
             return dict(row, unavailable="No common replay")
+        if "reply_kl" in result and (
+            reference_library == "transformers"
+            or reference_trace.get("exact_logits", -1) == reference_trace.get("raw_logits")
+        ):
+            # The extra pass uses Transformers logits. It also applies to
+            # nanosgl only when every corresponding raw logit was identical.
+            divergence = result["reply_kl"]
+            if len(divergence) != len(reference_trace["generated_ids"]):
+                raise ValueError("Incomplete SGLang reply KL")
+            row.update(reply_kl_mean=statistics.fmean(divergence), reply_kl_max=max(divergence))
         return row | summarize_scores(reference_trace, sglang_trace, prefill)
 
     if (
@@ -344,13 +444,11 @@ def compare_with_sglang(reference, result):
 
 def write_sglang_report(results, output_dir, mode):
     """Record each independent comparison, including unverified visual histories."""
-    import json
-
     rows = []
     for run in results:
         for library in ("transformers", "nanosgl"):
             if library in run:
-                row = compare_with_sglang(run[library], run["sglang"])
+                row = compare_with_sglang(run[library], run["sglang"], library)
                 rows.append(dict(reference=library, **row))
                 if "positions" in row and run[library]["request"]["model"] != INKLING_MODEL:
                     print(

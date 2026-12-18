@@ -36,7 +36,7 @@ from tests.replay.scores import (
     write_parity_report,
     write_reasoning_report,
 )
-from tests.replay.sglang import run_sglang, write_sglang_report
+from tests.replay.sglang import measure_inkling_reply_kl, run_sglang, write_sglang_report
 
 LIBRARIES = ("transformers", "nanosgl", "sglang")
 DEFAULT_SEEDS = [42, 123, 456, 789, 1024]
@@ -81,7 +81,7 @@ def parse_arguments(argv):
     parser.add_argument(
         "--full-kl",
         action="store_true",
-        help="Compare every vocab score from fresh Transformers and nanosgl runs. Allow 55 GiB scratch for Qwen3.8 greedy.",
+        help="Compare full distributions. For Inkling with SGLang, also score the Transformers reply over the entire vocabulary. Allow 55 GiB scratch for Qwen3.8 greedy.",
     )
     args = parser.parse_args(argv)
     if args.model == INKLING_MODEL and args.serving:
@@ -222,7 +222,14 @@ def run_models(args, score_dir=None):
                 if request["seed"] == seed
             ]
             run_sglang(runs_for_seed, saved_results)
-    return [paths for _, paths in runs]
+    result_paths = [paths for _, paths in runs]
+    if (
+        args.full_kl
+        and args.model == INKLING_MODEL
+        and {"transformers", "sglang"} <= args.libraries
+    ):
+        measure_inkling_reply_kl(result_paths)
+    return result_paths
 
 
 def write_reports(args, result_paths):

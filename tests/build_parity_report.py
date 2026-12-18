@@ -78,7 +78,10 @@ def load_runs(results, comparisons, model=MODEL, *, require_all_inputs=True):
                     raise ValueError(f"Different SGLang sample order in {paths['sglang']}")
                 for library in ("transformers", "nanosgl"):
                     sglang_rows.append(
-                        {"reference": library, **compare_with_sglang(traces[library], sglang)}
+                        {
+                            "reference": library,
+                            **compare_with_sglang(traces[library], sglang, library),
+                        }
                     )
             for library, trace in traces.items():
                 yield paths[library].with_suffix("").as_posix(), trace

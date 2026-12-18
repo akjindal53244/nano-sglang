@@ -65,6 +65,22 @@ def score_prompt_tokens(
         )
 
 
+def full_vocabulary_kl(reference, candidate):
+    """Return KL(reference ‖ candidate) for each [position, vocabulary] row."""
+    import numpy as np
+
+    # Normalize raw logits or log probabilities in FP64. A constant shift
+    # in a row changes neither the normalized distribution nor its KL.
+    log_p, log_q = reference.astype(np.float64), candidate.astype(np.float64)
+    for values in (log_p, log_q):
+        values -= values.max(axis=1, keepdims=True)
+        values -= np.log(np.exp(values).sum(axis=1, keepdims=True))
+    # Adding q - p to each KL term leaves the sum unchanged. expm1 avoids
+    # cancellation when two tiny probabilities nearly agree.
+    delta = log_q - log_p
+    return (np.exp(log_p) * (np.expm1(delta) - delta)).sum(axis=1)
+
+
 def compare_full_distributions(reference_path, candidate_path, positions, *, raw=False):
     """Compare the whole vocabulary in bounded CPU tiles, including scores outside the top five."""
     import numpy as np
@@ -97,15 +113,7 @@ def compare_full_distributions(reference_path, candidate_path, positions, *, raw
             exact_logits += int(equal.sum())
             maximum = max(maximum, float(np.abs(left - right).max()))
         if not same.all():
-            # Normalize in FP64 for both log probabilities and raw logits.
-            log_p, log_q = left.astype(np.float64), right.astype(np.float64)
-            for values in (log_p, log_q):
-                values -= values.max(axis=1, keepdims=True)
-                values -= np.log(np.exp(values).sum(axis=1, keepdims=True))
-            # Adding q - p to each KL term leaves the sum unchanged. expm1
-            # avoids cancellation when two tiny probabilities nearly agree.
-            delta = log_q - log_p
-            divergence[tile] = (np.exp(log_p) * (np.expm1(delta) - delta)).sum(axis=1)
+            divergence[tile] = full_vocabulary_kl(left, right)
     result = {
         "vocab_size": shape[1],
         "exact_vocab_rows": identical,

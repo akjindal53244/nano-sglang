@@ -214,6 +214,7 @@ def run_sglang(runs, saved_results):
                 "disable_overlap_schedule",
                 "dtype",
                 "tp_size",
+                "sampling_backend",
                 "random_seed",
             )
             if name in resolved

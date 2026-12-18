@@ -270,6 +270,12 @@ the reply only. The candy answer was lowercase `turtle` twice, so both
 libraries scored 28/30 on the case-sensitive questions. The KV cache
 explanation has no single correct wording.
 
+**SGLang differs from both.** With its [native GPU implementation](https://github.com/sgl-project/sglang/tree/ffc106df9d1c59cc5e950f26fb728d363344e635),
+5/6 greedy and 23/30 sampled final answers matched nanosgl. The entire
+generated sequence matched on 1/6 greedy and 0/30 sampled replies.
+See the [three-way comparison](docs/parity/inkling-2-mini/README.md)
+for prompt and reply scores, full reply KL and the first differing prediction.
+
 After [installing Inkling support](#install-inkling-support), run both
 temperatures against Transformers, then open `.parity/inkling/report.html`.
 
@@ -282,8 +288,7 @@ python tests/build_parity_report.py --model inkling-2-mini
 For the [SGLang comparison](tests/README.md#compare-inkling-with-sglang),
 keep the saved traces and switch to the specified SGLang build. The
 [scoring guide](tests/replay/README.md#inkling-scores) explains how the
-full-vocabulary KL calculation differs from the lower bound available
-from SGLang's top five predictions.
+separate full-vocabulary and top-five measurements.
 
 ## Qwen3.8-27B parity
 

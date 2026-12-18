@@ -247,8 +247,8 @@ footer { padding:28px 0 56px; border-top:1px solid var(--rule); flex-wrap:wrap }
     </details>
     <details>
       <summary>How four patches make one image embedding</summary>
-      <p>The <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/inkling2/modeling_inkling2.py#L1533-L1607">Transformers vision encoder</a> splits each tile into four 20 × 20 patches. It projects each patch into 1,024 features and adds learned position embeddings.</p>
-      <p>One class token joins 2,080 patches for 23 layers of 16-head attention. Two-dimensional rotary embeddings encode row and column. The merger drops the class token, groups the four vectors per tile into 4,096 features, then projects them down to 2,304. Each vector now carries context from across the photo.</p>
+      <p>The <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/inkling2/modeling_inkling2.py#L1308-L1347">vision embedding layer</a> splits each tile into four 20 × 20 patches. It projects each patch into 1,024 features and adds learned position embeddings.</p>
+      <p>One class token joins 2,080 patches for 23 layers of 16-head attention. Two-dimensional rotary embeddings encode row and column. The <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/inkling2/modeling_inkling2.py#L1666-L1704">vision encoder</a> drops the class token and groups the four vectors per tile into 4,096 features. The merger projects these down to 2,304. Each vector now carries context from across the photo.</p>
     </details>
   </figure>
 </section>
@@ -293,16 +293,22 @@ write  = tanh(message_proj(u))</code>
   <article>
     <h2>Which tokens can a layer read?</h2>
     <p>Every sixth layer uses full causal attention. The others read at most 1,024 positions, counting the current token. Across the complete loop that gives <strong>8 full and 40 sliding visits</strong>.</p>
-    <p>At the end of the mallard prompt, both kinds can see all 578 positions. Try a longer sequence. A full layer keeps access to distant tokens even after their learned position bias drops to zero.</p>
+    <p>At the end of the mallard prompt, both kinds can see all 578 positions. Move the slider to the end for the 16,378-token Alice prompt. A full layer keeps access to distant tokens even after their learned position bias drops to zero.</p>
     <p>Before the first layer advances its cache, nanosgl builds both causal masks and both distance tables. Once the window fills, its first key moves forward. The distance to that key must use its actual position in the sequence.</p>
     <p>Messages can change the keys and values on each pass. Layer 6 writes to <a href="#overview">slots 6, 24 and 36</a> on successive passes. The next token on pass 2 must read what pass 2 wrote earlier. Sharing one slot would mix three histories.</p>
     <div class="source"><a href="../python/nanosgl/inkling.py">Inkling.new_cache</a>
       <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L646-L828">Attention code ↗</a></div>
+    <details>
+      <summary>How can the whole Alice prompt fit in memory?</summary>
+      <p>Prefill processes the prompt before the first reply token. In one pass, a full layer builds scores for 24 heads, 16,378 queries and 16,378 keys. Just one FP32 tensor of that size takes almost 24 GiB.</p>
+      <p>With <code>max_extend_tokens=4096</code>, <a href="../python/nanosgl/inkling.py">Inkling.generate</a> processes three chunks of 4,096 tokens and a final 4,090. Each chunk updates the same 48 caches. In the last chunk a full layer scores <code>[1, 24, 4090, 16378]</code>, about 6 GiB in FP32. The final query still sees the entire prompt.</p>
+      <p>Only the last chunk supplies the first reply token. For long text the <a href="../tests/replay/runner.py">parity runner</a> uses Transformers’ <code>prefill_chunk_size=4096</code>. Image prompts stay together so each image matches its placeholders.</p>
+    </details>
   </article>
   <div>
     <figure class="worksheet">
       <div class="between"><label for="length">Sequence length</label><output id="lengthLabel" for="length"></output></div>
-      <input type="range" min="1" max="4096" value="2048" id="length">
+      <input type="range" min="1" max="16378" value="578" id="length">
       <div class="keyRow">
         <h3>Sliding attention</h3><div class="keys"><span></span></div>
         <p id="slidingRange"></p>
@@ -371,7 +377,8 @@ write  = tanh(message_proj(u))</code>
   <div>
     <h3>Run the mallard prompt</h3>
     <p class="note">After <a href="../README.md#install-inkling-support">installing Inkling support</a>, run this Python from the repository root on one GPU. The test fixture supplies the same system message, photo and question.</p>
-    <pre class="dark"><span>from</span> nanosgl.llm <span>import</span> LLM, SamplingParams
+    <pre class="dark"><span>from</span> nanosgl.core <span>import</span> SamplingParams
+<span>from</span> nanosgl.llm <span>import</span> LLM
 <span>from</span> tests.replay.inputs <span>import</span> prepare_input_messages
 
 messages = prepare_input_messages("mallard")
@@ -385,7 +392,7 @@ params = SamplingParams(temperature=0, max_tokens=8192)
     <details>
       <summary>Which code comes from Transformers?</summary>
       <p><code>Inkling.from_pretrained</code> loads <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">the official checkpoint</a>. Transformers <a href="https://github.com/huggingface/transformers/blob/v5.27.1/src/transformers/conversion_mapping.py#L2890-L2944">unpacks NVFP4 and MXFP8 expert weights</a> for BF16 inference. It supplies the processor, vision encoder, decoder layer operations, cache primitives and expert matrix multiplies.</p>
-      <p>nanosgl assembles the prompt embeddings, manages the loop and per-visit caches, routes experts and drives sampling. Inkling runs one unpadded request at a time. Long prompts can require substantial memory because eager attention materializes query-by-key matrices. Inkling accepts text and still images. The parity test represents the video as eight ordered frames.</p>
+      <p>nanosgl assembles the prompt embeddings, manages the loop and per-visit caches, routes experts and drives sampling. Inkling runs one unpadded request at a time. It accepts text and still images. The parity test represents the video as eight ordered frames.</p>
     </details>
   </div>
 </section>
@@ -393,7 +400,7 @@ params = SamplingParams(temperature=0, max_tokens=8192)
   <article>
     <h2>Where is “Yellow” in the report?</h2>
     <p>In the saved greedy Transformers run, the answer comes at generation step 59. Why is it at score 635? Each score predicts the next token. The first 577 scores predict the rest of the 578-token prompt. Score 577 predicts the first reply token.</p>
-    <p>Follow the score links to compare the two engines. Target log probability measures confidence in one token. KL divergence compares the full distribution across all 200,058 possibilities.</p>
+    <p>Follow the score links to compare Transformers and nanosgl. Target log probability measures confidence in one token. Full KL divergence compares probabilities across all 200,058 possibilities. For SGLang the report computes a lower bound from the top five predictions available in the trace.</p>
   </article>
   <figure>
     <table aria-label="Selected generation steps in the greedy mallard run with Transformers">

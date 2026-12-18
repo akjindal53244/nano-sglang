@@ -59,8 +59,12 @@ def extract_token_scores(result, tokenizer, *, inkling=False):
         # image token explicitly at the same row. Keep the engine's IDs intact.
         image_token = tokenizer.convert_tokens_to_ids(INKLING_IMAGE_TOKEN)
         coverage["visual_target_id"] = image_token
-        coverage["clipped_logprobs"] = [logprobs[i - 1] for i in clipped_positions]
+        # Hash IDs land in masked padding columns. Keep their -inf scores as
+        # diagnostic text only. Real target and top-five scores must be finite.
+        coverage["clipped_logprobs"] = []
         for position in clipped_positions:
+            masked = logprobs[position - 1]
+            coverage["clipped_logprobs"].append("-inf" if masked == -float("inf") else masked)
             [(score, token, _)] = metadata["input_token_ids_logprobs"][position]
             if token != image_token:
                 raise ValueError("SGLang did not score the requested image token")

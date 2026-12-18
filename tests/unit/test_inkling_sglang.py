@@ -8,7 +8,8 @@ from tests.replay.inputs import INKLING_MODEL, prepare_generation_request
 from tests.replay.sglang import compare_with_sglang, extract_token_scores
 
 
-def test_query_image_target_without_changing_native_hash_or_text_ids():
+@pytest.mark.parametrize("hash_score, diagnostic", [(-40, -40), (float("-inf"), "-inf")])
+def test_query_image_target_without_changing_native_hash_or_text_ids(hash_score, diagnostic):
     tokenizer = Mock()
     tokenizer.convert_tokens_to_ids.side_effect = [[200005, 200010], 200054]
     # 0 between the image delimiters is a clipped hash. The final 0 is text.
@@ -16,7 +17,7 @@ def test_query_image_target_without_changing_native_hash_or_text_ids():
         "prompt_tokens": 4,
         "input_token_logprobs": [
             (None, 200005, None),
-            (-40, 0, None),
+            (hash_score, 0, None),
             (-2, 200010, None),
             (-6, 0, None),
         ],
@@ -34,7 +35,7 @@ def test_query_image_target_without_changing_native_hash_or_text_ids():
     assert trace["prompt_ids"] == [200005, 0, 200010, 0]
     assert trace["logprobs"] == [-9, -2, -6, -1]
     assert trace["coverage"]["clipped_visual_prompt_positions"] == [1]
-    assert trace["coverage"]["clipped_logprobs"] == [-40]
+    assert trace["coverage"]["clipped_logprobs"] == [diagnostic]
     assert trace["coverage"]["scored"] == 4
 
 

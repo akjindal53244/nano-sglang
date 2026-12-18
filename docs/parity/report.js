@@ -275,7 +275,8 @@ function renderOverview() {
     coverage = sampled ? "SGLang drew independent samples with no replay."
       : "Target scores cover shared text prefixes. Rankings and KL include the first different decision. Visual scores remain unverified.";
   }
-  const setup = escapeHTML(getRun("nanosgl").environment?.gpu ?? "GPU unrecorded");
+  const devices = new Set(Object.values(evidence.runs).map(run => run.environment?.gpu).filter(Boolean));
+  const setup = devices.size ? escapeHTML([...devices].join(", ")) : "GPU unrecorded";
   const execution = inkling ? "Offline" : evidence.execution_mode === "serving" ? "Experimental paged" : "Default eager";
   const fullRows = rows.filter(row => row.exact_vocab_rows != null);
   const fullCoverage = fullRows.length ? `<p class="caption"><strong>Full vocabulary</strong> ·
@@ -710,6 +711,7 @@ function renderMethod() {
   for (const {environment} of traces) {
     if (environment) environments.set(JSON.stringify(environment), environment);
   }
+  const unrecorded = traces.filter(trace => !trace.environment).length;
   const serving = !inkling && evidence.execution_mode === "serving";
   const modelFlag = inkling ? " --model thinkingmachines/Inkling-2-Mini" : serving ? " --serving" : "";
   const commands = {};
@@ -755,6 +757,7 @@ function renderMethod() {
       "EOS termination": "Enabled", ...sampled ? {Seeds:sampleSeeds.join(", ")} : {}
     }), ([key, value]) => `<div><dt>${key}</dt><dd>${escapeHTML(value)}</dd></div>`)}</dl>
     ${environments.size ? `<details><summary>Trace environments</summary>${renderJSON([...environments.values()])}</details>` : ""}
+    ${unrecorded ? `<p>${unrecorded} of ${traces.length} traces predate environment recording. Hardware and package details cover only the traces that recorded them.</p>` : ""}
     ${sglang?.server_args ? `<details><summary>SGLang engine settings</summary>${renderJSON(sglang.server_args)}</details>` : ""}
     ${sampled ? `<h3>Sampling parameters</h3>${renderJSON(sampled.sampling)}` : ""}
     <button id="raw">Export all traces</button></aside>

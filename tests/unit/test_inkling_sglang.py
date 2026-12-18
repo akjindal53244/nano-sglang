@@ -39,6 +39,22 @@ def test_query_image_target_without_changing_native_hash_or_text_ids(hash_score,
     assert trace["coverage"]["scored"] == 4
 
 
+def test_score_only_prefill_stops_at_last_supplied_token():
+    prediction = [(-0.1, 200006, None)]
+    metadata = {
+        "prompt_tokens": 2,
+        "input_token_logprobs": [(None, 12, None), *prediction],
+        "input_top_logprobs": [None, prediction],
+        "output_token_logprobs": [],
+        "output_top_logprobs": [prediction],
+    }
+    tokenizer = Mock()
+    tokenizer.convert_tokens_to_ids.return_value = [200005, 200010]
+    trace = extract_token_scores({"output_ids": [], "meta_info": metadata}, tokenizer, inkling=True)
+    assert trace["logprobs"] == [-0.1]
+    assert trace["top5"] == [[[200006], [-0.1]]]
+
+
 @pytest.mark.parametrize("seed", [None, 42])
 def test_free_prefix_and_forced_eos_use_separate_histories(seed):
     prompt_rows = 2 if seed is None else 0

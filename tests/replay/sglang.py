@@ -48,6 +48,10 @@ def extract_token_scores(result, tokenizer, *, inkling=False):
     logprobs = [row[0] for row in prompt_scores[1:] + generated_scores]
     top5 = []
     for phase, length in (("input", len(prompt_scores)), ("output", len(generated_ids))):
+        if length == 0:
+            # A score-only prefill can expose the next prediction even though
+            # it emitted no output token. Only input rows have a target.
+            continue
         rows = metadata.get(f"{phase}_top_logprobs") or [None] * length
         if len(rows) != length:
             raise ValueError(f"Misaligned SGLang {phase} top-5 scores")
